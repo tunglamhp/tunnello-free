@@ -11,9 +11,9 @@
 
 **Đưa dịch vụ chạy trên máy của bạn ra Internet qua một đường hầm mã hoá, trên máy chủ do chính bạn kiểm soát.**
 
-Tunnello là broker tunnel tự host: bạn cài broker trên VPS của mình, client từ máy trong mạng nhà/văn phòng kết nối ra ngoài qua một kết nối WebSocket mã hoá (WSS, cổng 443), và dịch vụ local của bạn có một hostname ổn định (HTTPS khi chứng chỉ đã cấu hình xong; ACME hiện mới kiểm chứng bằng mock). Không cần mở cổng inbound trên router, không cần IP tĩnh ở phía client.
+Tunnello là broker tunnel tự host: bạn cài broker trên VPS của mình, client từ máy trong mạng nhà/văn phòng kết nối ra ngoài qua một kết nối WebSocket mã hoá (WSS, cổng 443), và dịch vụ local của bạn có một hostname ổn định (HTTPS khi chứng chỉ đã cấu hình xong; ACME mới kiểm chứng bằng mock + Pebble lab local, chưa cấp chứng chỉ thật). Không cần mở cổng inbound trên router, không cần IP tĩnh ở phía client.
 
-> **Trạng thái: đang phát triển, chưa phát hành.** Bản hiện tại (Wave 6 HA hai broker + RBAC + SSO/MFA đóng cổng QC 2026-12-26) đã qua kiểm chứng nội bộ (372 test tự động của workspace đạt 3 lần chạy liên tiếp, pentest staging độc lập 85 kiểm tra) nhưng chưa có bản release ký số (`signed=0`), chưa chạy ACME production, chưa kiểm chứng WSS trên Internet thật. Tên miền riêng mới ở mức HTTP + ACME mô phỏng (mock); QUIC đã đo prototype và kết luận **NO-GO tích hợp**, WSS vẫn là transport duy nhất. Đừng dùng cho production quan trọng cho tới khi có thông báo phát hành. Mọi tuyên bố trong trang này gắn với bằng chứng ở [docs/claim-register.md](docs/claim-register.md).
+> **Trạng thái: lab/preview, chưa phát hành chính thức.** Bản hiện tại (Wave 6 HA hai broker + RBAC + SSO/MFA, đợt phát hành lab 2026-12-26) đã qua kiểm chứng nội bộ (379 test tự động của workspace đạt 3 lần chạy liên tiếp, pentest staging độc lập 85 kiểm tra ở Wave 6 + pentest nhanh parser/auth đợt lab, đóng gói 13/13, SBOM kèm bản lab, quét OSV 177 package ngoài workspace 0 advisory tại thời điểm đóng gói) nhưng gói **chưa ký số** (`signed=0`), chưa chạy ACME production (mới cấp wildcard qua Pebble lab local, chứng chỉ không được tin công khai), chưa kiểm chứng WSS trên Internet thật. Tên miền riêng mới ở mức HTTP + ACME mô phỏng/lab; QUIC đã đo prototype và kết luận **NO-GO tích hợp**, WSS vẫn là transport duy nhất. Đừng dùng cho production quan trọng cho tới khi có thông báo phát hành. Mọi tuyên bố trong trang này gắn với bằng chứng ở [docs/claim-register.md](docs/claim-register.md).
 
 ## Đã làm được (có kiểm chứng nội bộ)
 
@@ -29,7 +29,7 @@ Tunnello là broker tunnel tự host: bạn cài broker trên VPS của mình, c
 - **QUIC: đã đo, NO-GO tích hợp** ([docs/quic-benchmark.md](docs/quic-benchmark.md)): prototype QUIC/UDP ngoài workspace được đo theo tiêu chí ghi trước; trượt ngưỡng head-of-line, throughput tương đối và handshake ở RTT mô phỏng nên **không tích hợp**, WSS/TCP 443 vẫn là transport duy nhất (kể cả khi mở lại QUIC sau này, WSS vẫn là đường bắt buộc). Không tuyên bố tốc độ Internet từ số đo loopback/mô phỏng này.
 - **Quan sát vận hành** ([docs/observability.md](docs/observability.md)): metrics/health/readiness trên cổng quản trị với nhãn cố định không chứa slug/token/IP/hostname, log JSON đã che dữ liệu nhạy cảm, `doctor` kiểm tra chứng chỉ/quota/kho/đồng hồ/đĩa (bộ tự kiểm tra của doctor đạt 12/12).
 - Client chỉ nối tới đích local cố định trong cấu hình của chính client — broker không ép được client nối host/port tuỳ ý.
-- Module ACME DNS-01 cho chứng chỉ wildcard, tách quyền khỏi broker: broker không nhìn thấy DNS token. **Hiện mới kiểm chứng bằng mock**, chưa cấp chứng chỉ thật ([docs/acme.md](docs/acme.md)).
+- Module ACME DNS-01 cho chứng chỉ wildcard, tách quyền khỏi broker: broker không nhìn thấy DNS token. **Hiện mới kiểm chứng bằng mock + Pebble lab local** (`scripts/pebble-lab.sh`), chưa cấp chứng chỉ thật ([docs/acme.md](docs/acme.md)).
 - Cài đặt một lệnh (đã kiểm chứng cài staging sandbox, chưa kiểm chứng trên VPS/Internet thật) với kiểm tra checksum SHA-256 bắt buộc trước khi giải nén; sai checksum là từ chối. Có `doctor` kiểm tra sau cài, gỡ/rollback một lệnh; bộ kiểm tra đóng gói đạt 13/13 ([docs/install.md](docs/install.md)).
 
 ## Số đo (đọc kèm điều kiện)
@@ -41,7 +41,8 @@ load1 ~2,9–4,7 — **không phải số đo Internet**:
 - Throughput: 3.024,7 Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream).
 - 1.000 stream mở/đóng theo đợt: không rò file descriptor.
 - Reconnect sau khi broker restart: trung vị 0,58 giây từ lúc khởi động lại tới khi kết nối.
-- Binary stripped: broker 4.362.616 B (trần 6 MiB), client 1.962.640 B (trần 3 MiB).
+- Binary stripped (đo đợt lab): broker 4.374.744 B (trần 6 MiB), client 1.959.872 B (trần 3 MiB), acme 2.863.048 B.
+- Build từ nguồn cần Rust ≥ 1.89 (MSRV do dependency đặt ra, rusqlite 0.41).
 
 ## Bảo mật nói thẳng
 
@@ -52,7 +53,7 @@ load1 ~2,9–4,7 — **không phải số đo Internet**:
 ## Chưa xong (các cổng còn chặn)
 
 - Chưa phát hành; chưa có billing hay cổng tự phục vụ cho khách (tài khoản hosted do người vận hành quản lý).
-- ACME thật chưa chạy (mock only); token DNS chỉ được ở zone challenge uỷ quyền.
+- ACME thật chưa chạy (mock + Pebble lab only); token DNS chỉ được ở zone challenge uỷ quyền.
 - Ký số gói cài chưa có; nội dung website/CMS chưa cập nhật theo bản này.
 - Nhãn hiệu chưa rà soát trước thương mại hoá; rà soát pháp lý/kế toán chưa xong.
 - Dashboard chưa có TLS thật; giao diện chưa được nghiệm thu trên thiết bị thật/mắt người dùng.

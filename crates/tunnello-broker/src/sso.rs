@@ -827,9 +827,9 @@ fn tls_client_config(config: &OidcConfig) -> Result<Arc<rustls::ClientConfig>, S
     match &config.ca_pem {
         Some(path) => {
             let pem = std::fs::read(path).map_err(|_| SsoError::Config)?;
-            let mut reader = std::io::BufReader::new(&pem[..]);
+            use rustls::pki_types::pem::PemObject as _;
             let mut added = 0usize;
-            for cert in rustls_pemfile::certs(&mut reader) {
+            for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&pem) {
                 let cert = cert.map_err(|_| SsoError::Config)?;
                 roots.add(cert).map_err(|_| SsoError::Config)?;
                 added += 1;
@@ -963,7 +963,12 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), SsoError> {
         if let Some((name, value)) = line.split_once(':') {
             match name.trim().to_ascii_lowercase().as_str() {
                 "content-length" => {
-                    content_length = value.trim().parse().ok();
+                    // Duplicate or unparsable Content-Length from an
+                    // IdP is refused, not silently reinterpreted.
+                    if content_length.is_some() {
+                        return Err(SsoError::Network);
+                    }
+                    content_length = Some(value.trim().parse().map_err(|_| SsoError::Network)?);
                 }
                 "transfer-encoding" => {
                     chunked = value.to_ascii_lowercase().contains("chunked");
@@ -976,6 +981,9 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), SsoError> {
                 _ => {}
             }
         }
+    }
+    if chunked && content_length.is_some() {
+        return Err(SsoError::Network);
     }
     let body = &raw[head_end + 4..];
     let decoded = if chunked {
@@ -1009,7 +1017,11 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, SsoError> {
         if size == 0 {
             return Ok(out);
         }
-        if rest.len() < size + 2 || out.len() + size > MAX_HTTP_RESPONSE {
+        // Checked arithmetic: a chunk size near usize::MAX must be
+        // a clean error, not an overflow panic (Lane A fuzz).
+        let need = size.checked_add(2).ok_or(SsoError::Network)?;
+        let total = out.len().checked_add(size).ok_or(SsoError::Network)?;
+        if rest.len() < need || total > MAX_HTTP_RESPONSE {
             return Err(SsoError::Network);
         }
         out.extend_from_slice(&rest[..size]);
@@ -1570,5 +1582,21 @@ mod tests {
         );
         assert!(decode_chunked(b"zz\r\nWiki\r\n").is_err());
         assert!(decode_chunked(b"9\r\nWiki\r\n").is_err());
+    }
+
+    #[test]
+    fn regression_chunked_huge_size_is_error_not_overflow() {
+        // Lane A fuzz: size near usize::MAX overflowed `size + 2`.
+        assert!(decode_chunked(b"ffffffffffffffff\r\nWiki\r\n").is_err());
+        assert!(decode_chunked(b"fffffffffffffffe\r\nWiki\r\n").is_err());
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n"
+        )
+        .is_err());
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok"
+        )
+        .is_err());
+        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\nok").is_err());
     }
 }

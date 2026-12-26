@@ -19,8 +19,8 @@ use tunnello_acme::manager::{CertManager, EnsureOutcome};
 use tunnello_acme::secret::{reject_secret_argv, SecretSource};
 use tunnello_acme::store::CertPaths;
 use tunnello_acme::{
-    AcmeConfig, CertStore, CloudflareProvider, Directory, DnsProvider, PorkbunProvider,
-    ReqwestTransport,
+    AcmeConfig, CertStore, ChallTestSrvProvider, CloudflareProvider, Directory, DnsProvider,
+    HyperTransport, PorkbunProvider,
 };
 
 const USAGE: &str = "\
@@ -28,7 +28,8 @@ tunnello-acme <doctor|ensure|renew> [options]
 
 Required:
   --domain <domain>            base domain; cert covers it and *.domain
-  --provider <cloudflare|porkbun>
+  --provider <cloudflare|porkbun|challtestsrv>
+                               challtestsrv = local Pebble lab mock DNS only
   --zone <zone-name>           DNS zone the token is scoped to (challenge zone)
   --zone-id <id>               Cloudflare zone ID (cloudflare only)
 
@@ -38,6 +39,10 @@ Options:
                                set to the delegated target for B3 delegation
   --directory <staging|production|https://…>
                                default staging; production must be explicit
+  --directory-ca-file <path>   lab only: root CA PEM for a custom directory
+                               (local Pebble); refused for staging/production
+  --challtestsrv-url <url>     lab only: challtestsrv management URL,
+                               http:// loopback (default http://127.0.0.1:8055)
   --contact <email>            ACME account contact
   --renew-before-days <n>      default 30
   --propagation-secs <n>       default 30
@@ -69,6 +74,8 @@ struct Args {
     state_dir: PathBuf,
     challenge_name: Option<String>,
     directory: Directory,
+    directory_ca_file: Option<PathBuf>,
+    challtestsrv_url: String,
     contact: Option<String>,
     renew_before_days: i64,
     propagation_secs: u64,
@@ -97,6 +104,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         state_dir: PathBuf::from("/var/lib/tunnello-acme"),
         challenge_name: None,
         directory: Directory::Staging,
+        directory_ca_file: None,
+        challtestsrv_url: "http://127.0.0.1:8055".into(),
         contact: None,
         renew_before_days: 30,
         propagation_secs: 30,
@@ -126,6 +135,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 args.directory =
                     Directory::parse(&value()?).map_err(|e: AcmeError| e.to_string())?
             }
+            "--directory-ca-file" => args.directory_ca_file = Some(PathBuf::from(value()?)),
+            "--challtestsrv-url" => args.challtestsrv_url = value()?,
             "--contact" => args.contact = Some(value()?),
             "--renew-before-days" => {
                 args.renew_before_days = value()?
@@ -154,8 +165,17 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if args.domain.is_empty() {
         return Err(format!("--domain is required\n\n{USAGE}"));
     }
-    if !matches!(args.provider.as_str(), "cloudflare" | "porkbun") {
-        return Err("--provider must be cloudflare or porkbun".into());
+    if !matches!(
+        args.provider.as_str(),
+        "cloudflare" | "porkbun" | "challtestsrv"
+    ) {
+        return Err("--provider must be cloudflare, porkbun or challtestsrv".into());
+    }
+    if args.provider == "challtestsrv" && !args.directory.is_custom_loopback() {
+        return Err(
+            "--provider challtestsrv is lab-only and requires a custom loopback              --directory (e.g. https://localhost:14000/dir for Pebble)"
+                .into(),
+        );
     }
     Ok(args)
 }
@@ -288,6 +308,7 @@ async fn main() -> ExitCode {
         }
     };
     config.directory = args.directory.clone();
+    config.directory_ca_file = args.directory_ca_file.clone();
     config.contact_email = args.contact.clone();
     config.renew_before_days = args.renew_before_days;
     config.warn_before_days = (args.renew_before_days + 15).max(45);
@@ -319,7 +340,7 @@ async fn main() -> ExitCode {
         }
     };
     let store = CertStore::new(args.state_dir.clone());
-    let transport = match ReqwestTransport::new() {
+    let transport = match HyperTransport::new() {
         Ok(transport) => transport,
         Err(e) => {
             eprintln!("error: {e}");
@@ -392,6 +413,20 @@ async fn main() -> ExitCode {
                 guard,
             )
             .await
+        }
+        "challtestsrv" => {
+            // Lab mock DNS: no secret exists, so doctor has no secret
+            // source to check; the loopback gates in parse_args and
+            // ChallTestSrvProvider::new keep this off real DNS/CA.
+            let provider =
+                match ChallTestSrvProvider::new(transport, guard.clone(), &args.challtestsrv_url) {
+                    Ok(provider) => provider,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                };
+            run_with(&args, config, store, provider, Vec::new(), guard).await
         }
         _ => unreachable!(),
     }

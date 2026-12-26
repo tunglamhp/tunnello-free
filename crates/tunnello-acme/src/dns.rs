@@ -127,64 +127,114 @@ pub trait HttpTransport: Send + Sync {
     fn send(&self, request: HttpRequest) -> impl Future<Output = Result<HttpResponse>> + Send;
 }
 
-/// Production transport: HTTPS only, no redirects (a redirect must never
-/// carry the DNS token elsewhere), 30s timeout.
-pub struct ReqwestTransport {
-    client: reqwest::Client,
+/// Production transport over hyper + hyper-rustls (the stack
+/// instant-acme already uses; reqwest was dropped to cut ~30 packages
+/// — url/idna/icu/tower — from this separate-privilege binary).
+/// HTTPS with webpki roots for real provider APIs; plain HTTP only to
+/// a loopback lab endpoint (Pebble challtestsrv). hyper never follows
+/// redirects, so a redirect can never carry the DNS token elsewhere.
+/// 30s timeout, 1 MiB response cap.
+pub struct HyperTransport {
+    client: hyper_util::client::legacy::Client<
+        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+        http_body_util::Full<bytes::Bytes>,
+    >,
 }
 
-impl ReqwestTransport {
+impl HyperTransport {
     pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("tunnello-acme/", env!("CARGO_PKG_VERSION")))
-            .build()
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // ring is the workspace-wide crypto provider (broker/client too).
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
             .map_err(|e| AcmeError::ProviderTransport {
                 provider: "http",
                 message: e.to_string(),
-            })?;
+            })?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .build();
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build(connector);
         Ok(Self { client })
     }
 }
 
-impl HttpTransport for ReqwestTransport {
+/// True for `http://` URLs whose host is loopback (lab only).
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = match rest.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => rest.split(['/', ':']).next().unwrap_or(""),
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+impl HttpTransport for HyperTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
-        if !request.url.starts_with("https://") {
+        if !request.url.starts_with("https://") && !is_loopback_http_url(&request.url) {
             return Err(AcmeError::ProviderTransport {
                 provider: "http",
-                message: "refusing non-HTTPS DNS API URL".into(),
+                message: "refusing non-HTTPS DNS API URL (plain HTTP is loopback-lab only)".into(),
             });
         }
-        let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| {
-            AcmeError::ProviderTransport {
-                provider: "http",
-                message: "invalid HTTP method".into(),
-            }
-        })?;
-        let mut builder = self.client.request(method, &request.url);
+        let transport_err = |e: String| AcmeError::ProviderTransport {
+            provider: "http",
+            message: e,
+        };
+        let body = match &request.json_body {
+            Some(json) => serde_json::to_vec(json)
+                .map_err(|e| transport_err(format!("cannot serialise request body: {e}")))?,
+            None => Vec::new(),
+        };
+        let mut builder = http::Request::builder()
+            .method(request.method)
+            .uri(&request.url)
+            .header(
+                http::header::USER_AGENT,
+                concat!("tunnello-acme/", env!("CARGO_PKG_VERSION")),
+            );
+        if request.json_body.is_some() {
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+        }
         for (name, value) in &request.headers {
-            builder = builder.header(name, value);
+            builder = builder.header(name.as_str(), value.as_str());
         }
-        if let Some(body) = &request.json_body {
-            builder = builder.json(body);
-        }
-        let response = builder.send().await.map_err(|e| {
-            // reqwest errors can contain the URL but never request headers.
-            AcmeError::ProviderTransport {
-                provider: "http",
-                message: e.without_url().to_string(),
-            }
-        })?;
+        let req = builder
+            .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+            .map_err(|e| transport_err(e.to_string()))?;
+        // hyper errors can contain the URL but never request headers;
+        // strip anything after the first ':'-free summary by using the
+        // error's Display only (no URL is embedded by hyper-util here
+        // beyond the authority, which is the configured provider host).
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(30), self.client.request(req))
+                .await
+                .map_err(|_| transport_err("request timed out after 30s".into()))?
+                .map_err(|e| transport_err(e.to_string()))?;
         let status = response.status().as_u16();
-        let text = response
-            .text()
+        use http_body_util::BodyExt;
+        // Limited: the 1 MiB cap must bound memory *during* the read;
+        // collecting first and checking length after would let a
+        // hostile/broken provider OOM this separate-privilege binary.
+        let limited = http_body_util::Limited::new(response.into_body(), 1024 * 1024);
+        let collected = tokio::time::timeout(std::time::Duration::from_secs(30), limited.collect())
             .await
-            .map_err(|e| AcmeError::ProviderTransport {
-                provider: "http",
-                message: e.without_url().to_string(),
-            })?;
-        let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+            .map_err(|_| transport_err("response body timed out after 30s".into()))?
+            .map_err(|e| transport_err(e.to_string()))?;
+        let bytes = collected.to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         Ok(HttpResponse { status, json })
     }
 }
@@ -524,6 +574,97 @@ fn porkbun_result_id(response: &HttpResponse) -> Result<String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pebble challtestsrv (lab only)
+// ---------------------------------------------------------------------------
+
+/// Mock-DNS provider for a local Pebble lab: presents TXT values to
+/// `pebble-challtestsrv`'s management API (`POST /set-txt`), which
+/// answers Pebble's DNS-01 lookups. No credential exists to protect,
+/// but the endpoint is still hard-restricted to loopback HTTP and the
+/// same single-challenge-name guard as the real providers, and
+/// `main` additionally requires a custom loopback ACME directory, so
+/// this provider can never be pointed at a real CA or real DNS.
+/// Note: challtestsrv `clear-txt` removes every TXT value at the
+/// name; the driver only cleans up after validation, when both the
+/// apex and wildcard values are done, so that is safe here (unlike
+/// the real providers, which delete by record ID).
+pub struct ChallTestSrvProvider<T: HttpTransport> {
+    transport: T,
+    guard: ChallengeGuard,
+    api_base: String,
+}
+
+impl<T: HttpTransport> ChallTestSrvProvider<T> {
+    pub fn new(transport: T, guard: ChallengeGuard, api_base: &str) -> Result<Self> {
+        let api_base = api_base.trim_end_matches('/').to_owned();
+        if !is_loopback_http_url(&api_base) {
+            return Err(AcmeError::InvalidConfig(format!(
+                "challtestsrv URL must be http:// on loopback (lab only); got {api_base:?}"
+            )));
+        }
+        Ok(Self {
+            transport,
+            guard,
+            api_base,
+        })
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Result<()> {
+        let response = self
+            .transport
+            .send(HttpRequest {
+                method: "POST",
+                url: format!("{}{path}", self.api_base),
+                headers: Vec::new(),
+                json_body: Some(body),
+            })
+            .await?;
+        if (200..300).contains(&response.status) {
+            Ok(())
+        } else {
+            Err(AcmeError::Provider {
+                provider: "challtestsrv",
+                status: response.status,
+                code: "management API rejected request".into(),
+            })
+        }
+    }
+}
+
+impl<T: HttpTransport> DnsProvider for ChallTestSrvProvider<T> {
+    fn provider_name(&self) -> &'static str {
+        "challtestsrv"
+    }
+
+    async fn present(&self, name: &str, value: &str) -> Result<PresentedRecord> {
+        self.guard.check(name)?;
+        // challtestsrv wants the fully-qualified host with trailing dot.
+        self.post(
+            "/set-txt",
+            json!({
+                "host": format!("{}.", self.guard.challenge_name),
+                "value": value,
+            }),
+        )
+        .await?;
+        Ok(PresentedRecord {
+            name: self.guard.challenge_name.clone(),
+            value: value.to_owned(),
+            provider_id: "challtestsrv".into(),
+        })
+    }
+
+    async fn cleanup(&self, record: &PresentedRecord) -> Result<()> {
+        self.guard.check(&record.name)?;
+        self.post(
+            "/clear-txt",
+            json!({ "host": format!("{}.", self.guard.challenge_name) }),
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
@@ -718,5 +859,55 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, AcmeError::ProviderAuth { .. }));
         assert!(!err.to_string().contains("sk1_bad"));
+    }
+
+    #[tokio::test]
+    async fn challtestsrv_present_and_cleanup_loopback_only() {
+        let transport = MockTransport::new(vec![
+            MockTransport::ok(json!({})),
+            MockTransport::ok(json!({})),
+        ]);
+        let provider =
+            ChallTestSrvProvider::new(transport, guard(), "http://127.0.0.1:8055").unwrap();
+        let record = provider
+            .present("_acme-challenge.example.com", "txt-value")
+            .await
+            .unwrap();
+        provider.cleanup(&record).await.unwrap();
+        {
+            let requests = provider.transport.requests.lock().unwrap();
+            assert_eq!(requests[0].url, "http://127.0.0.1:8055/set-txt");
+            assert_eq!(
+                requests[0].json_body.as_ref().unwrap()["host"],
+                "_acme-challenge.example.com."
+            );
+            assert_eq!(requests[1].url, "http://127.0.0.1:8055/clear-txt");
+        }
+        // Non-loopback or HTTPS management URLs are refused outright.
+        for bad in [
+            "http://dns.example.com:8055",
+            "https://127.0.0.1:8055",
+            "http://127.0.0.1.evil.com:8055",
+        ] {
+            assert!(
+                ChallTestSrvProvider::new(MockTransport::new(vec![]), guard(), bad).is_err(),
+                "must refuse {bad}"
+            );
+        }
+        // The guard still applies: no other name can be written.
+        let provider =
+            ChallTestSrvProvider::new(MockTransport::new(vec![]), guard(), "http://localhost:8055")
+                .unwrap();
+        assert!(provider.present("www.example.com", "v").await.is_err());
+    }
+
+    #[test]
+    fn loopback_http_url_check() {
+        assert!(is_loopback_http_url("http://127.0.0.1:8055/set-txt"));
+        assert!(is_loopback_http_url("http://localhost:8055"));
+        assert!(is_loopback_http_url("http://[::1]:8055"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.evil.com"));
+        assert!(!is_loopback_http_url("https://127.0.0.1:8055"));
+        assert!(!is_loopback_http_url("http://example.com"));
     }
 }

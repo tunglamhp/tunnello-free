@@ -235,11 +235,17 @@ where
     async fn obtain_once(&mut self, now_unix: i64) -> Result<(CertInfo, Vec<String>)> {
         let issued = self.driver.obtain(&self.config, &self.dns).await?;
         // Validate before install; never install/reload bad material.
+        // Use a fresh clock, not the run-start `now_unix`: issuance
+        // takes seconds and a CA that does not backdate notBefore
+        // (Pebble; Let's Encrypt backdates ~1h) would otherwise look
+        // "not yet valid" against the stale start time. Found by the
+        // Pebble lab (scripts/pebble-lab.sh).
+        let validate_now = now_unix.max(cert::now_unix());
         let info = cert::validate_issued(
             &issued.cert_chain_pem,
             &issued.key_pem,
             &self.config.domain,
-            now_unix,
+            validate_now,
         )?;
         self.store
             .install(&issued.cert_chain_pem, &issued.key_pem)?;

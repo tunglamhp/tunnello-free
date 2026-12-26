@@ -165,10 +165,20 @@ impl CertStore {
     }
 }
 
+fn random_u64() -> u64 {
+    use ring::rand::SecureRandom;
+    let mut buf = [0u8; 8];
+    // Temp/generation name suffix only; on RNG failure mix in time+pid
+    // rather than panicking (create_new still guards collisions).
+    if ring::rand::SystemRandom::new().fill(&mut buf).is_err() {
+        let mix = (crate::cert::now_unix() as u64) ^ ((std::process::id() as u64) << 32);
+        buf = mix.to_le_bytes();
+    }
+    u64::from_le_bytes(buf)
+}
+
 fn generation_id() -> String {
-    use rand::Rng;
-    let suffix: u64 = rand::thread_rng().gen();
-    format!("{}-{suffix:016x}", crate::cert::now_unix())
+    format!("{}-{:016x}", crate::cert::now_unix(), random_u64())
 }
 
 pub fn create_dir_0700(path: &Path) -> Result<()> {
@@ -192,13 +202,12 @@ pub fn write_file_0600_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .ok_or_else(|| AcmeError::InvalidConfig(format!("{} has no parent dir", path.display())))?;
     std::fs::create_dir_all(dir).map_err(|e| AcmeError::io(dir, e))?;
 
-    use rand::Rng;
     let tmp = dir.join(format!(
         ".tmp-{}-{:016x}",
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into()),
-        rand::thread_rng().gen::<u64>()
+        random_u64()
     ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -282,11 +291,10 @@ pub(crate) mod test_support {
     use std::path::PathBuf;
 
     pub fn temp_dir(tag: &str) -> PathBuf {
-        use rand::Rng;
         let dir = std::env::temp_dir().join(format!(
             "tunnello-acme-test-{tag}-{}-{:016x}",
             std::process::id(),
-            rand::thread_rng().gen::<u64>()
+            super::random_u64()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir

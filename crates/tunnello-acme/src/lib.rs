@@ -8,7 +8,8 @@
 //!
 //! Highlights:
 //! - Order for `domain` + `*.domain` via DNS-01 (`instant-acme`, RFC 8555).
-//! - Provider trait with Cloudflare / Porkbun adapters, hard-guarded to a
+//! - Provider trait with Cloudflare / Porkbun adapters (plus a loopback-only
+//!   Pebble challtestsrv mock for lab issuance), hard-guarded to a
 //!   single TXT challenge name in a single zone.
 //! - Atomic generation install (0600) + symlink swap, reload hook interface
 //!   for zero-downtime broker reload, reload-pending retry marker.
@@ -33,8 +34,8 @@ pub use backoff::BackoffPolicy;
 pub use cert::{CertInfo, ExpiryStatus};
 pub use config::{AcmeConfig, Directory};
 pub use dns::{
-    ChallengeGuard, CloudflareProvider, DnsProvider, PorkbunProvider, PresentedRecord,
-    ReqwestTransport,
+    ChallTestSrvProvider, ChallengeGuard, CloudflareProvider, DnsProvider, HyperTransport,
+    PorkbunProvider, PresentedRecord,
 };
 pub use doctor::{doctor_check, Check, CheckStatus, DoctorInputs, DoctorReport};
 pub use driver::{AcmeDriver, InstantAcmeDriver, IssuedCertificate};

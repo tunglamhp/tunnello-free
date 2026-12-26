@@ -69,10 +69,11 @@ impl CertInfo {
 
 /// Parse the leaf certificate from a PEM chain.
 pub fn parse_leaf(cert_chain_pem: &str) -> Result<CertInfo> {
-    let mut reader = std::io::Cursor::new(cert_chain_pem.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|e| AcmeError::Certificate(format!("cannot parse PEM chain: {e}")))?;
+    use rustls::pki_types::pem::PemObject as _;
+    let certs: Vec<_> =
+        rustls::pki_types::CertificateDer::pem_slice_iter(cert_chain_pem.as_bytes())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| AcmeError::Certificate(format!("cannot parse PEM chain: {e}")))?;
     let leaf = certs
         .first()
         .ok_or_else(|| AcmeError::Certificate("PEM chain contains no certificate".into()))?;
@@ -97,19 +98,18 @@ pub fn parse_leaf(cert_chain_pem: &str) -> Result<CertInfo> {
 /// rustls can actually use the pair. Called before installing a new
 /// certificate and by `doctor`; a mismatch must never reach the broker.
 pub fn validate_pair(cert_chain_pem: &str, key_pem: &str) -> Result<()> {
-    let mut cert_reader = std::io::Cursor::new(cert_chain_pem.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|e| AcmeError::Certificate(format!("cannot parse PEM chain: {e}")))?;
+    use rustls::pki_types::pem::PemObject as _;
+    let certs: Vec<_> =
+        rustls::pki_types::CertificateDer::pem_slice_iter(cert_chain_pem.as_bytes())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| AcmeError::Certificate(format!("cannot parse PEM chain: {e}")))?;
     if certs.is_empty() {
         return Err(AcmeError::Certificate(
             "PEM chain contains no certificate".into(),
         ));
     }
-    let mut key_reader = std::io::Cursor::new(key_pem.as_bytes());
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| AcmeError::Certificate(format!("cannot parse private key PEM: {e}")))?
-        .ok_or_else(|| AcmeError::Certificate("no private key in PEM".into()))?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|e| AcmeError::Certificate(format!("cannot parse private key PEM: {e}")))?;
     // ring is the workspace-wide crypto provider (broker/client too).
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();

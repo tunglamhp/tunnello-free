@@ -14,7 +14,10 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.75"
+# MSRV is set by dependencies, not preference: rusqlite 0.41
+# declares Rust 1.89 (several other deps already required 1.88),
+# so the old 1.75 claim was unbuildable. Toolchain here: 1.99.
+rust-version = "1.89"
 
 [workspace.dependencies]
 tunnello-proto = { path = "crates/tunnello-proto" }
@@ -24,7 +27,7 @@ thiserror = "2"
 rand = "0.8"
 sha2 = "0.10"
 base64 = "0.22"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 argon2 = "0.5"
 # Already the rustls crypto provider in this workspace; named
 # directly for OIDC JWS verification, TOTP HMAC and AES-GCM at rest
@@ -41,7 +44,6 @@ futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "0.26"
-rustls-pemfile = "2"
 rcgen = "0.13"
 
 [profile.release]

@@ -25,7 +25,7 @@ pub mod store;
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, Write as _};
+use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2205,23 +2205,21 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
 }
 
 fn build_tls_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, BrokerError> {
-    let cert_file = fs::File::open(&tls.cert_pem).map_err(|e| {
+    use rustls::pki_types::pem::PemObject as _;
+    let cert_pem = fs::read(&tls.cert_pem).map_err(|e| {
         BrokerError::Tls(format!("cannot open cert {}: {e}", tls.cert_pem.display()))
     })?;
-    let mut cert_reader = BufReader::new(cert_file);
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader)
+        rustls::pki_types::CertificateDer::pem_slice_iter(&cert_pem)
             .collect::<Result<_, _>>()
             .map_err(|e| BrokerError::Tls(format!("cannot parse cert PEM: {e}")))?;
     if certs.is_empty() {
         return Err(BrokerError::Tls("no certificates in cert PEM".to_string()));
     }
-    let key_file = fs::File::open(&tls.key_pem)
+    let key_pem = fs::read(&tls.key_pem)
         .map_err(|e| BrokerError::Tls(format!("cannot open key {}: {e}", tls.key_pem.display())))?;
-    let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| BrokerError::Tls(format!("cannot parse key PEM: {e}")))?
-        .ok_or_else(|| BrokerError::Tls("no private key in key PEM".to_string()))?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_pem)
+        .map_err(|e| BrokerError::Tls(format!("cannot parse key PEM: {e}")))?;
     // One explicit crypto provider: ring, as pinned in the workspace
     // dependencies (SEC-23). Upstream deprecates ring for lacking
     // post-quantum groups; switching providers is a workspace decision.
@@ -3374,17 +3372,59 @@ struct ParsedHead {
 }
 
 fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<ParsedHead, u16> {
-    let head = &buf[..head_len];
+    // Lane A fuzz hardening: this head is forwarded verbatim to the
+    // origin, so anything an origin might parse differently than we
+    // do is a smuggling/injection shape and is refused here — bare
+    // CR/LF, control bytes, obs-fold, space-before-colon, duplicate
+    // or non-numeric Content-Length, extra request-line tokens.
+    let head = buf.get(..head_len).ok_or(400u16)?;
+    for (i, &b) in head.iter().enumerate() {
+        match b {
+            b'\n' if i == 0 || head[i - 1] != b'\r' => return Err(400),
+            b'\r' if head.get(i + 1) != Some(&b'\n') => return Err(400),
+            0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f | 0x7f => return Err(400),
+            _ => {}
+        }
+    }
     let head_text = std::str::from_utf8(head).map_err(|_| 400u16)?;
     let mut lines = head_text.split("\r\n");
     let request_line = lines.next().ok_or(400u16)?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().ok_or(400u16)?.to_string();
-    let target = parts.next().ok_or(400u16)?.to_string();
+    // Exactly `METHOD SP TARGET SP HTTP/1.x`; tabs/multiple spaces/
+    // extra tokens are refused rather than normalised.
+    let mut parts = request_line.split(' ');
+    let method = parts.next().ok_or(400u16)?;
+    let target = parts.next().ok_or(400u16)?;
     let version = parts.next().ok_or(400u16)?;
-    if !version.starts_with("HTTP/") {
+    if parts.next().is_some()
+        || method.is_empty()
+        || !method.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+        || target.is_empty()
+        || target.bytes().any(|b| b == b'\t' || b == 0x7f)
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+    {
         return Err(400);
     }
+    let method = method.to_string();
+    let target = target.to_string();
     let mut host: Option<String> = None;
     let mut content_lengths: Vec<String> = Vec::new();
     let mut has_transfer_encoding = false;
@@ -3393,10 +3433,41 @@ fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<Pars
         if line.is_empty() {
             continue;
         }
+        // Obs-fold / leading whitespace: refused, never unfolded.
+        if line.starts_with([' ', '\t']) {
+            return Err(400);
+        }
         let Some((name, value)) = line.split_once(':') else {
             return Err(400);
         };
-        let name_lc = name.trim().to_ascii_lowercase();
+        // Header names are RFC 9110 tokens; this also refuses the
+        // `Name : value` shape some origins ignore while we route
+        // on it (Host/Content-Length disagreement).
+        if name.is_empty()
+            || !name.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+        {
+            return Err(400);
+        }
+        let name_lc = name.to_ascii_lowercase();
         let value = value.trim();
         match name_lc.as_str() {
             "host" => {
@@ -3407,6 +3478,14 @@ fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<Pars
                 kept_lines.push(line);
             }
             "content-length" => {
+                // Digits only, must fit u64; duplicates (even
+                // identical) are refused — origins disagree on them.
+                if value.is_empty()
+                    || !value.bytes().all(|b| b.is_ascii_digit())
+                    || value.parse::<u64>().is_err()
+                {
+                    return Err(400);
+                }
                 content_lengths.push(value.to_string());
                 kept_lines.push(line);
             }
@@ -3421,9 +3500,9 @@ fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<Pars
             _ => kept_lines.push(line),
         }
     }
-    // Request-smuggling guards: conflicting duplicate Content-Length, or
+    // Request-smuggling guards: any duplicate Content-Length, or
     // Content-Length together with Transfer-Encoding, are refused.
-    if content_lengths.len() > 1 && content_lengths.iter().any(|v| v != &content_lengths[0]) {
+    if content_lengths.len() > 1 {
         return Err(400);
     }
     if has_transfer_encoding && !content_lengths.is_empty() {
@@ -3467,7 +3546,6 @@ fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<Pars
         rest: buf[head_len..].to_vec(),
     })
 }
-
 async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<BrokerState>) {
     // Read the head with a hard size cap and deadline (slowloris guard).
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
@@ -3864,5 +3942,168 @@ mod log_privacy_tests {
             "default retention is the documented 90 days"
         );
         assert!(validate_config(&config).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod http_head_fuzz_tests {
+    //! Deterministic seeded fuzzing of parse_http_head (release-lab
+    //! Lane A). Invariants for any accepted head: the forwarded head
+    //! contains no bare CR/LF or control bytes (header injection /
+    //! request smuggling shape), at most one Content-Length, never
+    //! Content-Length + Transfer-Encoding together, and exactly one
+    //! broker-set X-Forwarded-For. Rejection is always Ok; a panic
+    //! never is. Iterations: TUNNELLO_FUZZ_ITERS (default 100_000).
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    const SEEDS: &[&[u8]] = &[
+        b"GET / HTTP/1.1\r\nHost: abc.tunnello.top\r\n\r\n",
+        b"POST /x HTTP/1.1\r\nHost: a.b\r\nContent-Length: 5\r\nX-A: 1\r\n\r\nhello",
+        b"GET http://abc.tunnello.top/p HTTP/1.0\r\nHost: abc.tunnello.top\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.b\r\nX-Forwarded-For: 1.2.3.4\r\nCookie: a=b\r\n\r\n",
+    ];
+
+    fn check(buf: &[u8]) {
+        let peer: SocketAddr = "203.0.113.7:12345".parse().unwrap();
+        let head_len = find_subslice(buf, b"\r\n\r\n")
+            .map(|p| p + 4)
+            .unwrap_or(buf.len());
+        if let Ok(parsed) = parse_http_head(buf, head_len, peer) {
+            let fwd = &parsed.forwarded_head;
+            for (i, &b) in fwd.iter().enumerate() {
+                assert!(
+                    b == b'\t'
+                        || (0x20..0x7f).contains(&b)
+                        || b >= 0x80
+                        || b == b'\r'
+                        || b == b'\n',
+                    "control byte {b:#x} in forwarded head: {:?}",
+                    String::from_utf8_lossy(fwd)
+                );
+                if b == b'\n' {
+                    assert!(
+                        i > 0 && fwd[i - 1] == b'\r',
+                        "bare LF forwarded: {:?}",
+                        String::from_utf8_lossy(fwd)
+                    );
+                }
+                if b == b'\r' {
+                    assert!(fwd.get(i + 1) == Some(&b'\n'), "bare CR forwarded");
+                }
+            }
+            let text = String::from_utf8_lossy(fwd).to_ascii_lowercase();
+            let count = |name: &str| text.lines().filter(|l| l.starts_with(name)).count();
+            assert_eq!(count("x-forwarded-for:"), 1, "spoofed XFF survived: {text}");
+            assert!(
+                count("content-length:") <= 1,
+                "duplicate CL forwarded: {text}"
+            );
+            assert!(
+                !(count("content-length:") > 0 && count("transfer-encoding:") > 0),
+                "CL+TE forwarded: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_parse_http_head_invariants() {
+        let iters: usize = std::env::var("TUNNELLO_FUZZ_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        // Byte pool biased to HTTP structure so mutations stay near-valid.
+        const POOL: &[u8] = b"GETPOST/ HTTP1.1\r\n:HostContent-LengthTransfer-EncodingchunkedX-Forwarded-For\x00\x0b\x0c\t\x7f0123456789.,;=";
+        for i in 0..iters {
+            let buf: Vec<u8> = match i % 3 {
+                0 => (0..rng.below(200))
+                    .map(|_| POOL[rng.below(POOL.len())])
+                    .collect(),
+                _ => {
+                    let mut b = SEEDS[rng.below(SEEDS.len())].to_vec();
+                    for _ in 0..=rng.below(8) {
+                        match rng.below(3) {
+                            0 if !b.is_empty() => {
+                                let p = rng.below(b.len());
+                                b[p] = POOL[rng.below(POOL.len())];
+                            }
+                            1 => {
+                                let p = rng.below(b.len() + 1);
+                                b.insert(p, POOL[rng.below(POOL.len())]);
+                            }
+                            _ if b.len() > 1 => {
+                                b.remove(rng.below(b.len()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    b
+                }
+            };
+            check(&buf);
+        }
+    }
+
+    #[test]
+    fn regression_smuggling_shapes_rejected() {
+        let peer: SocketAddr = "203.0.113.7:12345".parse().unwrap();
+        let bad: &[&[u8]] = &[
+            // Bare LF header injection inside a value.
+            b"GET / HTTP/1.1\r\nHost: a.b\r\nX-A: 1\nInjected: 2\r\n\r\n",
+            // Bare LF in request line.
+            b"GET / HTTP/1.1\nInjected: 2\r\nHost: a.b\r\n\r\n",
+            // Space before colon (origin may not see this as Host/CL).
+            b"GET / HTTP/1.1\r\nHost : a.b\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.b\r\nContent-Length : 5\r\n\r\n",
+            // Obs-fold continuation.
+            b"GET / HTTP/1.1\r\nHost: a.b\r\n folded\r\n\r\n",
+            // Non-numeric / signed / duplicate Content-Length.
+            b"POST / HTTP/1.1\r\nHost: a.b\r\nContent-Length: 5x\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.b\r\nContent-Length: +5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.b\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a.b\r\nContent-Length: 99999999999999999999\r\n\r\n",
+            // Control byte in header value / request line.
+            b"GET / HTTP/1.1\r\nHost: a.b\r\nX-A: \x0b1\r\n\r\n",
+            b"GET /\x00 HTTP/1.1\r\nHost: a.b\r\n\r\n",
+            // Extra request-line token / bogus version.
+            b"GET / HTTP/1.1 EXTRA\r\nHost: a.b\r\n\r\n",
+            b"GET / HTTP/9.9\r\nHost: a.b\r\n\r\n",
+            b"GET / XYZ/1.1\r\nHost: a.b\r\n\r\n",
+            // Tab inside target / separator in method (QC release-lab):
+            // some origins split on tab, disagreeing with our routing.
+            b"GET /\tfoo HTTP/1.1\r\nHost: a.b\r\n\r\n",
+            b"GE(T / HTTP/1.1\r\nHost: a.b\r\n\r\n",
+        ];
+        for raw in bad {
+            let head_len = find_subslice(raw, b"\r\n\r\n")
+                .map(|p| p + 4)
+                .unwrap_or(raw.len());
+            assert!(
+                parse_http_head(raw, head_len, peer).is_err(),
+                "must reject: {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        // head_len beyond the buffer must be an error, never a panic.
+        assert!(parse_http_head(b"GET / HTTP/1.1\r\n\r\n", 9999, peer).is_err());
+        // A normal request still passes.
+        let ok = b"POST /x HTTP/1.1\r\nHost: a.b\r\nContent-Length: 5\r\nX-A: 1\r\n\r\nhello";
+        let head_len = find_subslice(ok, b"\r\n\r\n").unwrap() + 4;
+        assert!(parse_http_head(ok, head_len, peer).is_ok());
     }
 }

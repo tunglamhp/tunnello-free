@@ -198,9 +198,8 @@ fn histogram_buckets_are_cumulative_and_count_matches() {
             .iter()
             .filter(|(n, labels, _)| {
                 n == name
-                    && protocol.map_or(true, |p| {
-                        labels.iter().any(|(k, v)| k == "protocol" && v == p)
-                    })
+                    && protocol
+                        .is_none_or(|p| labels.iter().any(|(k, v)| k == "protocol" && v == p))
             })
             .map(|(_, _, v)| *v)
             .collect();

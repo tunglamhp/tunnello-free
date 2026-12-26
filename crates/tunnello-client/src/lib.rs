@@ -808,9 +808,9 @@ fn build_tls_connector(config: &ClientConfig, server: &ParsedServer) -> Result<O
             let pem = std::fs::read(ca_path).map_err(|e| {
                 ClientError::Config(format!("cannot read CA file {}: {e}", ca_path.display()))
             })?;
-            let mut reader = std::io::BufReader::new(&pem[..]);
+            use rustls::pki_types::pem::PemObject as _;
             let mut added = 0usize;
-            for cert in rustls_pemfile::certs(&mut reader) {
+            for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&pem) {
                 let cert = cert.map_err(|e| {
                     ClientError::Config(format!("bad CA PEM in {}: {e}", ca_path.display()))
                 })?;
@@ -1472,7 +1472,7 @@ fn dispatch_frame(
                     .try_send(Outbound::Frame(ack))
                     .map_err(|_| ClientError::Transient("outbound queue full".into()))
             };
-            if id % 2 == 0 {
+            if id.is_multiple_of(2) {
                 return reject("invalid stream id");
             }
             if streams.contains_key(&id) {
