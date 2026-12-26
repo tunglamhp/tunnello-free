@@ -21,9 +21,11 @@ is configured). No inbound router ports, no static IP client-side.
 > **Status: lab/preview `v0.1.0-lab.7`, not an official release.**
 > Internal verification: 501 workspace tests passed three consecutive
 > independent-QC full runs (lab.7), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA and lab.7 passkey pentests, plus a
-> quick parser/auth pentest in the lab round, packaging 13/13, SBOM
-> shipped with the lab build, OSV scan of 177 external packages with
-> 0 advisories at packaging time. But packages are **unsigned**
+> quick parser/auth pentest in the lab round, packaging 13/13. SBOM
+> shipped with the lab build: 336 registry packages, 343 entries in
+> Cargo.lock. The OSV scan of 177 external packages with 0 advisories
+> is a historical lab.1 number, not yet re-run over the full current
+> set. But packages are **unsigned**
 > (`signed=0`), ACME has issued a wildcard only through a local
 > Pebble lab (not publicly trusted, no real certificate yet), and
 > WSS over the real Internet is unverified. Do not rely on it for
@@ -78,6 +80,12 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
+- **Deterministic checks + SBOM validators (lab.8, unreleased)**:
+  package counts in the README are recomputed from `Cargo.lock`,
+  forbidden claims, the commercial guard and binary size budgets
+  are machine-enforced in CI; CycloneDX/SPDX SBOMs pass the
+  official CycloneDX/SPDX validators —
+  [docs/deterministic-checks.md](docs/deterministic-checks.md).
 - One-command install, mandatory SHA-256 verification before
   extraction, doctor, one-command uninstall/rollback (staging
   sandbox; real VPS/Internet unproven) — [docs/install.md](docs/install.md).

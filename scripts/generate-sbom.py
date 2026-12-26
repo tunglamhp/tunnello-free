@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Generate CycloneDX 1.5 + SPDX 2.3 SBOMs from Cargo.lock (lab.8 Lane B).
+
+Scope (deterministic, checked by scripts/check-deterministic.py):
+  * CycloneDX: one component per Cargo.lock package (registry +
+    workspace), root application in metadata.component, and a
+    dependency graph whose every ref resolves to a component or the
+    root (no dangling workspace refs — the lab.7 ad-hoc generator
+    emitted those).
+  * SPDX: one package per Cargo.lock package plus one root package,
+    SPDXRef-DOCUMENT DESCRIBES the root, root DEPENDS_ON the
+    workspace crates, and every package DEPENDS_ON its resolved
+    Cargo.lock dependencies. The lab.7 SPDX file had no DESCRIBES
+    relationship and failed the official SPDX validator
+    (spdx-tools/pyspdxtools): "there must be at least one
+    relationship SPDXRef-DOCUMENT DESCRIBES ...".
+
+Licences are NOT asserted here: Cargo.lock carries no licence data,
+so SPDX uses NOASSERTION and CycloneDX omits licences rather than
+inventing them. Checksums come from Cargo.lock (registry packages).
+
+Timestamp: $SOURCE_DATE_EPOCH if set, else current UTC. The
+serialNumber / documentNamespace derive from the lockfile hash and
+version, so regenerating from the same lock is byte-stable apart
+from the timestamp.
+
+Usage:
+  scripts/generate-sbom.py [--lock Cargo.lock] [--version 0.1.0-lab.8]
+                           [--out-dir dist/sbom]
+Prints machine-readable counts; exit 0 on success, 2 on usage/IO error.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import sys
+import tomllib
+
+ROOT_NAME = "tunnello"
+
+
+def purl(pkg):
+    return f"pkg:cargo/{pkg['name']}@{pkg['version']}"
+
+
+def load_lock(path):
+    raw = pathlib.Path(path).read_bytes()
+    lock = tomllib.loads(raw.decode())
+    pkgs = lock["package"]
+    workspace = [p for p in pkgs if "source" not in p]
+    registry = [p for p in pkgs if "source" in p]
+    return raw, pkgs, workspace, registry
+
+
+def resolve_deps(pkgs):
+    """Map each package purl -> sorted dependency purls from the lock.
+
+    Cargo.lock dependency strings are "name", "name version" or
+    "name version (source)". Unresolvable entries are a hard error:
+    silently dropping an edge would make the SBOM lie by omission.
+    """
+    by_name = {}
+    for p in pkgs:
+        by_name.setdefault(p["name"], []).append(p)
+    graph = {}
+    for p in pkgs:
+        refs = []
+        for dep in p.get("dependencies", []):
+            parts = dep.split(" ")
+            name = parts[0]
+            cands = by_name.get(name, [])
+            if len(parts) > 1:
+                cands = [c for c in cands if c["version"] == parts[1]]
+            if len(cands) != 1:
+                raise SystemExit(
+                    f"generate-sbom: cannot resolve dependency {dep!r} "
+                    f"of {p['name']} {p['version']} ({len(cands)} candidates)"
+                )
+            refs.append(purl(cands[0]))
+        graph[purl(p)] = sorted(set(refs))
+    return graph
+
+
+def timestamp():
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch:
+        dt = datetime.datetime.fromtimestamp(int(epoch), datetime.timezone.utc)
+    else:
+        dt = datetime.datetime.now(datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts):
+    root_ref = f"pkg:cargo/{ROOT_NAME}@{version}"
+    components = []
+    for p in sorted(pkgs, key=lambda x: (x["name"], x["version"])):
+        comp = {
+            "type": "library",
+            "bom-ref": purl(p),
+            "name": p["name"],
+            "version": p["version"],
+            "purl": purl(p),
+            "properties": [
+                {"name": "tunnello:workspace", "value": str("source" not in p).lower()}
+            ],
+        }
+        if p.get("source"):
+            comp["properties"].append({"name": "tunnello:source", "value": p["source"]})
+        if p.get("checksum"):
+            comp["hashes"] = [{"alg": "SHA-256", "content": p["checksum"]}]
+        components.append(comp)
+    dependencies = [
+        {"ref": root_ref, "dependsOn": sorted(purl(p) for p in workspace)}
+    ]
+    for p in sorted(pkgs, key=lambda x: (x["name"], x["version"])):
+        dependencies.append({"ref": purl(p), "dependsOn": graph[purl(p)]})
+    h = lock_hash
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{h[:8]}-{h[8:12]}-5{h[13:16]}-a{h[17:20]}-{h[20:32]}",
+        "version": 1,
+        "metadata": {
+            "timestamp": ts,
+            "tools": [
+                {
+                    "vendor": "Tunnello",
+                    "name": "scripts/generate-sbom.py (Cargo.lock parser)",
+                    "version": "2",
+                }
+            ],
+            "component": {
+                "type": "application",
+                "bom-ref": root_ref,
+                "name": ROOT_NAME,
+                "version": version,
+            },
+            "properties": [{"name": "tunnello:cargo-lock-sha256", "value": lock_hash}],
+        },
+        "components": components,
+        "dependencies": dependencies,
+    }
+
+
+def build_spdx(pkgs, workspace, graph, version, lock_hash, ts):
+    def spdx_id(pkg):
+        # SPDX IDs allow only [a-zA-Z0-9.-]: sanitise "_" in names
+        # and "+" build metadata in versions (wasi 0.11.1+wasi-...,
+        # caught by the official validator in lab.8). Collision is
+        # checked by the caller.
+        raw = f"{pkg['name']}-{pkg['version']}"
+        return "SPDXRef-Package-" + "".join(
+            ch if ch.isalnum() or ch in ".-" else "-" for ch in raw)
+
+    id_by_purl = {purl(p): spdx_id(p) for p in pkgs}
+    if len(set(id_by_purl.values())) != len(pkgs):
+        raise SystemExit("generate-sbom: SPDX package ID collision")
+    root_id = "SPDXRef-Package-tunnello-root"
+    packages = [
+        {
+            "name": ROOT_NAME,
+            "SPDXID": root_id,
+            "versionInfo": version,
+            "downloadLocation": "NOASSERTION",
+            "filesAnalyzed": False,
+            "licenseConcluded": "NOASSERTION",
+            "supplier": "NOASSERTION",
+        }
+    ]
+    for p in sorted(pkgs, key=lambda x: (x["name"], x["version"])):
+        sp = {
+            "name": p["name"],
+            "SPDXID": spdx_id(p),
+            "versionInfo": p["version"],
+            "downloadLocation": "NOASSERTION",
+            "filesAnalyzed": False,
+            "licenseConcluded": "NOASSERTION",
+            "externalRefs": [
+                {
+                    "referenceCategory": "PACKAGE-MANAGER",
+                    "referenceType": "purl",
+                    "referenceLocator": purl(p),
+                }
+            ],
+        }
+        if p.get("checksum"):
+            sp["checksums"] = [
+                {"algorithm": "SHA256", "checksumValue": p["checksum"]}
+            ]
+        packages.append(sp)
+    relationships = [
+        {
+            "spdxElementId": "SPDXRef-DOCUMENT",
+            "relatedSpdxElement": root_id,
+            "relationshipType": "DESCRIBES",
+        }
+    ]
+    for p in sorted(workspace, key=lambda x: x["name"]):
+        relationships.append(
+            {
+                "spdxElementId": root_id,
+                "relatedSpdxElement": spdx_id(p),
+                "relationshipType": "DEPENDS_ON",
+            }
+        )
+    for p in sorted(pkgs, key=lambda x: (x["name"], x["version"])):
+        for dep_ref in graph[purl(p)]:
+            relationships.append(
+                {
+                    "spdxElementId": spdx_id(p),
+                    "relatedSpdxElement": id_by_purl[dep_ref],
+                    "relationshipType": "DEPENDS_ON",
+                }
+            )
+    return {
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": f"{ROOT_NAME}-{version}",
+        "documentNamespace": f"https://tunnello.top/sbom/{version}/{lock_hash[:16]}",
+        "creationInfo": {
+            "created": ts,
+            "creators": ["Tool: scripts/generate-sbom.py (Cargo.lock parser)"],
+        },
+        "packages": packages,
+        "relationships": relationships,
+        "hasExtractedLicensingInfos": [],
+    }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--lock", default="Cargo.lock")
+    ap.add_argument("--version", default=None,
+                    help="default: workspace version from Cargo.toml next to the lock")
+    ap.add_argument("--out-dir", default="dist/sbom")
+    args = ap.parse_args(argv)
+
+    lock_path = pathlib.Path(args.lock)
+    if not lock_path.is_file():
+        print(f"generate-sbom: lockfile not found: {lock_path}", file=sys.stderr)
+        return 2
+    version = args.version
+    if not version:
+        cargo_toml = lock_path.parent / "Cargo.toml"
+        try:
+            data = tomllib.loads(cargo_toml.read_text())
+            version = data["workspace"]["package"]["version"]
+        except Exception as exc:  # noqa: BLE001 - report, do not guess
+            print(f"generate-sbom: cannot read version from {cargo_toml}: {exc}",
+                  file=sys.stderr)
+            return 2
+
+    raw, pkgs, workspace, registry = load_lock(lock_path)
+    lock_hash = hashlib.sha256(raw).hexdigest()
+    graph = resolve_deps(pkgs)
+    ts = timestamp()
+    cdx = build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts)
+    spdx = build_spdx(pkgs, workspace, graph, version, lock_hash, ts)
+
+    out = pathlib.Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    cdx_path = out / "sbom.cyclonedx.json"
+    spdx_path = out / "sbom.spdx.json"
+    cdx_path.write_text(json.dumps(cdx, indent=2) + "\n")
+    spdx_path.write_text(json.dumps(spdx, indent=2) + "\n")
+
+    print(f"lock_packages={len(pkgs)} workspace={len(workspace)} registry={len(registry)}")
+    print(f"cyclonedx_components={len(cdx['components'])} file={cdx_path} "
+          f"sha256={hashlib.sha256(cdx_path.read_bytes()).hexdigest()}")
+    print(f"spdx_packages={len(spdx['packages'])} file={spdx_path} "
+          f"sha256={hashlib.sha256(spdx_path.read_bytes()).hexdigest()}")
+    print(f"cargo_lock_sha256={lock_hash}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

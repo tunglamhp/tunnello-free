@@ -21,8 +21,10 @@ router, không cần IP tĩnh phía client.
 > **Trạng thái: lab/preview `v0.1.0-lab.7`, chưa phát hành chính
 > thức.** Kiểm chứng nội bộ: 501 test workspace đạt 3 lần chạy QC
 > độc lập liên tiếp (lab.7), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest nhanh
-> parser/auth đợt lab, đóng gói 13/13, SBOM kèm bản lab, quét OSV
-> 177 package ngoài 0 advisory tại thời điểm đóng gói. Nhưng gói
+> parser/auth đợt lab, đóng gói 13/13. SBOM kèm bản lab: 336
+> package registry, Cargo.lock 343 mục. Quét OSV 177 package ngoài
+> 0 advisory là số cũ đợt lab.1, chưa quét lại toàn bộ tập hiện tại.
+> Nhưng gói
 > **chưa ký số** (`signed=0`), ACME mới cấp wildcard qua Pebble lab
 > local (chứng chỉ không được tin công khai, chưa cấp thật), chưa
 > kiểm chứng WSS qua Internet thật. Đừng dùng cho production quan
@@ -73,6 +75,11 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
+- **Kiểm tra xác định + SBOM validator (lab.8, chưa phát hành)**:
+  số package trong README tính lại từ `Cargo.lock`, claim cấm,
+  guard thương mại và ngân sách size binary bị máy chặn trong CI;
+  SBOM CycloneDX/SPDX qua validator chính thức của CycloneDX/SPDX —
+  [docs/deterministic-checks.md](docs/deterministic-checks.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
   gỡ/rollback một lệnh (staging sandbox; chưa VPS/Internet thật) —
   [docs/install.md](docs/install.md).

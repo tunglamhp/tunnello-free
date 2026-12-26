@@ -129,7 +129,8 @@ Upgrade/rollback/purge details: [install.md](install.md).
 
 ## Not done yet (do not expect these)
 
-Real ACME certificates, signed packages, a dashboard with real TLS,
+Not yet available: real ACME certificates, signed packages, a
+dashboard with real TLS,
 a self-service sign-up portal, custom domains with SNI TLS, HA across
 two real machines, SSO against a real IdP. The full list with
 evidence: [claim-register.md](claim-register.md).
