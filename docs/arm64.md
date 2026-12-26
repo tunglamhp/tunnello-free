@@ -2,7 +2,8 @@
 
 > **Trạng thái trung thực:** build cross `aarch64-unknown-linux-musl`
 > (static) đã xanh và test đã chạy dưới **qemu-user emulation** trên máy
-> x86_64 (đợt lab.3, 2026-12-26, nền `ea5d27f`). **Chưa chạy trên phần
+> x86_64 (lab.3 nền `ea5d27f`; lab.4 đóng gói thành CI/script, nền
+> `32a9900`, cùng ngày 2026-12-26). **Chưa chạy trên phần
 > cứng ARM64 thật**, chưa build target glibc
 > `aarch64-unknown-linux-gnu`, và **không có số hiệu năng ARM64** —
 > thời gian dưới qemu không dùng làm tuyên bố được. Gói phát hành lab
@@ -40,7 +41,61 @@ timeout 10 s (Argon2 debug + emulation) xanh 4/4 ở profile release.
 Cả 3 binary `--help` chạy được dưới qemu (broker/client exit 0; acme
 exit 2 là hành vi CLI của chính nó).
 
-## Cách build cross (đã kiểm chứng trên x86_64)
+Lab.4 chạy lại bằng `scripts/ci-arm64.sh --test` (test profile
+release + shim qemu tự động khi không có binfmt): **một lượt sạch
+duy nhất 344/344 test, 0 fail, 19 test binary**, cả 3 binary trong
+ngân sách (broker 4.107.264 B, client 2.035.272 B, acme 2.574.880 B
+stripped tại thời điểm chạy đó; cây đang có lane khác sửa song song
+nên hash/kích thước broker thay đổi giữa các lượt — số ở đây là ảnh
+chụp của lượt chạy, không phải cam kết tái lập từng byte).
+
+## CI và script (lab.4)
+
+`.github/workflows/ci-arm64.yml` chạy trên push/PR chạm
+`crates/**`, `Cargo.toml`, `Cargo.lock`, chính script/workflow, hoặc
+chạy tay (`workflow_dispatch`). Workflow chỉ provision runner
+(`ubuntu-24.04`: `qemu-user-static` + binfmt handler `qemu-aarch64`,
+rust target `aarch64-unknown-linux-musl`, cache cargo) rồi gọi đúng
+một lệnh mà máy local cũng chạy được, và upload artifact
+`tunnello-arm64-musl` (3 binary stripped + `SHA256SUMS`, giữ 14 ngày):
+
+```sh
+scripts/ci-arm64.sh --test --require-qemu --out-dir dist/arm64
+```
+
+`scripts/ci-arm64.sh` tự làm phần còn lại, local hay CI như nhau:
+
+- Provision zig 0.17.1 ghim cứng: tải từ ziglang.org và verify
+  SHA-256 trước khi dùng (hoặc dùng `$ZIG`/zig trong PATH;
+  `--no-download` cấm tải). Zig chỉ biên dịch C/asm qua wrapper lọc
+  `--target=*` của cc-rs; linker là `rust-lld` trong sysroot;
+  `CFLAGS`/`CXXFLAGS` đặt `-fno-sanitize=undefined` (zig chèn ubsan,
+  rust-lld không có runtime ubsan).
+- Build release 3 binary (`--locked`), strip vào `--out-dir`, kiểm
+  `file` là ELF aarch64 static, kiểm ngân sách kích thước
+  (broker/acme ≤6 MiB, client ≤3 MiB), ghi `SHA256SUMS`.
+- Smoke `--help` dưới qemu (acme exit 2 là hành vi CLI của nó).
+- `--test`: build test binary release của proto/client/acme/broker
+  rồi chạy từng binary dưới qemu, cộng số pass/fail thật và fail
+  nếu có bất kỳ test nào fail. Release là cố ý: debug + Argon2 dưới
+  emulation vượt timeout 10 s của chính test. Test spawn CLI broker
+  cần binfmt handler (CI đăng ký) hoặc shim qemu tạm thời script tự
+  cài/gỡ khi máy local không có binfmt.
+- Máy local: chờ load1 < 6 và giữ build lock
+  `/tmp/tunnello-build.lock` như `scripts/package.sh` (CI tự bỏ qua
+  hai thứ này). `--help` của script liệt kê mọi tuỳ chọn/biến môi
+  trường (`ZIG`, `QEMU_AARCH64`, `--provision-only`, …).
+
+**Workflow chưa chạy thật trên GitHub** tại thời điểm viết (lab.4):
+nó được kiểm chứng bằng cách chạy chính script ở local trên x86_64
+(build + test + đường tải zig verify checksum). Lượt chạy GitHub đầu
+tiên vẫn cần xác nhận binfmt đăng ký được trên runner và cache hoạt
+động như kỳ vọng.
+
+## Cách build cross thủ công (đã kiểm chứng trên x86_64)
+
+Phần này giữ lại để hiểu script làm gì; việc thường ngày dùng
+`scripts/ci-arm64.sh` ở trên.
 
 Cần C compiler cho aarch64 vì `ring` (qua rustls) và `rusqlite`
 bundled (SQLite C) biên dịch mã C — thiếu thì build fail
@@ -90,5 +145,7 @@ qemu-aarch64-static target/aarch64-unknown-linux-musl/debug/<test-binary>
 - Phần cứng ARM64 thật (CPU, kernel/distro, systemd unit trên ARM64).
 - Target glibc `aarch64-unknown-linux-gnu`.
 - Hiệu năng ARM64; crate obs/echo/bench/quic-proto trên ARM64.
-- Pipeline CI chính thức cho cross-build (toolchain trên là bản bổ
-  sung thủ công khi đo, chưa chốt cách provision trong CI).
+- Workflow CI chạy thật trên GitHub (mới kiểm chứng script ở local;
+  xem mục CI ở trên).
+- Tái lập từng byte (hash broker đã thay đổi giữa hai lượt lab.4 khi
+  cây có sửa song song; chưa điều tra tính tái lập trên cây đóng băng).

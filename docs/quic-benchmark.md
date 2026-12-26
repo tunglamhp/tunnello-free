@@ -100,10 +100,10 @@ thuộc, và việc duy trì hai transport (test ma trận ×2).
   regression QC Wave 4 M1), timeout auth, `max_concurrent_bidi_streams`
   và cửa sổ flow-control hữu hạn trong TransportConfig, idle timeout +
   keep-alive có giới hạn. Vượt giới hạn: từ chối/đóng ngay, không xếp
-  hàng vô hạn. **BLOCK điều kiện mở lại (M2):** chưa có ngân sách bộ nhớ
-  tổng (cửa sổ receive/send 64 MiB × số kết nối, buffer stream) và chưa
-  đo RSS dưới tải đầy, chưa có timeout handshake riêng ngoài idle —
-  phải đóng trước mọi tích hợp/phát hành QUIC.
+  hàng vô hạn. **M2 đã đóng ở lab.4 (mục 7):** ngân sách bộ nhớ tổng
+  tính được từ hằng số (201 MiB ≤ trần 256 MiB), timeout handshake
+  riêng 5 giây ngoài idle 30 giây, RSS đo dưới tải đầy thấp xa trần.
+  Đóng M2 không đổi kết luận NO-GO tích hợp QUIC.
 - **Auth token hash như WSS:** stream đầu tiên là control/auth; client
   gửi token trong kênh đã mã hoá TLS 1.3 của QUIC, server băm SHA-256
   và so hằng thời gian với hash đã lưu, đúng mô hình
@@ -190,7 +190,8 @@ Vá sau QC Wave 4 (không đổi kết luận/số đo trên): prototype đạt
 fmt/clippy sạch `-D warnings`, test prototype 11/11 (7 integration +
 4 unit regression: rate-limiter map trần cứng/dọn refill/TTL và Retry
 mặc định bật — M1/M3 mục 3). M2 (ngân sách bộ nhớ tổng + timeout
-handshake riêng) vẫn là BLOCK điều kiện mở lại.
+handshake riêng) lúc đó vẫn là BLOCK điều kiện mở lại; đã đóng ở
+lab.4 (mục 7).
 
 ## 6. Đo lại lab.3: netem thật, đối chứng WSS+TLS (2026-12-26)
 
@@ -242,3 +243,64 @@ kiểm soát replay) kèm **ngưỡng Q4 mới ghi trước khi đo lại**;
 thật, jitter/burst loss, trần băng thông có hàng đợi
 (bufferbloat), nhiều client đồng thời, MTU/fragmentation đường
 thật, CPU khi broker/client tách máy.
+
+## 7. Đóng BLOCK M2: ngân sách bộ nhớ + timeout handshake (lab.4, 2026-12-26)
+
+Phạm vi: chỉ prototype `crates/tunnello-quic-proto`. QUIC vẫn NO-GO
+tích hợp, WSS giữ nguyên; đóng M2 chỉ gỡ một điều kiện mở lại, các
+điều kiện (a), (b), (d), (e) mục 6 còn nguyên.
+
+Trước lab.4: cửa sổ receive 64 MiB + send 64 MiB mỗi kết nối (8 GiB ở
+trần 64 kết nối), buffer echo 256 KiB/stream không trần tổng (4 GiB ở
+64×256 stream), datagram buffer mặc định của quinn ~2,25 MiB/kết nối
+dù prototype không dùng datagram, handshake treo giữ permit tới idle
+timeout 30 giây.
+
+Ngân sách sau lab.4 — mọi hạng mục tính được từ hằng số trong
+`src/lib.rs` (`memory_budget_bytes()`, unit test khóa số):
+
+| Hạng mục | Tính | MiB |
+|---|---|---|
+| Receive window | 64 kết nối × 1 MiB | 64 |
+| Send window | 64 kết nối × 1 MiB | 64 |
+| Buffer echo | semaphore toàn cục 256 stream × 32 KiB | 8 |
+| Dự phòng trạng thái/kết nối (TLS/quinn, stream state, task) | 64 × 1 MiB | 64 |
+| Dự phòng map rate-limiter (≤4.096 bucket) | — | 1 |
+| **Tổng hạch toán** | | **201 ≤ trần 256** |
+
+Stream receive window 256 KiB không cộng thêm: dữ liệu stream đệm
+tính vào cả cửa sổ kết nối nên tổng đệm nhận/kết nối không vượt
+1 MiB. Datagram buffer tắt cả hai chiều. `max_connections` trong
+policy bị kẹp ở 64 để không phá ngân sách. Permit echo lấy trước khi
+accept stream nên stream xếp hàng không giữ task/buffer phía server;
+echo write kẹt quá 30 giây bị cắt, trả permit. Timeout handshake
+riêng 5 giây + auth 5 giây: half-open giữ permit tối đa 10 giây,
+không chờ idle 30 giây (test regression: handshake treo sau Retry bị
+proxy chặn, kết nối không auth, echo 4 MiB/stream và 64 stream đồng
+thời qua cửa sổ mới không deadlock).
+
+Đo RSS thật (release, server/client tách tiến trình qua
+`examples/mem_budget_load.rs`, mẫu VmRSS server mỗi 0,1 giây, máy
+lamqt-ev loopback, load1 đầu các pha 0,99–2,48; baseline server
+~5,3 MiB):
+
+| Pha tải đầy | Peak RSS server | Delta so baseline |
+|---|---|---|
+| 64 kết nối half-open (handshake xong, không auth) | 8.924 KiB | 3.604 KiB |
+| 64 kết nối × 8 stream ghi đầy, không đọc echo (lặp 2 lần) | 88.940 / 91.092 KiB | 83.616 / 85.792 KiB |
+| 64 kết nối × 200 stream mở (12.800 stream, 1 byte/stream) | 16.468 KiB | 11.168 KiB |
+| 32 full-load × 8 stream + 32 half-open đồng thời | 53.136 KiB | 47.852 KiB |
+
+Peak tuyệt đối cao nhất 91.092 KiB ≈ 89 MiB, thấp xa trần 256 MiB và
+dưới tổng hạch toán 201 MiB (không phải mọi cửa sổ đều vật chất hóa
+thành RSS). Ghi chú đo: mở 256 stream dữ liệu/kết nối phía client bị
+chặn chờ credit (stream auth chiếm một credit) nên pha stream dùng
+200/kết nối. Bench cũ chạy lại 1 run hoàn tất (throughput loopback
+1 stream 1.631 Mbit/s, 100 stream 2.663 Mbit/s — một run, không so
+sánh chính thức với số cũ). Test prototype 16/16 (6 unit + 10
+integration), clippy `--all-targets -D warnings` sạch.
+
+**Kết luận M2: ĐÃ ĐÓNG trong prototype.** Còn lại ngoài M2: throughput
+đường sạch, ngưỡng handshake Q4, WAN/VPS thật + UDP qua NAT/firewall
+— QUIC vẫn NO-GO tích hợp cho tới khi các điều kiện đó đóng bằng
+tiêu chí ghi trước mới.

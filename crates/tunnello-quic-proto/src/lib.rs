@@ -24,6 +24,68 @@ pub const MAX_CONNECTIONS: usize = 64;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TOKEN_LEN: usize = 256;
 
+// ---------- memory budget (QC Wave 4 M2, closed lab.4) ----------
+//
+// Hard ceiling for server-side memory attributable to connections, with
+// every term calculable from constants (no term scales with peer input
+// beyond these caps):
+//
+//   receive window   64 conns x 1 MiB   =  64 MiB
+//   send window      64 conns x 1 MiB   =  64 MiB
+//   echo buffers     256 tasks x 32 KiB =   8 MiB  (global semaphore)
+//   per-conn state   64 conns x 1 MiB   =  64 MiB  (reserve: TLS/quinn
+//                    connection state, stream state for <=256 streams,
+//                    crypto buffer, task stacks; verified by the RSS
+//                    full-load measurement in docs/quic-benchmark.md)
+//   rate-limiter map reserve            =   1 MiB  (<=4096 buckets)
+//   ------------------------------------------------
+//   accounted total                     = 201 MiB <= 256 MiB ceiling
+//
+// The remaining 55 MiB of headroom covers allocator fragmentation and
+// endpoint/socket bookkeeping. Terms that do NOT add on top:
+// - stream_receive_window (256 KiB) is subsumed by the connection
+//   receive_window: quinn-proto counts buffered stream data against
+//   both, so total buffered receive data per connection can never
+//   exceed the 1 MiB connection window however many streams are open.
+// - datagram buffers are disabled in transport_config (quinn defaults
+//   would otherwise allow ~2.25 MiB/conn of datagram buffering for a
+//   feature this prototype does not use).
+// Before this budget the windows were 64 MiB receive + 64 MiB send per
+// connection (8 GiB at the connection cap) and each echo stream task
+// held a 256 KiB buffer with no global cap (4 GiB at 64x256 streams).
+pub const RECEIVE_WINDOW_BYTES: u32 = 1024 * 1024;
+pub const SEND_WINDOW_BYTES: u64 = 1024 * 1024;
+pub const STREAM_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
+pub const ECHO_BUFFER_BYTES: usize = 32 * 1024;
+pub const MAX_CONCURRENT_ECHO_STREAMS: usize = 256;
+pub const MEMORY_BUDGET_CEILING_BYTES: usize = 256 * 1024 * 1024;
+const PER_CONNECTION_STATE_RESERVE_BYTES: usize = 1024 * 1024;
+const RATE_LIMITER_RESERVE_BYTES: usize = 1024 * 1024;
+
+/// Accounted worst-case server memory under the caps above. Must stay
+/// at or below MEMORY_BUDGET_CEILING_BYTES (unit-tested).
+pub const fn memory_budget_bytes() -> usize {
+    MAX_CONNECTIONS
+        * (RECEIVE_WINDOW_BYTES as usize
+            + SEND_WINDOW_BYTES as usize
+            + PER_CONNECTION_STATE_RESERVE_BYTES)
+        + MAX_CONCURRENT_ECHO_STREAMS * ECHO_BUFFER_BYTES
+        + RATE_LIMITER_RESERVE_BYTES
+}
+
+/// A validated handshake that does not complete within this bound is
+/// abandoned and its connection permit freed, instead of holding the
+/// permit until the 30 s idle timeout (QC Wave 4 M2). Auth after the
+/// handshake has its own AUTH_TIMEOUT bound, so a half-open connection
+/// can hold a permit for at most HANDSHAKE_TIMEOUT + AUTH_TIMEOUT.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An echo stream whose peer does not drain a single 32 KiB chunk
+/// within this bound is dropped, freeing its echo permit and buffer
+/// instead of holding them for as long as the peer keeps the
+/// connection alive without reading.
+const ECHO_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 // ---------- token hash (same model as tunnello-proto::token) ----------
 
 pub fn hash_token_hex(token: &str) -> String {
@@ -169,9 +231,18 @@ fn transport_config() -> quinn::TransportConfig {
     let mut tc = quinn::TransportConfig::default();
     tc.max_concurrent_bidi_streams(MAX_STREAMS.into());
     tc.max_concurrent_uni_streams(0u32.into());
-    tc.stream_receive_window((8 * 1024 * 1024u32).into());
-    tc.receive_window((64 * 1024 * 1024u32).into());
-    tc.send_window(64 * 1024 * 1024);
+    // Budgeted windows (M2): see the memory-budget accounting at the
+    // constants. 1 MiB per connection still allows ~200 Mbit/s per
+    // connection at 40 ms RTT, far above the impaired-link rates this
+    // prototype measured; loopback throughput is RTT-bound near zero.
+    tc.stream_receive_window(STREAM_RECEIVE_WINDOW_BYTES.into());
+    tc.receive_window(RECEIVE_WINDOW_BYTES.into());
+    tc.send_window(SEND_WINDOW_BYTES);
+    // No datagrams in this prototype: disable both buffers so the
+    // quinn defaults (~1.25 MiB receive + 1 MiB send per connection)
+    // cannot silently blow the budget.
+    tc.datagram_receive_buffer_size(None);
+    tc.datagram_send_buffer_size(0);
     tc.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     tc.keep_alive_interval(Some(Duration::from_secs(10)));
     tc
@@ -305,7 +376,16 @@ pub fn make_client_config(pinned_cert_der: &[u8]) -> Result<quinn::ClientConfig,
 #[derive(Clone, Copy)]
 pub struct ServerPolicy {
     pub require_retry: bool,
+    /// Clamped to MAX_CONNECTIONS in spawn_server: the memory budget
+    /// is computed at that cap and a larger policy value must not be
+    /// able to silently exceed it.
     pub max_connections: usize,
+    /// Bound on completing the QUIC/TLS handshake after address
+    /// validation (M2). Tests may shorten it; production default is
+    /// HANDSHAKE_TIMEOUT.
+    pub handshake_timeout: Duration,
+    /// Bound on presenting a valid token after the handshake.
+    pub auth_timeout: Duration,
 }
 
 impl Default for ServerPolicy {
@@ -318,6 +398,8 @@ impl Default for ServerPolicy {
         Self {
             require_retry: true,
             max_connections: MAX_CONNECTIONS,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            auth_timeout: AUTH_TIMEOUT,
         }
     }
 }
@@ -358,7 +440,18 @@ pub fn spawn_server(
     let (a2, r2, t2) = (accepted.clone(), rejected_auth.clone(), retried.clone());
     let ep = endpoint.clone();
     let task = tokio::spawn(async move {
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(policy.max_connections));
+        // Clamp to the budgeted cap (M2): memory_budget_bytes() is
+        // computed at MAX_CONNECTIONS, so a larger policy value must
+        // not raise the real ceiling.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(
+            policy.max_connections.clamp(1, MAX_CONNECTIONS),
+        ));
+        // Global echo-buffer budget (M2): at most
+        // MAX_CONCURRENT_ECHO_STREAMS stream tasks hold an
+        // ECHO_BUFFER_BYTES buffer at once, across all connections.
+        // Further streams wait for a permit before allocating; their
+        // received data stays bounded by the connection window.
+        let echo_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ECHO_STREAMS));
         while let Some(incoming) = ep.accept().await {
             let remote = incoming.remote_address();
             if policy.require_retry && !incoming.remote_address_validated() {
@@ -388,27 +481,54 @@ pub fn spawn_server(
             };
             let hash = expected_token_hash.clone();
             let (a3, r3) = (a2.clone(), r2.clone());
+            let echo_semaphore = echo_semaphore.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                // Handshake timeout (M2): a validated peer that never
+                // completes the handshake frees its permit after
+                // policy.handshake_timeout, not after the 30 s idle
+                // timeout. Dropping the Connecting future abandons
+                // the half-open connection state.
                 let conn = match incoming.accept() {
-                    Ok(c) => match c.await {
-                        Ok(conn) => conn,
-                        Err(_) => return,
+                    Ok(c) => match tokio::time::timeout(policy.handshake_timeout, c).await {
+                        Ok(Ok(conn)) => conn,
+                        _ => return,
                     },
                     Err(_) => return,
                 };
-                if !authenticate(&conn, &hash).await {
+                if !authenticate(&conn, &hash, policy.auth_timeout).await {
                     r3.fetch_add(1, Ordering::Relaxed);
                     conn.close(1u32.into(), b"auth failed");
                     return;
                 }
                 a3.fetch_add(1, Ordering::Relaxed);
-                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                loop {
+                    // Acquire the echo permit BEFORE accepting the next
+                    // stream (M2): queued streams then hold no task and
+                    // no buffer on this side; their data stays in the
+                    // connection receive window. At most MAX_CONNECTIONS
+                    // permits can be held by idle accept loops waiting
+                    // for a stream, the rest serve active echo streams.
+                    let echo_permit = match echo_semaphore.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    };
+                    let (mut send, mut recv) = match conn.accept_bi().await {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
                     tokio::spawn(async move {
-                        let mut buf = vec![0u8; 256 * 1024];
+                        let _echo_permit = echo_permit;
+                        let mut buf = vec![0u8; ECHO_BUFFER_BYTES];
                         while let Ok(Some(n)) = recv.read(&mut buf).await {
-                            if send.write_all(&buf[..n]).await.is_err() {
-                                break;
+                            match tokio::time::timeout(
+                                ECHO_WRITE_TIMEOUT,
+                                send.write_all(&buf[..n]),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                _ => break,
                             }
                         }
                         let _ = send.finish();
@@ -428,7 +548,7 @@ pub fn spawn_server(
     })
 }
 
-async fn authenticate(conn: &quinn::Connection, expected_hash: &str) -> bool {
+async fn authenticate(conn: &quinn::Connection, expected_hash: &str, timeout: Duration) -> bool {
     let fut = async {
         let (mut send, mut recv) = conn.accept_bi().await.ok()?;
         let mut buf = vec![0u8; MAX_TOKEN_LEN];
@@ -452,10 +572,7 @@ async fn authenticate(conn: &quinn::Connection, expected_hash: &str) -> bool {
         let _ = send.finish();
         Some(ok)
     };
-    matches!(
-        tokio::time::timeout(AUTH_TIMEOUT, fut).await,
-        Ok(Some(true))
-    )
+    matches!(tokio::time::timeout(timeout, fut).await, Ok(Some(true)))
 }
 
 pub async fn read_exact(recv: &mut quinn::RecvStream, buf: &mut [u8]) -> Result<(), BoxError> {
@@ -581,5 +698,33 @@ mod tests {
     #[test]
     fn server_policy_requires_retry_by_default() {
         assert!(ServerPolicy::default().require_retry);
+    }
+
+    /// QC Wave 4 M2 regression: the accounted worst case at the
+    /// connection cap must stay under the stated ceiling, and the
+    /// per-stream window must stay subsumed by the connection window
+    /// (raising either without redoing the accounting fails here).
+    #[test]
+    fn memory_budget_fits_ceiling() {
+        assert_eq!(memory_budget_bytes(), 201 * 1024 * 1024);
+        assert!(memory_budget_bytes() <= MEMORY_BUDGET_CEILING_BYTES);
+        const _: () = assert!(STREAM_RECEIVE_WINDOW_BYTES <= RECEIVE_WINDOW_BYTES);
+        // Echo buffers are a global term, not per-connection.
+        assert_eq!(
+            MAX_CONCURRENT_ECHO_STREAMS * ECHO_BUFFER_BYTES,
+            8 * 1024 * 1024
+        );
+    }
+
+    /// QC Wave 4 M2 regression: handshake and auth each have their
+    /// own timeout well below the 30 s idle timeout, so a half-open
+    /// connection cannot hold a permit for the idle duration.
+    #[test]
+    fn handshake_and_auth_timeouts_are_below_idle() {
+        let policy = ServerPolicy::default();
+        assert_eq!(policy.handshake_timeout, HANDSHAKE_TIMEOUT);
+        assert!(policy.handshake_timeout < Duration::from_secs(30));
+        assert!(policy.auth_timeout < Duration::from_secs(30));
+        assert!(policy.handshake_timeout + policy.auth_timeout < Duration::from_secs(30));
     }
 }

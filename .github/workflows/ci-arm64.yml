@@ -1,0 +1,87 @@
+# ARM64 (aarch64-unknown-linux-musl) cross build + qemu test.
+#
+# All real work lives in scripts/ci-arm64.sh so the same command runs
+# locally; this workflow only provisions the runner (rust target,
+# qemu-user-static + binfmt handler) and uploads the stripped
+# binaries. Qemu-user is emulation: a green run proves the cross
+# build and test behaviour under emulation, not real ARM64 hardware
+# and not ARM64 performance. See docs/arm64.md.
+name: CI ARM64
+
+"on":
+  push:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/ci-arm64.sh"
+      - ".github/workflows/ci-arm64.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/ci-arm64.sh"
+      - ".github/workflows/ci-arm64.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64-musl:
+    name: aarch64 musl cross + qemu test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install qemu-user-static and binfmt handler
+        # The binfmt handler lets tests that spawn the aarch64 broker
+        # CLI exec it directly; without it they fail with
+        # "Exec format error" even though the binary is correct.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-user-static binfmt-support file
+          sudo update-binfmts --enable qemu-aarch64 || true
+          ls /proc/sys/fs/binfmt_misc/
+          test -e /proc/sys/fs/binfmt_misc/qemu-aarch64 \
+            || test -e /proc/sys/fs/binfmt_misc/qemu-aarch64-static
+          qemu-aarch64-static --version
+
+      - name: Install Rust target aarch64-unknown-linux-musl
+        run: |
+          rustc --version
+          rustup target add aarch64-unknown-linux-musl
+
+      - name: Cache cargo registry and target dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: arm64-musl-${{ hashFiles('Cargo.lock', 'scripts/ci-arm64.sh') }}
+          restore-keys: |
+            arm64-musl-
+
+      - name: Cross build, size budgets, qemu smoke + tests
+        # zig is downloaded pinned + SHA-256-verified by the script.
+        run: scripts/ci-arm64.sh --test --require-qemu --out-dir dist/arm64
+
+      - name: Upload stripped ARM64 binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnello-arm64-musl
+          path: dist/arm64/
+          if-no-files-found: error
+          retention-days: 14

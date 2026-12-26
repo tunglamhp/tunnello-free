@@ -18,9 +18,9 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.3`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 394 test workspace đạt 3 lần chạy liên
-> tiếp, pentest staging độc lập 85 kiểm tra (Wave 6) + pentest nhanh
+> **Trạng thái: lab/preview `v0.1.0-lab.4`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 398 test workspace đạt 3 lần chạy QC
+> độc lập liên tiếp (lab.4), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest nhanh
 > parser/auth đợt lab, đóng gói 13/13, SBOM kèm bản lab, quét OSV
 > 177 package ngoài 0 advisory tại thời điểm đóng gói. Nhưng gói
 > **chưa ký số** (`signed=0`), ACME mới cấp wildcard qua Pebble lab
@@ -52,10 +52,14 @@ router, không cần IP tĩnh phía client.
 - Client đích local cố định — broker không ép nối host/port tuỳ ý.
   ACME DNS-01 tách quyền, broker không thấy DNS token
   ([docs/acme.md](docs/acme.md)). QUIC đã đo prototype, kể cả đo lại
-  netem thật đối chứng WSS+TLS ở lab.3: **NO-GO tích hợp**, WSS là
+  netem thật đối chứng WSS+TLS ở lab.3 và đóng ngân sách bộ nhớ M2
+  trong prototype ở lab.4: **vẫn NO-GO tích hợp**, WSS là
   transport duy nhất ([docs/quic-benchmark.md](docs/quic-benchmark.md)).
 - Build cross ARM64 musl static đã xanh + test dưới qemu emulation
-  (chưa phần cứng ARM64 thật) — [docs/arm64.md](docs/arm64.md).
+  (chưa phần cứng ARM64 thật); lab.4 đóng gói thành
+  `scripts/ci-arm64.sh` + workflow CI (script đã kiểm chứng local
+  344/344 test qemu một lượt sạch, workflow chưa chạy trên GitHub)
+  — [docs/arm64.md](docs/arm64.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
   gỡ/rollback một lệnh (staging sandbox; chưa VPS/Internet thật) —
   [docs/install.md](docs/install.md).
@@ -69,11 +73,14 @@ Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream); 1.000 stream theo
 stripped đợt lab: broker 4.374.744 B (trần 6 MiB), client
 2.228.704 B (trần 3 MiB), acme 2.863.048 B. Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
-50 phiên 17.380 KiB, **đỉnh login Argon2 25,5 MiB — đừng đặt giới
-hạn bộ nhớ cứng 16 MiB**; cold start broker tới `/readyz` HTTPS
-trung vị 8,71 ms — [docs/resource-budget.md](docs/resource-budget.md).
-ARM64 musl stripped: broker 4.107.392 B, client 2.035.336 B (dưới
-ngân sách; qemu emulation, chưa máy ARM64 thật).
+50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
+trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng
+thời (+4 chờ, quá thì 429) chặn đỉnh 8 login đồng thời từ
+162.552 KiB xuống ~46,7 MiB VmHWM; ngân sách RAM ba mức đã chốt
+(rỗi ≤16 MiB, đỉnh ≤64 MiB ở ≤50 phiên — **đừng đặt giới hạn bộ
+nhớ cứng 16 MiB**) — [docs/resource-budget.md](docs/resource-budget.md).
+ARM64 musl stripped (lab.4): broker 4.107.264 B, client
+2.035.272 B (dưới ngân sách; qemu emulation, chưa máy ARM64 thật).
 
 ## Bảo mật nói thẳng
 

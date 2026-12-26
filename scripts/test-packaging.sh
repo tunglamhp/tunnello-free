@@ -143,7 +143,7 @@ check1() {
     # both as tarball entries and as MANIFEST-hashed files.
     local listing required
     listing="$(tar -tzf "$TARBALL")"
-    for required in scripts/doctor.sh docs/dashboard.md \
+    for required in scripts/doctor.sh scripts/ci-arm64.sh docs/dashboard.md \
                     docs/token-quota.md docs/observability.md \
                     docs/custom-domain.md docs/quic-benchmark.md docs/abuse.md \
                     docs/arm64.md docs/resource-budget.md \

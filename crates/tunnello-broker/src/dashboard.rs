@@ -20,6 +20,13 @@
 //! - Login failures are rate-limited per source address with a
 //!   doubling lockout; error text never reveals whether a password
 //!   was close or an account exists.
+//! - Every Argon2 operation (login verify, password change, user
+//!   create/reset) runs through one bounded gate (`Argon2Gate`):
+//!   at most 2 concurrent + 4 queued, then fail-closed `429`.
+//!   Argon2id's default working set is ~19 MiB per operation, so
+//!   unbounded concurrent logins were a memory-exhaustion vector
+//!   (measured lab.4: 8 concurrent logins peaked at ~159 MiB RSS
+//!   before the gate). See `docs/resource-budget.md`.
 //! - RBAC (Wave 6): viewer/operator/admin/owner, enforced
 //!   server-side on every route via `rbac::ROUTE_POLICY`. The
 //!   password-file account is the bootstrap `owner`; extra users
@@ -41,6 +48,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -50,7 +58,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
@@ -200,6 +208,120 @@ fn verify_admin_password(phc: &str, password: &str) -> bool {
     }
 }
 
+/// Argon2 concurrency budget (lab.4, `docs/resource-budget.md`).
+/// One operation allocates the Argon2id default working set
+/// (m = 19,456 KiB) plus overhead; measured on lamqt-ev the broker
+/// RSS peak grew ~19.6 MiB per extra concurrent login, unbounded
+/// (1/2/4/8 concurrent logins: VmHWM 25.4/44.5/82.6/158.7 MiB).
+/// Capping at 2 concurrent bounds the Argon2 peak delta to
+/// ~39 MiB regardless of how many login attempts arrive; a short
+/// queue absorbs a legitimate burst (a few operators signing in
+/// at once), and anything beyond it fails closed with `429`
+/// instead of allocating. These are constants, not operator
+/// knobs, so the memory budget stays computable from the code.
+pub(crate) const ARGON2_MAX_CONCURRENT: usize = 2;
+pub(crate) const ARGON2_MAX_QUEUED: usize = 4;
+/// Longest a queued operation waits for a slot. One verify took
+/// ~46 ms on the lab host; even a 10x slower VPS drains the full
+/// queue (2 rounds) in ~1 s, so 5 s only trips under real overload.
+pub(crate) const ARGON2_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The gate is full (or the queue wait timed out): the operation
+/// did not run. Callers must fail closed (`429`, no state change)
+/// and must not record it as a password failure — the password
+/// was never checked, and counting it would let a flood lock out
+/// a legitimate operator's address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Argon2Busy;
+
+/// Admission slot (running or queued). Released on drop, including
+/// queue timeout and caller cancellation.
+struct Argon2Admission {
+    in_system: Arc<AtomicUsize>,
+}
+
+impl Drop for Argon2Admission {
+    fn drop(&mut self) {
+        self.in_system.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Bounded-concurrency gate for every Argon2 operation in this
+/// process. The permit and the admission slot move into the
+/// blocking task, so they are held for the whole Argon2 run even
+/// if the awaiting request future is cancelled (client disconnect
+/// cannot free a slot while its Argon2 allocation is still live).
+pub(crate) struct Argon2Gate {
+    semaphore: Arc<Semaphore>,
+    in_system: Arc<AtomicUsize>,
+    max_in_system: usize,
+    queue_timeout: Duration,
+}
+
+impl Argon2Gate {
+    fn new(max_concurrent: usize, max_queued: usize, queue_timeout: Duration) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            in_system: Arc::new(AtomicUsize::new(0)),
+            max_in_system: max_concurrent + max_queued,
+            queue_timeout,
+        }
+    }
+
+    async fn run<T, F>(&self, work: F) -> Result<T, Argon2Busy>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        // Admission first: running + queued is bounded, so a flood
+        // cannot pile up unbounded waiting tasks either.
+        let mut current = self.in_system.load(Ordering::SeqCst);
+        loop {
+            if current >= self.max_in_system {
+                return Err(Argon2Busy);
+            }
+            match self.in_system.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        let admission = Argon2Admission {
+            in_system: self.in_system.clone(),
+        };
+        let permit = match timeout(self.queue_timeout, self.semaphore.clone().acquire_owned()).await
+        {
+            Ok(Ok(permit)) => permit,
+            // Queue timeout or a closed semaphore: fail closed.
+            // `admission` drops here, freeing the queue slot.
+            _ => return Err(Argon2Busy),
+        };
+        // Argon2 is deliberately expensive; keep it off the async
+        // workers. A panicked blocking task also fails closed.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _admission = admission;
+            work()
+        })
+        .await
+        .map_err(|_| Argon2Busy)
+    }
+}
+
+impl Default for Argon2Gate {
+    fn default() -> Self {
+        Self::new(
+            ARGON2_MAX_CONCURRENT,
+            ARGON2_MAX_QUEUED,
+            ARGON2_QUEUE_TIMEOUT,
+        )
+    }
+}
+
 fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     OsRng.fill_bytes(&mut buf);
@@ -287,6 +409,8 @@ pub(crate) struct DashboardState {
     /// generation are dead even if their record lingers.
     generation: std::sync::atomic::AtomicU64,
     login_guard: Mutex<HashMap<IpAddr, LoginGuardEntry>>,
+    /// Bounds concurrent Argon2 memory (see `Argon2Gate`).
+    argon2_gate: Argon2Gate,
     oidc: Option<Arc<OidcClient>>,
     totp: Option<Arc<TotpGuard>>,
 }
@@ -303,6 +427,7 @@ impl DashboardState {
             sessions: Mutex::new(HashMap::new()),
             generation: std::sync::atomic::AtomicU64::new(1),
             login_guard: Mutex::new(HashMap::new()),
+            argon2_gate: Argon2Gate::default(),
             oidc: config.oidc.clone().map(|c| Arc::new(OidcClient::new(c))),
             totp: match &config.totp {
                 Some(totp) => Some(Arc::new(TotpGuard::load(totp)?)),
@@ -1293,10 +1418,27 @@ async fn login_post(
             .store()
             .and_then(|store| store.get_dashboard_user(&actor.username).ok().flatten())
             .is_some_and(|u| u.disabled_at.is_none());
-    // Argon2 is deliberately expensive; keep it off the async workers.
-    let ok = tokio::task::spawn_blocking(move || verify_admin_password(&phc, &password))
+    // Through the Argon2 gate: bounded concurrency + queue, then
+    // fail-closed 429. A busy rejection is not a password failure
+    // (never recorded in the login guard) and is identical for
+    // known and unknown usernames.
+    let ok = match dash
+        .argon2_gate
+        .run(move || verify_admin_password(&phc, &password))
         .await
-        .unwrap_or(false);
+    {
+        Ok(ok) => ok,
+        Err(Argon2Busy) => {
+            state.audit("admin_login_argon2_busy", None, "via=dashboard");
+            return login_page(
+                dash,
+                theme,
+                Some("Hệ thống đang bận xác thực đăng nhập. Hãy đợi vài giây rồi thử lại."),
+                429,
+            )
+            .with_header("Retry-After", "2".to_string());
+        }
+    };
     if !ok || !known_actor {
         if dash.record_login_failure(req.peer.ip()) {
             state.audit("admin_login_lockout", None, "via=dashboard");
@@ -1877,9 +2019,21 @@ async fn password_change(
         }
     };
     let check = current.clone();
-    let ok = tokio::task::spawn_blocking(move || verify_admin_password(&phc, &check))
+    let ok = match dash
+        .argon2_gate
+        .run(move || verify_admin_password(&phc, &check))
         .await
-        .unwrap_or(false);
+    {
+        Ok(ok) => ok,
+        Err(Argon2Busy) => {
+            return notice(
+                429,
+                "Hệ thống đang bận xác thực. Mật khẩu chưa thay đổi, \
+                 hãy thử lại sau vài giây."
+                    .into(),
+            )
+        }
+    };
     if !ok {
         return notice(
             401,
@@ -1908,10 +2062,21 @@ async fn password_change(
             }
         }
     }
-    let new_hash = match tokio::task::spawn_blocking(move || hash_admin_password(&new)).await {
+    let new_hash = match dash
+        .argon2_gate
+        .run(move || hash_admin_password(&new))
+        .await
+    {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => return notice(400, format!("Chưa đổi được mật khẩu: {e}.")),
-        Err(_) => return notice(500, "Chưa đổi được mật khẩu. Hãy thử lại.".into()),
+        Err(Argon2Busy) => {
+            return notice(
+                429,
+                "Hệ thống đang bận xác thực. Mật khẩu chưa thay đổi, \
+                 hãy thử lại sau vài giây."
+                    .into(),
+            )
+        }
     };
     if actor.username == BOOTSTRAP_OWNER {
         if let Some(path) = &dash.password_file {
@@ -2003,7 +2168,11 @@ async fn user_create(
         );
         return forbidden_page(dash, theme, csrf);
     }
-    let hash = match tokio::task::spawn_blocking(move || hash_admin_password(&password)).await {
+    let hash = match dash
+        .argon2_gate
+        .run(move || hash_admin_password(&password))
+        .await
+    {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
             return user_notice(
@@ -2016,15 +2185,17 @@ async fn user_create(
                 format!("Chưa tạo được người dùng: {e}."),
             )
         }
-        Err(_) => {
+        Err(Argon2Busy) => {
             return user_notice(
                 state,
                 dash,
                 theme,
                 csrf,
                 actor,
-                500,
-                "Chưa tạo được người dùng. Hãy thử lại.".into(),
+                429,
+                "Hệ thống đang bận xác thực. Chưa tạo được người dùng, \
+                 hãy thử lại sau vài giây."
+                    .into(),
             )
         }
     };
@@ -2232,7 +2403,11 @@ async fn user_password(
         return forbidden_page(dash, theme, csrf);
     }
     let password = req.form.get("password").cloned().unwrap_or_default();
-    let hash = match tokio::task::spawn_blocking(move || hash_admin_password(&password)).await {
+    let hash = match dash
+        .argon2_gate
+        .run(move || hash_admin_password(&password))
+        .await
+    {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
             return user_notice(
@@ -2245,15 +2420,17 @@ async fn user_password(
                 format!("Chưa đặt lại được mật khẩu: {e}."),
             )
         }
-        Err(_) => {
+        Err(Argon2Busy) => {
             return user_notice(
                 state,
                 dash,
                 theme,
                 csrf,
                 actor,
-                500,
-                "Chưa đặt lại được mật khẩu. Hãy thử lại.".into(),
+                429,
+                "Hệ thống đang bận xác thực. Mật khẩu chưa thay đổi, \
+                 hãy thử lại sau vài giây."
+                    .into(),
             )
         }
     };
@@ -4184,6 +4361,81 @@ mod tests {
             esc("<script>alert('x')</script>"),
             "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"
         );
+    }
+
+    #[tokio::test]
+    async fn argon2_gate_caps_concurrency_and_rejects_overflow() {
+        // 2 running + 1 queued admitted; the 4th concurrent caller
+        // fails closed instead of allocating a 3rd Argon2 working
+        // set. Work sleeps long enough that all four callers
+        // overlap deterministically.
+        let gate = Arc::new(Argon2Gate::new(2, 1, Duration::from_secs(5)));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let gate = gate.clone();
+            let running = running.clone();
+            let peak = peak.clone();
+            tasks.push(tokio::spawn(async move {
+                gate.run(move || {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(200));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    now
+                })
+                .await
+            }));
+        }
+        let mut ok = 0;
+        let mut busy = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => ok += 1,
+                Err(Argon2Busy) => busy += 1,
+            }
+        }
+        assert_eq!((ok, busy), (3, 1), "2 running + 1 queued, 1 rejected");
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "never 3 concurrent");
+        assert_eq!(gate.in_system.load(Ordering::SeqCst), 0, "slots released");
+    }
+
+    #[tokio::test]
+    async fn argon2_gate_queue_timeout_fails_closed_and_releases() {
+        let gate = Arc::new(Argon2Gate::new(1, 1, Duration::from_millis(50)));
+        let started = Arc::new(AtomicUsize::new(0));
+        let first = {
+            let gate = gate.clone();
+            let started = started.clone();
+            tokio::spawn(async move {
+                gate.run(move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(300));
+                    1
+                })
+                .await
+            })
+        };
+        // Wait until the first operation is actually running.
+        while started.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Queued behind it, the wait exceeds the 50 ms budget.
+        let second = gate.run(|| 2).await;
+        assert_eq!(second, Err(Argon2Busy), "queue timeout fails closed");
+        assert_eq!(first.await.unwrap(), Ok(1));
+        // Admission was released on both paths: the gate works again.
+        assert_eq!(gate.run(|| 3).await, Ok(3));
+        assert_eq!(gate.in_system.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn argon2_gate_panic_fails_closed_and_releases() {
+        let gate = Argon2Gate::new(1, 0, Duration::from_secs(5));
+        let panicked: Result<(), Argon2Busy> = gate.run(|| panic!("boom")).await;
+        assert_eq!(panicked, Err(Argon2Busy));
+        assert_eq!(gate.run(|| 7).await, Ok(7), "slot released after panic");
     }
 
     #[test]
