@@ -799,8 +799,8 @@ fn email_normalization_is_strict() {
 }
 
 #[test]
-fn schema_v7_database_migrates_to_v8_with_legacy_customer() {
-    assert_eq!(SCHEMA_VERSION, 8);
+fn schema_v7_database_migrates_to_current_with_legacy_customer() {
+    assert_eq!(SCHEMA_VERSION, 9);
     let dir = std::env::temp_dir().join(format!(
         "tunnello-portal-email-migration-{}",
         std::process::id()
@@ -835,7 +835,7 @@ fn schema_v7_database_migrates_to_v8_with_legacy_customer() {
         conn.pragma_update(None, "user_version", 7).unwrap();
     }
     let store = TokenStore::open(&path).expect("v7 opens and migrates");
-    assert_eq!(store.schema_version().unwrap(), 8);
+    assert_eq!(store.schema_version().unwrap(), 9);
     let legacy = store.get_portal_customer("khach-cu").unwrap().unwrap();
     assert_eq!(legacy.email, None, "legacy customer has no email yet");
     assert!(legacy.email_verified_at.is_none());

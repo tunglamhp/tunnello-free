@@ -20,6 +20,7 @@ pub mod ha;
 pub mod mail;
 pub mod portal;
 pub mod portal_mfa;
+pub mod portal_webauthn;
 pub mod quota;
 pub mod rbac;
 mod session;
@@ -79,6 +80,11 @@ pub use portal_mfa::{
     PortalMfaProof, PortalMfaStatus, PORTAL_MFA_ENROLL_MAX_PER_HOUR, PORTAL_MFA_ENROLL_TTL_SECS,
     PORTAL_MFA_LOCK_BASE_SECS, PORTAL_MFA_LOCK_MAX_SECS, PORTAL_MFA_MAX_FAILURES,
     PORTAL_MFA_PENDING_TTL_SECS, PORTAL_MFA_RECOVERY_CODES, PORTAL_MFA_STEP_UP_SECS,
+};
+pub use portal_webauthn::{
+    PortalPasskeyError, PortalPasskeyInfo, PortalWebauthnConfig, PORTAL_PASSKEY_CEREMONY_TTL_SECS,
+    PORTAL_PASSKEY_LABEL_MAX_CHARS, PORTAL_PASSKEY_MAX_PER_CUSTOMER,
+    PORTAL_PASSKEY_START_MAX_PER_HOUR,
 };
 pub use quota::{
     presented_hash_prefix, utc_period, AuthGuard, AuthPolicy, ChargeOutcome, Direction,

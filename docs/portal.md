@@ -1,4 +1,4 @@
-# Cổng khách hàng tự phục vụ (lab.5 + email/MFA lab.6, staging)
+# Cổng khách hàng tự phục vụ (lab.5 + email/MFA lab.6 + passkey lab.7, staging)
 
 Cổng khách hàng là bề mặt thứ hai trên cùng listener của dashboard,
 tại `/portal`, **tách quyền quản trị tuyệt đối**: khách tự đăng ký,
@@ -6,8 +6,11 @@ tại `/portal`, **tách quyền quản trị tuyệt đối**: khách tự đă
 tên miền riêng và gửi báo cáo lạm dụng — không có bất kỳ quyền admin
 nào. Lab.6 thêm xác minh email + đặt lại mật khẩu với **thư mock
 tuyệt đối** (không SMTP thật, không credential, không gửi đi đâu)
-và MFA TOTP cho khách. Đây là bản staging: **chưa thu tiền, chưa
-phải phát hành thương mại**.
+và MFA TOTP cho khách; lab.7 thêm passkey (WebAuthn) làm yếu tố thứ
+hai thay thế mã TOTP cho khách đã bật MFA. Đây là bản staging:
+**chưa thu tiền, chưa phải phát hành thương mại**. Passkey **chưa
+thử trên trình duyệt/thiết bị thật** — bằng chứng hiện có là
+authenticator ảo ký thật trong test (xem mục passkey).
 
 ## Bật cổng (mặc định tắt)
 
@@ -35,6 +38,14 @@ tunnello-broker serve --db broker.db \
   thêm một file `.eml` quyền 0600 trong thư mục 0700 đó để nhà vận
   hành staging đọc/chuyển tay. File chứa link dùng một lần nên phải
   coi như bí mật và xoá sau khi dùng.
+- `--portal-webauthn-rp-id <domain>` + `--portal-webauthn-origin
+  <https://host>` (lab.7, phải đi cặp và cùng `--portal`): khoá
+  relying party của passkey. Origin phải là https (http chỉ cho
+  `localhost` khi staging dev), RP ID phải là host của origin hoặc
+  hậu tố miền của nó; cấu hình sai thì broker từ chối khởi động.
+  Giá trị **không bao giờ** suy từ header `Host`/`Origin` của yêu
+  cầu. Không cấu hình thì route passkey trả 503 và TOTP vẫn là yếu
+  tố thứ hai duy nhất (không hạ xuống một yếu tố).
 - Không bật `--portal` thì `/portal*` trả 404 như mọi đường dẫn lạ.
   Đăng ký công khai là lựa chọn staging của người vận hành, không
   bao giờ tự xuất hiện trên bản cài sẵn có.
@@ -176,6 +187,40 @@ thì phiên hiện tại chết ở yêu cầu kế tiếp.
   phiên phía máy chủ; biểu mẫu không nêu tài khoản. Khách khác
   không xem/tắt/xác nhận được MFA của tenant khác.
 
+## Passkey / WebAuthn (lab.7, staging)
+
+Phạm vi hẹp, fail-closed — passkey là **yếu tố thứ hai thay thế**
+cho khách **đã bật TOTP MFA**, không phải đăng nhập không mật khẩu
+và không đứng một mình:
+
+- Bật tại `/portal/security`: cần TOTP đang bật + nhập lại mật
+  khẩu + lần xác thực gần nhất trong 10 phút (step-up). Tối đa 10
+  passkey/khách. Thêm/thu hồi đều đăng xuất mọi phiên khác.
+- Dùng thay mã 6 số tại thử thách đăng nhập và step-up. Mất thiết
+  bị thì đường khôi phục vẫn là ứng dụng TOTP/mã khôi phục. Tắt
+  TOTP sẽ **thu hồi mọi passkey**. Thu hồi từng passkey cần mật
+  khẩu + step-up mới.
+- Xác minh ceremony (challenge, origin, RP ID hash, user
+  verification, chữ ký, bộ đếm chống clone) do thư viện
+  `webauthn-rs` 0.6 (dự án Kanidm, thuần Rust, không OpenSSL) đảm
+  nhiệm; không tự chế mật mã. Attestation conveyance `none`:
+  không thu thập/khẳng định model authenticator.
+- Challenge sống phía máy chủ, gắn một phiên, dùng một lần (huỷ
+  sau lần finish bất kể kết quả), hết hạn 300 giây. Credential lưu
+  SQLite schema v9 (chỉ vật liệu khoá công khai), `credential_id`
+  duy nhất toàn cục kể cả sau thu hồi, mọi thao tác khoá theo
+  `(username, account_id)` từ phiên. User handle là UUID mờ lưu
+  phía máy chủ, không phải tên khách.
+- Trang có nút passkey mới nhúng script ceremony và nhận CSP riêng
+  (`script-src 'unsafe-inline'; connect-src 'self'`); mọi trang
+  khác giữ CSP không-script mặc định.
+- **Chưa chứng minh:** trình duyệt/thiết bị thật (platform
+  passkey, khoá bảo mật, đồng bộ passkey, Android/iOS), attestation
+  model, đăng nhập không mật khẩu/discoverable credential. Test
+  hiện tại dùng authenticator ảo ES256 ký thật qua đúng đường xác
+  minh production (đăng ký, thử thách, step-up, replay, clone bộ
+  đếm, sai origin, thiếu UV, cách ly tenant, thu hồi, tắt TOTP).
+
 ## Chưa có / BLOCK giữ nguyên
 
 - Chưa có SMTP thật (provider, credential, SPF/DKIM, xử lý bounce),
@@ -183,11 +228,12 @@ thì phiên hiện tại chết ở yêu cầu kế tiếp.
   cho khách thật cần quyết định thương mại + pháp lý riêng. Thư mock
   trong outbox chứa link bí mật — nhà vận hành phải bảo vệ/xoá như
   mật khẩu tạm. Chưa có QR code cho
-  enrolment (nhập tay mã bí mật/`otpauth://`), chưa có WebAuthn/
-  passkey, chưa có khôi phục MFA qua nhà vận hành (mất cả ứng dụng
+  enrolment (nhập tay mã bí mật/`otpauth://`), passkey chưa thử
+  thiết bị/trình duyệt thật, chưa có khôi phục MFA qua nhà vận hành
+  (mất cả ứng dụng
   lẫn mã khôi phục = liên hệ nhà vận hành, quy trình thủ công).
 - Audit cổng khách chỉ ghi route + trạng thái/sự kiện, không ghi tên
   khách, mã tài khoản, email, token hay giá trị biểu mẫu.
-- Schema v7 → v8 (MFA + email/token băm) dùng cùng cơ chế sao lưu
-  trước migration + rollback như mọi bước trước; bản cũ mở DB v8 sẽ
-  bị từ chối.
+- Schema v7 → v8 (MFA + email/token băm) và v8 → v9 (passkey)
+  dùng cùng cơ chế sao lưu trước migration + rollback như mọi bước
+  trước; bản cũ mở DB mới hơn sẽ bị từ chối.

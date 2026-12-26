@@ -36,6 +36,13 @@
 //!   fresh code (step-up), disable/regenerate need password+code.
 //!   Secrets are AES-256-GCM-sealed under an operator key file;
 //!   without it MFA fails closed, never silently off.
+//! - Optional WebAuthn/passkey alternative second factor (lab.7,
+//!   `crate::portal_webauthn`): only for customers with TOTP MFA
+//!   enabled, only when the operator locks an RP ID + origin
+//!   (`--portal-webauthn-rp-id/--portal-webauthn-origin`). It can
+//!   satisfy the login challenge/step-up instead of a code; it is
+//!   never passwordless and never a standalone factor, and
+//!   disabling TOTP revokes every passkey.
 //! - The portal is OFF unless the operator enables it
 //!   (`DashboardConfig::portal_enabled`, CLI `--portal`): staging
 //!   opt-in, never a surprise public signup on an existing install.
@@ -83,6 +90,10 @@ use crate::portal_mfa::{
     portal_mfa_disable, portal_mfa_regenerate_recovery, portal_mfa_status, portal_mfa_verify,
     PortalMfaError, PORTAL_MFA_ENROLL_MAX_PER_HOUR, PORTAL_MFA_ENROLL_TTL_SECS,
     PORTAL_MFA_PENDING_TTL_SECS, PORTAL_MFA_STEP_UP_SECS,
+};
+use crate::portal_webauthn::{
+    self, Ceremony, PasskeyPurpose, PortalPasskeyError, PORTAL_PASSKEY_CEREMONY_TTL_SECS,
+    PORTAL_PASSKEY_START_MAX_PER_HOUR,
 };
 use crate::quota::utc_period;
 use crate::rbac::valid_username;
@@ -164,6 +175,11 @@ pub const PORTAL_ROUTES: &[(&str, &str)] = &[
     ("POST", "/portal/mfa/step-up"),
     ("POST", "/portal/mfa/disable"),
     ("POST", "/portal/mfa/recovery/regenerate"),
+    ("POST", "/portal/passkey/register/start"),
+    ("POST", "/portal/passkey/register/finish"),
+    ("POST", "/portal/passkey/auth/start"),
+    ("POST", "/portal/passkey/auth/finish"),
+    ("POST", "/portal/passkey/revoke"),
 ];
 
 /// Public portal routes (no session): signup, login, and the
@@ -239,6 +255,10 @@ pub(crate) struct PortalState {
     mailer: Arc<crate::mail::MockSmtpTransport>,
     /// MFA enrolment starts per customer (sliding window).
     mfa_enroll_guard: Mutex<HashMap<String, Vec<Instant>>>,
+    /// Lab.7 passkey ceremony state, bound per session, single-use.
+    passkey_ceremonies: crate::portal_webauthn::CeremonyStore,
+    /// Passkey ceremony starts per customer (sliding window).
+    passkey_start_guard: Mutex<HashMap<String, Vec<Instant>>>,
     /// Serializes the active-token count + create so concurrent
     /// creates cannot race past `PORTAL_MAX_ACTIVE_TOKENS`.
     token_create_lock: Mutex<()>,
@@ -269,6 +289,8 @@ impl PortalState {
             token_submit_guard: Mutex::new(HashMap::new()),
             mailer,
             mfa_enroll_guard: Mutex::new(HashMap::new()),
+            passkey_ceremonies: crate::portal_webauthn::CeremonyStore::default(),
+            passkey_start_guard: Mutex::new(HashMap::new()),
             token_create_lock: Mutex::new(()),
             next_seq: std::sync::atomic::AtomicU64::new(1),
             dummy_hash: dummy,
@@ -823,6 +845,8 @@ pub(crate) async fn handle_portal(
                     (req.method.as_str(), req.path.as_str()),
                     ("GET", "/portal/mfa/challenge")
                         | ("POST", "/portal/mfa/challenge")
+                        | ("POST", "/portal/passkey/auth/start")
+                        | ("POST", "/portal/passkey/auth/finish")
                         | ("POST", "/portal/logout")
                 )
             {
@@ -843,6 +867,9 @@ pub(crate) async fn handle_portal(
                 ("POST", "/portal/logout") => {
                     if let Some(id) = req.cookie("tunnello_portal") {
                         dash.portal.drop_session(&id);
+                        dash.portal
+                            .passkey_ceremonies
+                            .drop_session(&crate::dashboard::sha256_hex(&id));
                     }
                     state.audit("portal_logout", None, "via=portal");
                     Response::redirect("/portal/login")
@@ -887,7 +914,7 @@ pub(crate) async fn handle_portal(
                 ("POST", "/portal/mfa/cancel") => mfa_cancel_post(state, dash, theme, &customer),
                 ("GET", "/portal/mfa/challenge") => {
                     if customer.mfa_pending {
-                        mfa_challenge_page(dash, theme, &customer, None)
+                        mfa_challenge_page(state, dash, theme, &customer, None)
                     } else {
                         Response::redirect("/portal/overview")
                     }
@@ -896,6 +923,7 @@ pub(crate) async fn handle_portal(
                     mfa_challenge_post(state, dash, &req, theme, &customer)
                 }
                 ("GET", "/portal/mfa/step-up") => mfa_step_up_page(
+                    state,
                     dash,
                     theme,
                     &customer,
@@ -910,6 +938,21 @@ pub(crate) async fn handle_portal(
                 }
                 ("POST", "/portal/mfa/recovery/regenerate") => {
                     mfa_regenerate_post(state, dash, &req, theme, &customer).await
+                }
+                ("POST", "/portal/passkey/register/start") => {
+                    passkey_register_start(state, dash, &req, theme, &customer).await
+                }
+                ("POST", "/portal/passkey/register/finish") => {
+                    passkey_register_finish(state, dash, &req, &customer)
+                }
+                ("POST", "/portal/passkey/auth/start") => {
+                    passkey_auth_start(state, dash, &customer)
+                }
+                ("POST", "/portal/passkey/auth/finish") => {
+                    passkey_auth_finish(state, dash, &req, &customer)
+                }
+                ("POST", "/portal/passkey/revoke") => {
+                    passkey_revoke_post(state, dash, &req, theme, &customer).await
                 }
                 _ => Response::redirect("/portal/overview"),
             };
@@ -3032,8 +3075,11 @@ fn security_page(
              </form></section>"
         ),
     };
+    let mfa_enabled = matches!(status, Some(s) if s.enabled);
+    let passkey_section = passkey_section_html(state, dash, customer, mfa_enabled);
+    let has_passkey_script = !passkey_section.is_empty();
     let content = format!(
-        "{}{}{extra_html}{body}",
+        "{}{}{extra_html}{body}{passkey_section}",
         page_head(
             "Bảo mật tài khoản",
             "Xác thực hai lớp (TOTP) cho riêng tài khoản cổng khách hàng của bạn.",
@@ -3041,7 +3087,7 @@ fn security_page(
         ),
         notice_html(&notice),
     );
-    Response::html(
+    let resp = Response::html(
         notice_status(&notice),
         layout(
             dash,
@@ -3051,7 +3097,12 @@ fn security_page(
             customer,
             &content,
         ),
-    )
+    );
+    if has_passkey_script {
+        resp.with_csp(PASSKEY_CSP)
+    } else {
+        resp
+    }
 }
 
 async fn mfa_enroll_post(
@@ -3291,11 +3342,16 @@ async fn mfa_disable_post(
         &code,
         now_unix_secs(),
     ) {
-        Ok(proof) => {
+        Ok((proof, revoked)) => {
+            // Passkeys were revoked atomically inside the disable
+            // transaction (portal_mfa_disable).
             state.audit(
                 "portal_mfa_disable",
                 None,
-                &format!("via=portal proof={}", proof.audit_tag()),
+                &format!(
+                    "via=portal proof={} passkeys_revoked={revoked}",
+                    proof.audit_tag()
+                ),
             );
             let resp = security_page(
                 state,
@@ -3441,6 +3497,7 @@ async fn mfa_regenerate_post(
 }
 
 fn mfa_challenge_page(
+    state: &Arc<BrokerState>,
     dash: &DashboardState,
     theme: &str,
     customer: &Customer,
@@ -3462,7 +3519,7 @@ fn mfa_challenge_page(
          <label for=\"code\">Mã xác thực</label>\
          <input id=\"code\" name=\"code\" type=\"text\" autocomplete=\"one-time-code\" \
          required autofocus>\
-         <button class=\"btn primary block\" type=\"submit\">Tiếp tục</button></form>\
+         <button class=\"btn primary block\" type=\"submit\">Tiếp tục</button></form>{}\
          <form method=\"post\" action=\"/portal/logout\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
          <button class=\"btn block\" type=\"submit\">Đăng xuất</button></form>\
@@ -3470,12 +3527,18 @@ fn mfa_challenge_page(
         esc(&customer.username),
         notice_html(&notice),
         customer.csrf,
+        passkey_auth_block(state, dash, customer, "/portal/overview"),
         customer.csrf,
     );
-    Response::html(
+    let resp = Response::html(
         notice_status(&notice),
         page_shell("Xác thực hai lớp", theme, &body),
-    )
+    );
+    if dash.portal_webauthn().is_some() {
+        resp.with_csp(PASSKEY_CSP)
+    } else {
+        resp
+    }
 }
 
 fn mfa_challenge_post(
@@ -3488,6 +3551,7 @@ fn mfa_challenge_post(
     let Some(key) = dash.portal_mfa_key() else {
         state.audit("portal_mfa_key_unavailable", None, "via=portal");
         return mfa_challenge_page(
+            state,
             dash,
             theme,
             customer,
@@ -3529,7 +3593,8 @@ fn mfa_challenge_post(
                 None,
                 &format!("via=portal reason={}", err.code()),
             );
-            let resp = mfa_challenge_page(dash, theme, customer, Some(mfa_error_notice(&err)));
+            let resp =
+                mfa_challenge_page(state, dash, theme, customer, Some(mfa_error_notice(&err)));
             if let PortalMfaError::Locked { retry_after_secs } = err {
                 resp.with_header("Retry-After", retry_after_secs.to_string())
             } else {
@@ -3551,6 +3616,7 @@ fn step_up_next(raw: Option<&String>) -> &'static str {
 }
 
 fn mfa_step_up_page(
+    state: &Arc<BrokerState>,
     dash: &DashboardState,
     theme: &str,
     customer: &Customer,
@@ -3567,7 +3633,7 @@ fn mfa_step_up_page(
          <label for=\"code\">Mã xác thực</label>\
          <input id=\"code\" name=\"code\" type=\"text\" autocomplete=\"one-time-code\" \
          required autofocus>\
-         <button class=\"btn primary\" type=\"submit\">Xác nhận</button></form></section>",
+         <button class=\"btn primary\" type=\"submit\">Xác nhận</button></form>{}</section>",
         page_head(
             "Xác nhận bảo mật",
             "Bước xác thực bổ sung cho thao tác nhạy cảm.",
@@ -3577,8 +3643,9 @@ fn mfa_step_up_page(
         PORTAL_MFA_STEP_UP_SECS / 60,
         customer.csrf,
         esc(next),
+        passkey_auth_block(state, dash, customer, next),
     );
-    Response::html(
+    let resp = Response::html(
         notice_status(&notice),
         layout(
             dash,
@@ -3588,7 +3655,12 @@ fn mfa_step_up_page(
             customer,
             &content,
         ),
-    )
+    );
+    if dash.portal_webauthn().is_some() {
+        resp.with_csp(PASSKEY_CSP)
+    } else {
+        resp
+    }
 }
 
 fn mfa_step_up_post(
@@ -3601,6 +3673,7 @@ fn mfa_step_up_post(
     let next = step_up_next(req.form.get("next"));
     let Some(key) = dash.portal_mfa_key() else {
         return mfa_step_up_page(
+            state,
             dash,
             theme,
             customer,
@@ -3639,7 +3712,14 @@ fn mfa_step_up_post(
                 None,
                 &format!("via=portal reason={}", err.code()),
             );
-            let resp = mfa_step_up_page(dash, theme, customer, next, Some(mfa_error_notice(&err)));
+            let resp = mfa_step_up_page(
+                state,
+                dash,
+                theme,
+                customer,
+                next,
+                Some(mfa_error_notice(&err)),
+            );
             if let PortalMfaError::Locked { retry_after_secs } = err {
                 resp.with_header("Retry-After", retry_after_secs.to_string())
             } else {
@@ -3647,6 +3727,598 @@ fn mfa_step_up_post(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Portal passkey (lab.7): WebAuthn alternative second factor.
+// Ceremony verification + persistence live in
+// `crate::portal_webauthn`; these handlers own HTTP shape, password
+// re-verification, session binding/rotation and audit. Passkey
+// never replaces the password and never stands alone: enrolment
+// needs TOTP enabled + password + fresh step-up, authentication
+// only satisfies the MFA challenge / step-up, and recovery stays
+// the TOTP/recovery-code path.
+// ---------------------------------------------------------------------------
+
+/// Scoped CSP for pages embedding the passkey ceremony script.
+/// Everything else keeps the strict no-script default.
+const PASSKEY_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; \
+    script-src 'unsafe-inline'; connect-src 'self'; \
+    form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/// Browser ceremony driver (no external assets). Converts the
+/// server's base64url options to ArrayBuffers, runs
+/// `navigator.credentials.create/get`, and posts the result back
+/// form-encoded with the session CSRF token like every portal POST.
+const PASSKEY_JS: &str = r#"<script>
+(function(){
+"use strict";
+function b64uToBuf(s){s=s.replace(/-/g,"+").replace(/_/g,"/");while(s.length%4)s+="=";
+  var bin=atob(s),buf=new Uint8Array(bin.length);
+  for(var i=0;i<bin.length;i++)buf[i]=bin.charCodeAt(i);return buf.buffer;}
+function bufToB64u(buf){var bytes=new Uint8Array(buf),bin="";
+  for(var i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+function csrf(){var el=document.querySelector('input[name="csrf"]');return el?el.value:"";}
+function post(path,fields){var body=new URLSearchParams();body.set("csrf",csrf());
+  Object.keys(fields).forEach(function(k){body.set(k,fields[k]);});
+  return fetch(path,{method:"POST",credentials:"same-origin",
+    headers:{"Content-Type":"application/x-www-form-urlencoded"},body:body.toString()})
+    .then(function(r){return r.json().then(function(j){return{status:r.status,json:j};});});}
+function show(id,msg){var el=document.getElementById(id);if(el){el.textContent=msg;el.hidden=false;}}
+var ERR="Chưa thực hiện được bằng passkey. Hãy thử lại, hoặc dùng mã xác thực.";
+function register(){
+  var pw=document.getElementById("passkey_password");
+  var label=document.getElementById("passkey_label");
+  post("/portal/passkey/register/start",{password:pw?pw.value:""}).then(function(res){
+    if(res.status!==200||!res.json.publicKey){show("passkey_error",ERR);return;}
+    var pk=res.json.publicKey;
+    pk.challenge=b64uToBuf(pk.challenge);pk.user.id=b64uToBuf(pk.user.id);
+    (pk.excludeCredentials||[]).forEach(function(c){c.id=b64uToBuf(c.id);});
+    return navigator.credentials.create({publicKey:pk}).then(function(cred){
+      var out={id:cred.id,rawId:bufToB64u(cred.rawId),type:cred.type,
+        response:{attestationObject:bufToB64u(cred.response.attestationObject),
+                  clientDataJSON:bufToB64u(cred.response.clientDataJSON)}};
+      return post("/portal/passkey/register/finish",
+        {credential:JSON.stringify(out),label:label?label.value:""});
+    }).then(function(res2){
+      if(res2&&res2.status===200){window.location=res2.json.redirect||"/portal/security";}
+      else{show("passkey_error",ERR);}
+    });
+  }).catch(function(){show("passkey_error",ERR);});
+}
+function authenticate(next){
+  post("/portal/passkey/auth/start",{}).then(function(res){
+    if(res.status!==200||!res.json.publicKey){show("passkey_error",ERR);return;}
+    var pk=res.json.publicKey;pk.challenge=b64uToBuf(pk.challenge);
+    (pk.allowCredentials||[]).forEach(function(c){c.id=b64uToBuf(c.id);});
+    return navigator.credentials.get({publicKey:pk}).then(function(cred){
+      var out={id:cred.id,rawId:bufToB64u(cred.rawId),type:cred.type,
+        response:{authenticatorData:bufToB64u(cred.response.authenticatorData),
+                  clientDataJSON:bufToB64u(cred.response.clientDataJSON),
+                  signature:bufToB64u(cred.response.signature),
+                  userHandle:cred.response.userHandle?bufToB64u(cred.response.userHandle):null}};
+      return post("/portal/passkey/auth/finish",
+        {credential:JSON.stringify(out),next:next||""});
+    }).then(function(res2){
+      if(res2&&res2.status===200){window.location=res2.json.redirect||"/portal/overview";}
+      else{show("passkey_error",ERR);}
+    });
+  }).catch(function(){show("passkey_error",ERR);});
+}
+document.addEventListener("DOMContentLoaded",function(){
+  var rb=document.getElementById("passkey_register");
+  if(rb)rb.addEventListener("click",register);
+  var ab=document.getElementById("passkey_auth");
+  if(ab)ab.addEventListener("click",function(){authenticate(ab.getAttribute("data-next"));});
+});
+})();
+</script>"#;
+
+fn passkey_json_error(err: &PortalPasskeyError) -> Response {
+    Response::json(
+        err.status(),
+        format!("{{\"ok\":false,\"error\":\"{}\"}}", err.code()),
+    )
+}
+
+fn passkey_fresh_step_up(customer: &Customer) -> bool {
+    now_unix_secs() - customer.mfa_verified_at <= PORTAL_MFA_STEP_UP_SECS
+}
+
+fn session_ceremony_key(customer: &Customer) -> String {
+    crate::dashboard::sha256_hex(&customer.session_id)
+}
+
+async fn passkey_register_start(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    let Some(webauthn) = dash.portal_webauthn() else {
+        return passkey_json_error(&PortalPasskeyError::NotConfigured);
+    };
+    if !customer.mfa_enabled {
+        return passkey_json_error(&PortalPasskeyError::MfaRequired);
+    }
+    if !passkey_fresh_step_up(customer) {
+        return passkey_json_error(&PortalPasskeyError::StepUpRequired);
+    }
+    let password = req.form.get("password").cloned().unwrap_or_default();
+    match verify_customer_password(state, dash, theme, customer, password).await {
+        Ok(true) => {}
+        Ok(false) => {
+            dash.portal
+                .record_login_failure(req.peer.ip(), &customer.username);
+            state.audit("portal_passkey_register_bad_password", None, "via=portal");
+            return Response::json(401, "{\"ok\":false,\"error\":\"bad_password\"}".into());
+        }
+        Err(_) => {
+            return Response::json(429, "{\"ok\":false,\"error\":\"busy\"}".into())
+                .with_header("Retry-After", "2".to_string());
+        }
+    }
+    // Quota admitted only after the password proof, so wrong
+    // passwords cannot burn the ceremony-start budget.
+    if !PortalState::admit(
+        &dash.portal.passkey_start_guard,
+        customer.username.clone(),
+        PORTAL_PASSKEY_START_MAX_PER_HOUR,
+        Duration::from_secs(3600),
+    ) {
+        state.audit("portal_passkey_start_rate_limited", None, "via=portal");
+        return Response::json(429, "{\"ok\":false,\"error\":\"rate_limited\"}".into())
+            .with_header("Retry-After", "3600".to_string());
+    }
+    let Some(store) = state.store() else {
+        return passkey_json_error(&PortalPasskeyError::Store("no store".into()));
+    };
+    match portal_webauthn::start_registration(
+        webauthn,
+        store,
+        &customer.username,
+        &customer.account_id,
+        now_unix_secs(),
+    ) {
+        Ok((options, ceremony_state)) => {
+            let ceremony = Ceremony::Register {
+                state: ceremony_state,
+                username: customer.username.clone(),
+                account_id: customer.account_id.clone(),
+                expires_at: now_unix_secs() + PORTAL_PASSKEY_CEREMONY_TTL_SECS,
+            };
+            if !dash.portal.passkey_ceremonies.put(
+                session_ceremony_key(customer),
+                ceremony,
+                now_unix_secs(),
+            ) {
+                return Response::json(429, "{\"ok\":false,\"error\":\"busy\"}".into());
+            }
+            state.audit("portal_passkey_register_start", None, "via=portal");
+            Response::json(200, options.to_string())
+        }
+        Err(err) => {
+            state.audit(
+                "portal_passkey_register_start_failed",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            passkey_json_error(&err)
+        }
+    }
+}
+
+fn passkey_register_finish(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    customer: &Customer,
+) -> Response {
+    let Some(webauthn) = dash.portal_webauthn() else {
+        return passkey_json_error(&PortalPasskeyError::NotConfigured);
+    };
+    if !customer.mfa_enabled {
+        return passkey_json_error(&PortalPasskeyError::MfaRequired);
+    }
+    if !passkey_fresh_step_up(customer) {
+        return passkey_json_error(&PortalPasskeyError::StepUpRequired);
+    }
+    let ceremony = match dash
+        .portal
+        .passkey_ceremonies
+        .take(&session_ceremony_key(customer), now_unix_secs())
+    {
+        Ok(c) => c,
+        Err(err) => return passkey_json_error(&err),
+    };
+    let Ceremony::Register {
+        state: ceremony_state,
+        username,
+        account_id,
+        ..
+    } = ceremony
+    else {
+        return passkey_json_error(&PortalPasskeyError::NoCeremony);
+    };
+    if username != customer.username || account_id != customer.account_id {
+        return passkey_json_error(&PortalPasskeyError::TenantMismatch);
+    }
+    let Some(store) = state.store() else {
+        return passkey_json_error(&PortalPasskeyError::Store("no store".into()));
+    };
+    let credential = req.form.get("credential").cloned().unwrap_or_default();
+    if credential.len() > 32 * 1024 {
+        return passkey_json_error(&PortalPasskeyError::Verification("oversized"));
+    }
+    let label =
+        portal_webauthn::sanitize_label(req.form.get("label").map(|s| s.as_str()).unwrap_or(""));
+    let result = portal_webauthn::finish_registration(webauthn, &ceremony_state, &credential)
+        .and_then(|passkey| {
+            portal_webauthn::insert_passkey(
+                store,
+                &customer.username,
+                &customer.account_id,
+                &passkey,
+                &label,
+                now_unix_secs(),
+            )
+        });
+    match result {
+        Ok(_) => {
+            state.audit("portal_passkey_register", None, "via=portal");
+            // Generation was bumped: rotate the acting session.
+            let resp = Response::json(
+                200,
+                "{\"ok\":true,\"redirect\":\"/portal/security\"}".into(),
+            );
+            match rotate_after_mfa_change(state, dash, customer) {
+                Some(cookie) => resp.with_header("Set-Cookie", cookie),
+                None => Response::json(200, "{\"ok\":true,\"redirect\":\"/portal/login\"}".into()),
+            }
+        }
+        Err(err) => {
+            state.audit(
+                "portal_passkey_register_failed",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            passkey_json_error(&err)
+        }
+    }
+}
+
+fn passkey_auth_start(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    customer: &Customer,
+) -> Response {
+    let Some(webauthn) = dash.portal_webauthn() else {
+        return passkey_json_error(&PortalPasskeyError::NotConfigured);
+    };
+    if !customer.mfa_enabled {
+        return passkey_json_error(&PortalPasskeyError::MfaRequired);
+    }
+    if !PortalState::admit(
+        &dash.portal.passkey_start_guard,
+        customer.username.clone(),
+        PORTAL_PASSKEY_START_MAX_PER_HOUR,
+        Duration::from_secs(3600),
+    ) {
+        state.audit("portal_passkey_start_rate_limited", None, "via=portal");
+        return Response::json(429, "{\"ok\":false,\"error\":\"rate_limited\"}".into())
+            .with_header("Retry-After", "3600".to_string());
+    }
+    let Some(store) = state.store() else {
+        return passkey_json_error(&PortalPasskeyError::Store("no store".into()));
+    };
+    let purpose = if customer.mfa_pending {
+        PasskeyPurpose::LoginChallenge
+    } else {
+        PasskeyPurpose::StepUp
+    };
+    match portal_webauthn::start_authentication(
+        webauthn,
+        store,
+        &customer.username,
+        &customer.account_id,
+    ) {
+        Ok((options, ceremony_state)) => {
+            let ceremony = Ceremony::Authenticate {
+                state: ceremony_state,
+                username: customer.username.clone(),
+                account_id: customer.account_id.clone(),
+                purpose,
+                expires_at: now_unix_secs() + PORTAL_PASSKEY_CEREMONY_TTL_SECS,
+            };
+            if !dash.portal.passkey_ceremonies.put(
+                session_ceremony_key(customer),
+                ceremony,
+                now_unix_secs(),
+            ) {
+                return Response::json(429, "{\"ok\":false,\"error\":\"busy\"}".into());
+            }
+            Response::json(200, options.to_string())
+        }
+        Err(err) => passkey_json_error(&err),
+    }
+}
+
+fn passkey_auth_finish(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    customer: &Customer,
+) -> Response {
+    let Some(webauthn) = dash.portal_webauthn() else {
+        return passkey_json_error(&PortalPasskeyError::NotConfigured);
+    };
+    if !customer.mfa_enabled {
+        return passkey_json_error(&PortalPasskeyError::MfaRequired);
+    }
+    let ceremony = match dash
+        .portal
+        .passkey_ceremonies
+        .take(&session_ceremony_key(customer), now_unix_secs())
+    {
+        Ok(c) => c,
+        Err(err) => return passkey_json_error(&err),
+    };
+    let Ceremony::Authenticate {
+        state: ceremony_state,
+        username,
+        account_id,
+        purpose,
+        ..
+    } = ceremony
+    else {
+        return passkey_json_error(&PortalPasskeyError::NoCeremony);
+    };
+    if username != customer.username || account_id != customer.account_id {
+        return passkey_json_error(&PortalPasskeyError::TenantMismatch);
+    }
+    // Purpose is bound at start; a pending session can only ever
+    // complete a login challenge, a full session only a step-up.
+    let purpose_ok = matches!(
+        (purpose, customer.mfa_pending),
+        (PasskeyPurpose::LoginChallenge, true) | (PasskeyPurpose::StepUp, false)
+    );
+    if !purpose_ok {
+        return passkey_json_error(&PortalPasskeyError::NoCeremony);
+    }
+    let Some(store) = state.store() else {
+        return passkey_json_error(&PortalPasskeyError::Store("no store".into()));
+    };
+    let credential = req.form.get("credential").cloned().unwrap_or_default();
+    if credential.len() > 32 * 1024 {
+        return passkey_json_error(&PortalPasskeyError::Verification("oversized"));
+    }
+    match portal_webauthn::finish_authentication(
+        webauthn,
+        store,
+        &customer.username,
+        &customer.account_id,
+        &ceremony_state,
+        &credential,
+        now_unix_secs(),
+    ) {
+        Ok(_) => {
+            dash.portal
+                .record_login_success(req.peer.ip(), &customer.username);
+            let (event, redirect) = match purpose {
+                PasskeyPurpose::LoginChallenge => ("portal_login_mfa", "/portal/overview"),
+                PasskeyPurpose::StepUp => {
+                    ("portal_mfa_step_up", step_up_next(req.form.get("next")))
+                }
+            };
+            state.audit(event, None, "via=portal proof=passkey");
+            let resp = Response::json(200, format!("{{\"ok\":true,\"redirect\":\"{redirect}\"}}"));
+            match rotate_after_mfa_change(state, dash, customer) {
+                Some(cookie) => resp.with_header("Set-Cookie", cookie),
+                None => Response::json(200, "{\"ok\":true,\"redirect\":\"/portal/login\"}".into()),
+            }
+        }
+        Err(err) => {
+            dash.portal
+                .record_login_failure(req.peer.ip(), &customer.username);
+            state.audit(
+                "portal_passkey_auth_failed",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            passkey_json_error(&err)
+        }
+    }
+}
+
+async fn passkey_revoke_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    if dash.portal_webauthn().is_none() {
+        return security_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some((503, "Passkey chưa được nhà vận hành cấu hình.".into())),
+            "",
+        );
+    }
+    if !passkey_fresh_step_up(customer) {
+        return security_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some((
+                409,
+                "Hãy xác thực lại bằng mã hoặc passkey (bước xác thực bổ sung) rồi thu hồi.".into(),
+            )),
+            "",
+        );
+    }
+    let password = req.form.get("password").cloned().unwrap_or_default();
+    match verify_customer_password(state, dash, theme, customer, password).await {
+        Ok(true) => {}
+        Ok(false) => {
+            dash.portal
+                .record_login_failure(req.peer.ip(), &customer.username);
+            state.audit("portal_passkey_revoke_bad_password", None, "via=portal");
+            return security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some((401, "Mật khẩu chưa đúng. Passkey vẫn còn hiệu lực.".into())),
+                "",
+            );
+        }
+        Err(resp) => return resp,
+    }
+    let Some(store) = state.store() else {
+        return unavailable_page(dash, theme);
+    };
+    let credential_id = req.form.get("credential_id").cloned().unwrap_or_default();
+    match portal_webauthn::revoke_passkey(
+        store,
+        &customer.username,
+        &customer.account_id,
+        &credential_id,
+        now_unix_secs(),
+    ) {
+        Ok(()) => {
+            state.audit("portal_passkey_revoke", None, "via=portal");
+            let resp = security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some((
+                    200,
+                    "Đã thu hồi passkey. Các phiên đăng nhập khác đã bị đăng xuất.".into(),
+                )),
+                "",
+            );
+            match rotate_after_mfa_change(state, dash, customer) {
+                Some(cookie) => resp.with_header("Set-Cookie", cookie),
+                None => Response::redirect("/portal/login"),
+            }
+        }
+        Err(err) => {
+            state.audit(
+                "portal_passkey_revoke_failed",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some((404, "Không tìm thấy passkey đó.".into())),
+                "",
+            )
+        }
+    }
+}
+
+/// Passkey section for the security page. Empty when passkey is not
+/// configured or TOTP MFA is off (enrolment requires TOTP first).
+fn passkey_section_html(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    customer: &Customer,
+    mfa_enabled: bool,
+) -> String {
+    if dash.portal_webauthn().is_none() || !mfa_enabled {
+        return String::new();
+    }
+    let infos = state
+        .store()
+        .and_then(|s| portal_webauthn::list_info(s, &customer.username, &customer.account_id).ok())
+        .unwrap_or_default();
+    let csrf = &customer.csrf;
+    let mut rows = String::new();
+    for info in &infos {
+        let last = info
+            .last_used_at
+            .map(fmt_time)
+            .unwrap_or_else(|| "chưa dùng".to_string());
+        rows.push_str(&format!(
+            "<li><strong>{}</strong> — tạo {}, dùng gần nhất {} \
+             <button class=\"btn danger\" type=\"submit\" name=\"credential_id\" \
+             value=\"{}\">Thu hồi</button></li>",
+            esc(&info.label),
+            fmt_time(info.created_at),
+            last,
+            esc(&info.credential_id),
+        ));
+    }
+    let list = if infos.is_empty() {
+        "<p class=\"muted\">Chưa có passkey nào. Passkey dùng thay mã 6 số khi \
+         đăng nhập và khi xác nhận thao tác nhạy cảm; mã khôi phục vẫn là đường \
+         dự phòng khi mất thiết bị.</p>"
+            .to_string()
+    } else {
+        format!(
+            "<form method=\"post\" action=\"/portal/passkey/revoke\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <ul>{rows}</ul>\
+             <label for=\"passkey_revoke_password\">Mật khẩu (để thu hồi)</label>\
+             <input id=\"passkey_revoke_password\" name=\"password\" type=\"password\" \
+             autocomplete=\"current-password\" required></form>"
+        )
+    };
+    format!(
+        "<section class=\"card narrow\"><h2>Passkey</h2>{list}\
+         <p class=\"alert danger\" id=\"passkey_error\" role=\"alert\" hidden></p>\
+         <label for=\"passkey_label\">Tên thiết bị</label>\
+         <input id=\"passkey_label\" name=\"label\" type=\"text\" maxlength=\"64\" \
+         placeholder=\"Ví dụ: Điện thoại\">\
+         <label for=\"passkey_password\">Mật khẩu</label>\
+         <input id=\"passkey_password\" name=\"password\" type=\"password\" \
+         autocomplete=\"current-password\">\
+         <button class=\"btn primary\" id=\"passkey_register\" type=\"button\">\
+         Thêm passkey</button>\
+         <p class=\"muted\">Cần trình duyệt/thiết bị hỗ trợ WebAuthn và lần xác \
+         thực gần nhất trong {} phút. Thêm hoặc thu hồi passkey sẽ đăng xuất các \
+         phiên khác.</p></section>{PASSKEY_JS}",
+        PORTAL_MFA_STEP_UP_SECS / 60,
+    )
+}
+
+/// Passkey button block for challenge/step-up pages, only when the
+/// operator configured passkey and this customer has an active one.
+fn passkey_auth_block(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    customer: &Customer,
+    next: &str,
+) -> String {
+    if dash.portal_webauthn().is_none() {
+        return String::new();
+    }
+    let has = state
+        .store()
+        .and_then(|s| portal_webauthn::list_info(s, &customer.username, &customer.account_id).ok())
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if !has {
+        return String::new();
+    }
+    format!(
+        "<p class=\"alert danger\" id=\"passkey_error\" role=\"alert\" hidden></p>\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <button class=\"btn block\" id=\"passkey_auth\" type=\"button\" \
+         data-next=\"{}\">Dùng passkey</button>{PASSKEY_JS}",
+        customer.csrf,
+        esc(next),
+    )
 }
 
 #[cfg(test)]
@@ -3660,7 +4332,7 @@ mod tests {
             assert!(seen.insert((method, path)), "dup {method} {path}");
             assert!(path.starts_with("/portal"), "{path}");
         }
-        assert_eq!(PORTAL_ROUTES.len(), 35);
+        assert_eq!(PORTAL_ROUTES.len(), 40);
         // Only signup/login and the lab.6 email flows are public;
         // everything else needs a session, and no portal route is
         // an admin route.
@@ -3680,6 +4352,9 @@ mod tests {
         assert!(!is_public("POST", "/portal/tokens/create"));
         assert!(!is_public("POST", "/portal/email"));
         assert!(!is_public("POST", "/portal/email/resend"));
+        assert!(!is_public("POST", "/portal/passkey/register/start"));
+        assert!(!is_public("POST", "/portal/passkey/auth/start"));
+        assert!(!is_public("POST", "/portal/passkey/revoke"));
     }
 
     #[test]

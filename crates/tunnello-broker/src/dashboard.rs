@@ -148,6 +148,12 @@ pub struct DashboardConfig {
     /// captured mail). When set it wins over `portal_mail_outbox`.
     /// Still mock-only — the type has no network capability.
     pub portal_mock_mailer: Option<std::sync::Arc<crate::mail::MockSmtpTransport>>,
+    /// Lab.7 portal passkey (WebAuthn) relying-party lock:
+    /// operator-configured RP ID + origin, never derived from
+    /// request headers. `None` (default) = passkey routes refuse
+    /// and TOTP stays the only second factor (fail-closed, never a
+    /// single-factor downgrade). Needs `portal_enabled`.
+    pub portal_webauthn: Option<crate::portal_webauthn::PortalWebauthnConfig>,
 }
 
 impl DashboardConfig {
@@ -167,6 +173,7 @@ impl DashboardConfig {
             portal_mfa_key_file: None,
             portal_mail_outbox: None,
             portal_mock_mailer: None,
+            portal_webauthn: None,
         }
     }
 
@@ -206,6 +213,16 @@ impl DashboardConfig {
         }
         if let Some(key_file) = &self.portal_mfa_key_file {
             crate::portal_mfa::load_portal_mfa_key(key_file)?;
+        }
+        if let Some(webauthn) = &self.portal_webauthn {
+            if !self.portal_enabled {
+                return Err(BrokerError::Config(
+                    "portal webauthn needs the portal enabled".to_string(),
+                ));
+            }
+            // Build now so a bad RP ID/origin fails startup instead
+            // of widening or silently disabling the origin check.
+            webauthn.build()?;
         }
         Ok(())
     }
@@ -450,6 +467,8 @@ pub(crate) struct DashboardState {
     portal_enabled: bool,
     /// Loaded portal-MFA sealing key, if configured. Never logged.
     portal_mfa_key: Option<[u8; 32]>,
+    /// Lab.7 passkey verifier built from the locked RP config.
+    portal_webauthn: Option<std::sync::Arc<webauthn_rs::Webauthn>>,
 }
 
 impl DashboardState {
@@ -484,11 +503,19 @@ impl DashboardState {
                 Some(path) => Some(crate::portal_mfa::load_portal_mfa_key(path)?),
                 None => None,
             },
+            portal_webauthn: match &config.portal_webauthn {
+                Some(cfg) => Some(std::sync::Arc::new(cfg.build()?)),
+                None => None,
+            },
         })
     }
 
     pub(crate) fn portal_mfa_key(&self) -> Option<&[u8; 32]> {
         self.portal_mfa_key.as_ref()
+    }
+
+    pub(crate) fn portal_webauthn(&self) -> Option<&webauthn_rs::Webauthn> {
+        self.portal_webauthn.as_deref()
     }
 
     pub(crate) fn argon2_gate(&self) -> &Argon2Gate {
@@ -777,6 +804,11 @@ pub(crate) struct Response {
     content_type: &'static str,
     body: Vec<u8>,
     headers: Vec<(String, String)>,
+    /// Content-Security-Policy override. `None` = the strict
+    /// default (`default-src 'none'`, no script at all). Only the
+    /// lab.7 portal passkey pages opt into a scoped script/connect
+    /// policy, and only when passkey is configured.
+    csp: Option<&'static str>,
 }
 
 impl Response {
@@ -786,6 +818,7 @@ impl Response {
             content_type: "text/html; charset=utf-8",
             body: body.into_bytes(),
             headers: Vec::new(),
+            csp: None,
         }
     }
 
@@ -795,7 +828,17 @@ impl Response {
             content_type,
             body: body.into_bytes(),
             headers: Vec::new(),
+            csp: None,
         }
+    }
+
+    pub(crate) fn json(status: u16, body: String) -> Self {
+        Self::text(status, "application/json", body)
+    }
+
+    pub(crate) fn with_csp(mut self, csp: &'static str) -> Self {
+        self.csp = Some(csp);
+        self
     }
 
     pub(crate) fn redirect(location: &str) -> Self {
@@ -845,12 +888,15 @@ async fn write_response<S: AsyncWrite + Unpin>(stream: &mut S, resp: &Response) 
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
          Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; \
-         form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n",
+         Content-Security-Policy: {}\r\n",
         resp.status,
         reason(resp.status),
         resp.content_type,
-        resp.body.len()
+        resp.body.len(),
+        resp.csp.unwrap_or(
+            "default-src 'none'; style-src 'unsafe-inline'; \
+             form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
     );
     for (name, value) in &resp.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
