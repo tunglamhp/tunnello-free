@@ -12,17 +12,22 @@
 //! - The broker terminates TLS, so it sees plaintext HTTP inside the tunnel.
 //!   This is not end-to-end encryption and nothing here claims otherwise.
 
+pub mod abuse;
 mod bandwidth;
+pub mod dashboard;
+pub mod domain;
+pub mod quota;
 mod session;
+pub mod store;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -37,13 +42,42 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-use session::{run_session, InboundEvent, Outbound, SessionHandle, StreamConn, OUTBOUND_QUEUE};
-use tunnello_proto::{
-    generate_slug, generate_token, hash_token, is_reserved_slug, is_valid_slug, parse_token,
-    verify_token_hash, Frame, Hello, HelloAck, Opcode, ProtoError, HEADER_LEN, MAX_FRAME_PAYLOAD,
-    PROTOCOL_VERSION,
+use abuse::AnomalyKind as AK;
+pub use abuse::{
+    is_blocked_slug, is_blocked_slug_with_allowlist, parse_blocklist_file, AbusePolicy,
+    AbuseReport, Account, AccountStatus, AnomalyCounters, AnomalyKind, AnomalySnapshot,
+    BoundedRateLimiter, RateDecision, ReportStatus, ReportTargetKind, TakedownOutcome,
+    MAX_LIMITER_ENTRIES, REASON_CODES,
 };
-pub use tunnello_proto::{Limits, Token, TunnelKind};
+pub use dashboard::{hash_admin_password, DashboardConfig, LoginPolicy};
+pub use domain::{
+    acme_txt_record_name, check_acme_challenge, check_ownership, cname_target,
+    normalize_host_header, normalize_hostname, txt_record_name, txt_record_value,
+    validate_custom_domain, AcmeChallenge, AcmeChallengeType, AcmeHttpFetcher, CertStatus,
+    CustomDomain, DnsError, DnsResolver, DomainStatus, StaticResolver, SystemDnsResolver,
+    VerificationMethod, DOMAIN_REVOKE_FREEZE_SECS, MAX_DOMAINS_PER_TOKEN, PENDING_CLAIM_TTL_SECS,
+};
+pub use quota::{
+    presented_hash_prefix, utc_period, AuthGuard, AuthPolicy, ChargeOutcome, Direction,
+    QuotaRefusal, QuotaRegistry, TokenQuotaSnapshot, TokenRuntime, MAX_AUTH_GUARD_ENTRIES,
+};
+use session::{run_session, InboundEvent, Outbound, SessionHandle, StreamConn, OUTBOUND_QUEUE};
+pub use store::{
+    redact_audit_detail, validate_token_record, AuditEntry, ImportReport, NewToken, QuotaUpdate,
+    TokenStore, Usage, DEFAULT_AUDIT_RETENTION_DAYS, MAX_AUDIT_RETENTION_DAYS, SCHEMA_VERSION,
+};
+pub use tunnello_obs::{HealthBody, MetricsSnapshot};
+use tunnello_proto::{
+    generate_slug, generate_token, is_reserved_slug, is_valid_slug, parse_token, verify_token_hash,
+    Frame, Hello, HelloAck, Opcode, ProtoError, HEADER_LEN, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION,
+};
+pub use tunnello_proto::{hash_token, Limits, Token, TunnelKind};
+
+use tunnello_obs::doctor::{DoctorInputs, DoctorThresholds, QuotaUsage, StoreStatus};
+use tunnello_obs::{
+    quota_counts, run_doctor, AuthFailureReason, CheckId, Component, DoctorReport, Health,
+    HealthCheckStatus, Metrics, Protocol, SessionResult, StreamResult,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
@@ -101,6 +135,56 @@ pub struct TokenRecord {
     /// when its token expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+    /// Owning tenant label (dashboard grouping / quota isolation unit).
+    /// `None` for legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    /// Concurrent-session cap for this token, aggregate across sessions.
+    /// `None` = no per-token cap (broker-wide cap still applies);
+    /// `Some(0)` is invalid, never unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u32>,
+    /// Unix seconds when the token was revoked (soft delete in the
+    /// store). A revoked token never authenticates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+    /// Unix seconds when the token was created, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    /// Owning hosted account (Wave 5), when issued under one.
+    /// Legacy/operator tokens have none and keep Wave 3 semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// Denormalised from the account row at load: a suspended
+    /// account's tokens never authenticate (uniform 401).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_suspended: bool,
+    /// Account-aggregate caps denormalised at load (see quota).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_monthly_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_max_sessions: Option<u32>,
+}
+
+impl Default for TokenRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            token_hash: String::new(),
+            slug: None,
+            scopes: Vec::new(),
+            limits: narrow_limits(),
+            expires_at: None,
+            tenant: None,
+            max_sessions: None,
+            revoked_at: None,
+            created_at: None,
+            account_id: None,
+            account_suspended: false,
+            account_monthly_bytes: None,
+            account_max_sessions: None,
+        }
+    }
 }
 
 impl TokenRecord {
@@ -110,9 +194,17 @@ impl TokenRecord {
         matches!(self.expires_at, Some(exp) if now_unix >= exp)
     }
 
-    /// `"active"` / `"expired"` for `token list` and logs.
+    pub fn is_revoked(&self) -> bool {
+        self.revoked_at.is_some()
+    }
+
+    /// `"active"` / `"expired"` / `"revoked"` for `token list` and logs.
     pub fn status_at(&self, now_unix: i64) -> &'static str {
-        if self.is_expired_at(now_unix) {
+        if self.is_revoked() {
+            "revoked"
+        } else if self.account_suspended {
+            "suspended"
+        } else if self.is_expired_at(now_unix) {
             "expired"
         } else {
             "active"
@@ -144,7 +236,7 @@ fn narrow_limits() -> Limits {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BrokerConfig {
     pub ws_bind: SocketAddr,
     pub http_bind: SocketAddr,
@@ -171,6 +263,64 @@ pub struct BrokerConfig {
     /// (JSON, mode 600, hashes only). The CLI sets this next to the token
     /// store; `None` keeps the freeze in memory only.
     pub slug_freeze_file: Option<PathBuf>,
+    /// SQLite token/quota/audit store. When set, usage meters and audit
+    /// entries persist there and slug freezes load/persist through it
+    /// (in addition to `slug_freeze_file` when both are configured).
+    /// Tokens themselves still arrive via `tokens` / `replace_tokens`;
+    /// the CLI polls the store and reloads, so CLI revoke/rotate closes
+    /// live sessions within one poll interval.
+    pub store: Option<TokenStore>,
+    /// Brute-force policy for upgrade authentication.
+    pub auth_policy: AuthPolicy,
+    /// Embedded admin dashboard + `/metrics` `/healthz` `/readyz`
+    /// listener. `None` = no admin surface at all.
+    pub dashboard: Option<DashboardConfig>,
+    /// Audit-log retention in days (default
+    /// [`DEFAULT_AUDIT_RETENTION_DAYS`] = 90). When a store is
+    /// configured, audit rows older than this are pruned at broker
+    /// startup and daily while running. Must be within
+    /// `1..=MAX_AUDIT_RETENTION_DAYS`; there is no keep-forever value.
+    pub audit_retention_days: i64,
+    /// DNS resolver for custom-domain ownership / mock ACME DNS-01
+    /// checks. `None` builds a [`SystemDnsResolver`] from
+    /// `/etc/resolv.conf` on first use; tests inject
+    /// [`StaticResolver`] so no real customer domain is ever queried.
+    pub dns_resolver: Option<Arc<dyn DnsResolver>>,
+    /// HTTP-01 fetcher for the mock ACME issuer. `None` (the
+    /// default) makes mock HTTP-01 completion fail honestly — this
+    /// build never fetches a real customer domain for ACME.
+    pub acme_http_fetcher: Option<Arc<dyn AcmeHttpFetcher>>,
+    /// Hosted anti-abuse rate limits (Wave 5). Defaults are
+    /// generous for shared-NAT clients; every limiter map is
+    /// hard-capped regardless of configuration.
+    pub abuse_policy: AbusePolicy,
+    /// Operator-private extra slug blocklist entries (brand names
+    /// the operator must not publish in this MIT core). Loaded by
+    /// the CLI from `--blocked-slug-file`; checked at token
+    /// creation and again at slug claim.
+    pub extra_blocked_slugs: Vec<String>,
+    /// Operator allowlist of exact ordinary slugs the generic
+    /// impersonation heuristic would otherwise refuse (appeal path
+    /// for a legitimate shop name). Loaded by the CLI from
+    /// `--allowed-slug-file`; exact-match only, never overrides a
+    /// reserved name or an extra-blocked entry.
+    pub allowed_slugs: Vec<String>,
+}
+
+impl std::fmt::Debug for BrokerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerConfig")
+            .field("ws_bind", &self.ws_bind)
+            .field("http_bind", &self.http_bind)
+            .field("base_domain", &self.base_domain)
+            .field("tokens", &self.tokens.len())
+            .field("max_sessions", &self.max_sessions)
+            .field("store", &self.store.is_some())
+            .field("dashboard", &self.dashboard.is_some())
+            .field("dns_resolver", &self.dns_resolver.is_some())
+            .field("acme_http_fetcher", &self.acme_http_fetcher.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for BrokerConfig {
@@ -190,6 +340,15 @@ impl Default for BrokerConfig {
             handshake_timeout: Duration::from_secs(10),
             slug_freeze: DEFAULT_SLUG_FREEZE,
             slug_freeze_file: None,
+            store: None,
+            auth_policy: AuthPolicy::default(),
+            dashboard: None,
+            audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
+            dns_resolver: None,
+            acme_http_fetcher: None,
+            abuse_policy: AbusePolicy::default(),
+            extra_blocked_slugs: Vec::new(),
+            allowed_slugs: Vec::new(),
         }
     }
 }
@@ -210,6 +369,43 @@ pub struct BrokerStats {
 pub(crate) struct StatsInner {
     pub(crate) bytes_in: AtomicU64,
     pub(crate) bytes_out: AtomicU64,
+    pub(crate) metrics: Arc<Metrics>,
+}
+
+impl StatsInner {
+    /// Payload received from a tunnel client (aggregate metrics only:
+    /// direction + protocol, never slug/token identity).
+    pub(crate) fn record_bytes_in(&self, kind: TunnelKind, n: u64) {
+        self.bytes_in.fetch_add(n, Ordering::Relaxed);
+        self.metrics
+            .add_bytes(tunnello_obs::Direction::In, protocol_of(kind), n);
+    }
+
+    /// Payload sent to a tunnel client.
+    pub(crate) fn record_bytes_out(&self, kind: TunnelKind, n: u64) {
+        self.bytes_out.fetch_add(n, Ordering::Relaxed);
+        self.metrics
+            .add_bytes(tunnello_obs::Direction::Out, protocol_of(kind), n);
+    }
+}
+
+pub(crate) fn protocol_of(kind: TunnelKind) -> Protocol {
+    match kind {
+        TunnelKind::Http => Protocol::Http,
+        TunnelKind::Tcp => Protocol::Tcp,
+    }
+}
+
+/// One live tunnel session, as shown on the dashboard Tunnel screen.
+/// No session id or token hash: slug + token id are enough to operate.
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub slug: String,
+    pub token_id: String,
+    pub kinds: Vec<TunnelKind>,
+    pub tcp_port: Option<u16>,
+    pub streams: usize,
+    pub expires_at: Option<i64>,
 }
 
 /// Validate an operator-chosen fixed slug: a single lowercase DNS label,
@@ -217,7 +413,26 @@ pub(crate) struct StatsInner {
 /// form from `tunnello-proto`; fixed slugs are operator vanity names, so a
 /// label rule applies, but reserved names are still refused (SEC-09).
 pub fn validate_fixed_slug(slug: &str) -> Result<(), BrokerError> {
-    if is_reserved_slug(slug) {
+    validate_fixed_slug_with(slug, &[])
+}
+
+/// As [`validate_fixed_slug`], plus the operator's private extra
+/// blocklist and the generic impersonation rules in
+/// [`abuse::is_blocked_slug`] (hyphenated/leet variants of
+/// credential, money and authority words). The error never says
+/// which list matched.
+pub fn validate_fixed_slug_with(slug: &str, extra_blocked: &[String]) -> Result<(), BrokerError> {
+    validate_fixed_slug_policy(slug, extra_blocked, &[])
+}
+
+/// As [`validate_fixed_slug_with`], plus the operator allowlist of
+/// exact ordinary slugs (see [`abuse::is_blocked_slug_with_allowlist`]).
+pub fn validate_fixed_slug_policy(
+    slug: &str,
+    extra_blocked: &[String],
+    allowed: &[String],
+) -> Result<(), BrokerError> {
+    if is_blocked_slug_with_allowlist(slug, extra_blocked, allowed) {
         return Err(BrokerError::SlugUnavailable(format!(
             "slug {slug:?} is reserved"
         )));
@@ -262,6 +477,8 @@ pub struct SlugRegistry {
     owners: HashMap<String, SlugOwner>,
     frozen: HashMap<String, FrozenSlug>,
     freeze: Duration,
+    extra_blocked: Vec<String>,
+    allowed_slugs: Vec<String>,
 }
 
 impl Default for SlugRegistry {
@@ -275,11 +492,21 @@ impl SlugRegistry {
         Self::with_freeze(DEFAULT_SLUG_FREEZE)
     }
 
+    pub fn set_extra_blocked(&mut self, extra: Vec<String>) {
+        self.extra_blocked = extra;
+    }
+
+    pub fn set_allowed_slugs(&mut self, allowed: Vec<String>) {
+        self.allowed_slugs = allowed;
+    }
+
     pub fn with_freeze(freeze: Duration) -> Self {
         Self {
             owners: HashMap::new(),
             frozen: HashMap::new(),
             freeze,
+            extra_blocked: Vec::new(),
+            allowed_slugs: Vec::new(),
         }
     }
 
@@ -350,7 +577,7 @@ impl SlugRegistry {
         token_hash: &str,
         now_unix: i64,
     ) -> Result<(), BrokerError> {
-        validate_fixed_slug(slug)?;
+        validate_fixed_slug_policy(slug, &self.extra_blocked, &self.allowed_slugs)?;
         self.prune_frozen(now_unix);
         if self.owners.contains_key(slug) {
             return Err(BrokerError::SlugUnavailable(format!(
@@ -491,7 +718,11 @@ pub fn load_token_store_or_empty(path: &Path) -> Result<Vec<TokenRecord>, Broker
 /// from several session tasks in one process must never share a temp path,
 /// or one save truncates/renames another's temp file and the freeze (or
 /// token store) is lost or left as corrupt JSON.
-fn atomic_write_600(path: &Path, contents: &[u8], fallback_name: &str) -> Result<(), BrokerError> {
+pub(crate) fn atomic_write_600(
+    path: &Path,
+    contents: &[u8],
+    fallback_name: &str,
+) -> Result<(), BrokerError> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(
@@ -629,8 +860,20 @@ pub fn create_token_record_with_expiry(
     scopes: Vec<TunnelKind>,
     expires_at: Option<i64>,
 ) -> Result<(TokenRecord, Token), BrokerError> {
+    create_token_record_with_policy(slug, scopes, expires_at, &[], &[])
+}
+
+/// Like [`create_token_record_with_expiry`], with the operator slug
+/// block/allow lists applied to a fixed slug.
+pub fn create_token_record_with_policy(
+    slug: Option<String>,
+    scopes: Vec<TunnelKind>,
+    expires_at: Option<i64>,
+    extra_blocked: &[String],
+    allowed: &[String],
+) -> Result<(TokenRecord, Token), BrokerError> {
     if let Some(slug) = &slug {
-        validate_fixed_slug(slug)?;
+        validate_fixed_slug_policy(slug, extra_blocked, allowed)?;
     }
     if scopes.is_empty() {
         return Err(BrokerError::Config(
@@ -648,6 +891,14 @@ pub fn create_token_record_with_expiry(
             ..narrow_limits()
         },
         expires_at,
+        tenant: None,
+        max_sessions: Some(8),
+        revoked_at: None,
+        created_at: Some(now_unix_secs()),
+        account_id: None,
+        account_suspended: false,
+        account_monthly_bytes: None,
+        account_max_sessions: None,
     };
     Ok((record, token))
 }
@@ -656,8 +907,8 @@ pub fn create_token_record_with_expiry(
 // Broker state / handle
 // ---------------------------------------------------------------------------
 
-struct BrokerState {
-    base_domain: String,
+pub(crate) struct BrokerState {
+    pub(crate) base_domain: String,
     tcp_bind_ip: IpAddr,
     limits: Limits,
     ping_interval: Duration,
@@ -686,7 +937,33 @@ struct BrokerState {
     public_semaphore: Arc<Semaphore>,
     stats: Arc<StatsInner>,
     next_owner: AtomicU64,
-    auth_failures: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    auth_guard: Mutex<AuthGuard>,
+    quota: Arc<QuotaRegistry>,
+    store: Option<TokenStore>,
+    /// Aggregate-only observability (no tenant identity in labels).
+    pub(crate) metrics: Arc<Metrics>,
+    pub(crate) health: Health,
+    tls_configured: bool,
+    /// Verified custom domains: normalised hostname -> owning token
+    /// id. Refreshed from the store at startup, on dashboard domain
+    /// actions, and by the CLI serve poll; routing reads only this
+    /// cache, never SQLite on the request path.
+    custom_domains: RwLock<HashMap<String, String>>,
+    /// In-flight mock ACME HTTP-01 challenges:
+    /// token -> (bound domain, key authorization, expires_at).
+    acme_http01: RwLock<HashMap<String, (String, String, i64)>>,
+    dns_resolver: Option<Arc<dyn DnsResolver>>,
+    acme_http_fetcher: Option<Arc<dyn AcmeHttpFetcher>>,
+    // -- Wave 5 anti-abuse: bounded limiters + anomaly counters --
+    abuse_policy: AbusePolicy,
+    extra_blocked_slugs: Vec<String>,
+    allowed_slugs: Vec<String>,
+    ws_ip_limiter: Mutex<BoundedRateLimiter<IpAddr>>,
+    token_session_limiter: Mutex<BoundedRateLimiter<String>>,
+    account_session_limiter: Mutex<BoundedRateLimiter<String>>,
+    public_ip_limiter: Mutex<BoundedRateLimiter<IpAddr>>,
+    public_token_limiter: Mutex<BoundedRateLimiter<String>>,
+    pub(crate) anomaly: AnomalyCounters,
 }
 
 impl BrokerState {
@@ -694,55 +971,252 @@ impl BrokerState {
         self.sessions.lock().unwrap().len()
     }
 
-    fn record_auth_failure(&self, ip: IpAddr) {
-        let now = Instant::now();
-        let mut map = self.auth_failures.lock().unwrap();
-        let entry = map.entry(ip).or_default();
-        while let Some(front) = entry.front() {
-            if now.duration_since(*front) > Duration::from_secs(60) {
-                entry.pop_front();
-            } else {
-                break;
+    /// Record a failed upgrade authentication. Returns true when a
+    /// lockout just triggered (audited once, not per failure).
+    fn record_auth_failure(&self, ip: IpAddr, hash_prefix: &str) -> bool {
+        self.auth_guard
+            .lock()
+            .unwrap()
+            .record_failure(ip, hash_prefix)
+    }
+
+    fn auth_locked(&self, ip: IpAddr, hash_prefix: &str) -> bool {
+        self.auth_guard.lock().unwrap().is_locked(ip, hash_prefix)
+    }
+
+    fn record_auth_success(&self, ip: IpAddr, hash_prefix: &str) {
+        self.auth_guard
+            .lock()
+            .unwrap()
+            .record_success(ip, hash_prefix);
+    }
+
+    pub(crate) fn audit(&self, event: &str, token_id: Option<&str>, detail: &str) {
+        if let Some(store) = &self.store {
+            if let Err(e) = store.audit(event, token_id, detail) {
+                eprintln!("tunnello-broker: WARNING cannot write audit entry {event}: {e}");
             }
-        }
-        entry.push_back(now);
-        // Bound memory: drop stale IPs opportunistically.
-        if map.len() > 4096 {
-            map.retain(|_, v| {
-                v.back()
-                    .map(|t| now.duration_since(*t) <= Duration::from_secs(60))
-                    .unwrap_or(false)
-            });
         }
     }
 
-    fn auth_rate_limited(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let mut map = self.auth_failures.lock().unwrap();
-        let Some(entry) = map.get_mut(&ip) else {
-            return false;
-        };
-        while let Some(front) = entry.front() {
-            if now.duration_since(*front) > Duration::from_secs(60) {
-                entry.pop_front();
-            } else {
-                break;
+    /// Count an abuse-relevant event; at audit thresholds write one
+    /// redacted audit row + log line (kind + total only, never an
+    /// IP, slug, token or account identity).
+    pub(crate) fn note_anomaly(&self, kind: AK) {
+        if let Some(total) = self.anomaly.note(kind) {
+            eprintln!(
+                "tunnello-broker: WARNING anomaly {} reached {total} events in this process",
+                kind.as_str()
+            );
+            self.audit(
+                "anomaly",
+                None,
+                &format!("kind={} total={total}", kind.as_str()),
+            );
+        }
+    }
+
+    /// Limiter occupancy for the dashboard: (name, entries, cap).
+    pub(crate) fn limiter_stats(&self) -> Vec<(&'static str, usize, usize)> {
+        vec![
+            (
+                "ws_ip",
+                self.ws_ip_limiter.lock().unwrap().len(),
+                self.abuse_policy.max_entries,
+            ),
+            (
+                "token_session",
+                self.token_session_limiter.lock().unwrap().len(),
+                self.abuse_policy.max_entries,
+            ),
+            (
+                "account_session",
+                self.account_session_limiter.lock().unwrap().len(),
+                self.abuse_policy.max_entries,
+            ),
+            (
+                "public_ip",
+                self.public_ip_limiter.lock().unwrap().len(),
+                self.abuse_policy.max_entries,
+            ),
+            (
+                "public_token",
+                self.public_token_limiter.lock().unwrap().len(),
+                self.abuse_policy.max_entries,
+            ),
+        ]
+    }
+
+    /// Account key for session rate limiting: account id, else
+    /// tenant label, else the token itself.
+    fn account_key(record: &TokenRecord) -> String {
+        record
+            .account_id
+            .clone()
+            .or_else(|| record.tenant.clone())
+            .unwrap_or_else(|| record.id.clone())
+    }
+
+    // -- Accounts / abuse reports / takedown (Wave 5) ----------------
+
+    pub(crate) fn account_list(&self) -> Result<Vec<Account>, BrokerError> {
+        self.require_store()?.list_accounts()
+    }
+
+    pub(crate) fn create_account(
+        &self,
+        label: &str,
+        monthly_bytes: Option<u64>,
+        max_sessions: Option<u32>,
+    ) -> Result<Account, BrokerError> {
+        self.require_store()?
+            .create_account(label, monthly_bytes, max_sessions)
+    }
+
+    /// Suspend/reactivate from the dashboard: suspension closes the
+    /// account's live sessions immediately, not at the next poll.
+    pub(crate) fn set_account_status(
+        &self,
+        id_or_label: &str,
+        status: AccountStatus,
+        reason: Option<&str>,
+    ) -> Result<Option<Account>, BrokerError> {
+        let account = self
+            .require_store()?
+            .set_account_status(id_or_label, status, reason)?;
+        if let Some(account) = &account {
+            self.refresh_tokens_from_store();
+            if status == AccountStatus::Suspended {
+                let token_ids: Vec<String> = self
+                    .token_records(true)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| r.account_id.as_deref() == Some(account.id.as_str()))
+                    .map(|r| r.id)
+                    .collect();
+                self.close_sessions_for_tokens(&token_ids);
             }
         }
-        entry.len() >= 30
+        Ok(account)
+    }
+
+    fn close_sessions_for_tokens(&self, token_ids: &[String]) -> usize {
+        let sessions = self.sessions.lock().unwrap();
+        let mut closed = 0;
+        for session in sessions.values() {
+            if token_ids.contains(&session.token_id) {
+                session.request_close();
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    pub(crate) fn abuse_report_list(
+        &self,
+        status: Option<ReportStatus>,
+        limit: usize,
+    ) -> Result<Vec<AbuseReport>, BrokerError> {
+        self.require_store()?.list_abuse_reports(status, limit)
+    }
+
+    pub(crate) fn open_abuse_reports(&self) -> i64 {
+        self.store
+            .as_ref()
+            .and_then(|s| s.open_abuse_report_count().ok())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn create_abuse_report(
+        &self,
+        kind: ReportTargetKind,
+        target_ref: &str,
+        category: &str,
+        detail: &str,
+    ) -> Result<AbuseReport, BrokerError> {
+        let report = self
+            .require_store()?
+            .create_abuse_report(kind, target_ref, category, detail)?;
+        self.note_anomaly(AK::AbuseReportOpened);
+        Ok(report)
+    }
+
+    pub(crate) fn dismiss_abuse_report(&self, report_id: &str) -> Result<bool, BrokerError> {
+        self.require_store()?.dismiss_abuse_report(report_id)
+    }
+
+    /// Takedown with immediate session closure. With a store, the
+    /// revocation/suspension persists first, then live sessions of
+    /// the affected tokens (or of the suspended account) are closed
+    /// and routing caches refreshed. Without a store, a slug/token
+    /// target revokes the in-memory record and closes its sessions.
+    pub(crate) fn takedown(
+        &self,
+        kind: ReportTargetKind,
+        target_ref: &str,
+        reason: &str,
+        report_id: Option<&str>,
+    ) -> Result<TakedownOutcome, BrokerError> {
+        let outcome = if let Some(store) = &self.store {
+            store.takedown(kind, target_ref, reason, report_id)?
+        } else {
+            let mut outcome = TakedownOutcome {
+                report_id: report_id.map(|s| s.to_string()),
+                ..TakedownOutcome::default()
+            };
+            let token_ids: Vec<String> = {
+                let tokens = self.tokens.read().unwrap();
+                tokens
+                    .iter()
+                    .filter(|r| match kind {
+                        ReportTargetKind::Slug => r.slug.as_deref() == Some(target_ref),
+                        ReportTargetKind::Token => r.id == target_ref || r.token_hash == target_ref,
+                        _ => false,
+                    })
+                    .map(|r| r.id.clone())
+                    .collect()
+            };
+            for token_id in token_ids {
+                if self.revoke_token_by_id(&token_id) {
+                    outcome.revoked_token_ids.push(token_id);
+                }
+            }
+            outcome
+        };
+        if let Some(account_id) = &outcome.suspended_account_id {
+            let token_ids: Vec<String> = self
+                .token_records(true)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.account_id.as_deref() == Some(account_id.as_str()))
+                .map(|r| r.id)
+                .collect();
+            self.close_sessions_for_tokens(&token_ids);
+        }
+        self.close_sessions_for_tokens(&outcome.revoked_token_ids);
+        self.refresh_tokens_from_store();
+        let _ = self.refresh_custom_domains();
+        if outcome.did_anything() {
+            self.note_anomaly(AK::Takedown);
+        }
+        Ok(outcome)
     }
 
     /// Constant-time lookup: every record is checked with
-    /// `verify_token_hash`, without early exit on a match. An expired
-    /// token matches nothing (fail-closed, SEC-03): the caller answers the
-    /// same uniform 401 as for a wrong token, so expiry does not leak
-    /// whether a token ever existed.
+    /// `verify_token_hash`, without early exit on a match. An expired or
+    /// revoked token matches nothing (fail-closed): the caller answers
+    /// the same uniform 401 as for a wrong token, so neither expiry nor
+    /// revocation leaks whether a token ever existed.
     fn authenticate(&self, presented: &Token) -> Option<TokenRecord> {
         let now = now_unix_secs();
         let tokens = self.tokens.read().unwrap();
         let mut matched: Option<TokenRecord> = None;
         for record in tokens.iter() {
-            if verify_token_hash(presented, &record.token_hash) && !record.is_expired_at(now) {
+            if verify_token_hash(presented, &record.token_hash)
+                && !record.is_expired_at(now)
+                && !record.is_revoked()
+                && !record.account_suspended
+            {
                 matched = Some(record.clone());
             }
         }
@@ -754,17 +1228,469 @@ impl BrokerState {
     /// broker's lifetime if the write fails. Snapshot and save hold the
     /// persist lock together, so saves land in snapshot order.
     fn persist_slug_freeze(&self) {
-        let Some(path) = &self.slug_freeze_file else {
+        if self.slug_freeze_file.is_none() && self.store.is_none() {
             return;
-        };
+        }
         let _guard = self.slug_freeze_persist_lock.lock().unwrap();
         let entries = self
             .registry
             .lock()
             .unwrap()
             .frozen_entries(now_unix_secs());
-        if let Err(e) = save_slug_freeze_file(path, &entries) {
-            eprintln!("tunnello-broker: WARNING cannot persist slug freeze file: {e}");
+        if let Some(path) = &self.slug_freeze_file {
+            if let Err(e) = save_slug_freeze_file(path, &entries) {
+                eprintln!("tunnello-broker: WARNING cannot persist slug freeze file: {e}");
+            }
+        }
+        if let Some(store) = &self.store {
+            if let Err(e) = store.replace_frozen_slugs(&entries) {
+                eprintln!("tunnello-broker: WARNING cannot persist slug freezes to store: {e}");
+            }
+        }
+    }
+
+    /// Internal auth classification for aggregate metrics. The client
+    /// still receives one uniform 401; only the reason counter differs.
+    fn auth_failure_reason(&self, presented: &Token) -> AuthFailureReason {
+        let now = now_unix_secs();
+        let tokens = self.tokens.read().unwrap();
+        let mut reason = AuthFailureReason::Invalid;
+        for record in tokens.iter() {
+            if verify_token_hash(presented, &record.token_hash) {
+                if record.is_revoked() || record.account_suspended {
+                    reason = AuthFailureReason::Revoked;
+                } else if record.is_expired_at(now) {
+                    reason = AuthFailureReason::Expired;
+                }
+            }
+        }
+        reason
+    }
+
+    pub(crate) fn stats_snapshot(&self) -> BrokerStats {
+        let (sessions, streams) = {
+            let map = self.sessions.lock().unwrap();
+            (
+                map.len(),
+                map.values().map(|s| s.stream_count()).sum::<usize>(),
+            )
+        };
+        BrokerStats {
+            sessions,
+            streams,
+            bandwidth_charged_bytes: self.quota.total_bandwidth_charged(),
+            bytes_in: self.stats.bytes_in.load(Ordering::Relaxed),
+            bytes_out: self.stats.bytes_out.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn session_infos(&self) -> Vec<SessionInfo> {
+        let mut infos: Vec<SessionInfo> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|s| SessionInfo {
+                slug: s.slug.clone(),
+                token_id: s.token_id.clone(),
+                kinds: s.kinds.clone(),
+                tcp_port: *s.tcp_port.lock().unwrap(),
+                streams: s.stream_count(),
+                expires_at: s.expires_at,
+            })
+            .collect();
+        infos.sort_by(|a, b| a.slug.cmp(&b.slug));
+        infos
+    }
+
+    pub(crate) fn token_records(
+        &self,
+        include_revoked: bool,
+    ) -> Result<Vec<TokenRecord>, BrokerError> {
+        match &self.store {
+            Some(store) => store.list_tokens(include_revoked),
+            None => Ok(self
+                .tokens
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|r| include_revoked || !r.is_revoked())
+                .cloned()
+                .collect()),
+        }
+    }
+
+    pub(crate) fn usage_map(&self) -> std::collections::HashMap<String, Usage> {
+        let period = utc_period(now_unix_secs());
+        match &self.store {
+            Some(store) => store
+                .list_usage(&period)
+                .map(|rows| rows.into_iter().collect())
+                .unwrap_or_default(),
+            None => std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn audit_entries(&self, limit: usize) -> Vec<AuditEntry> {
+        match &self.store {
+            Some(store) => store.list_audit(limit).unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    pub(crate) fn quota_snapshots(&self) -> Vec<TokenQuotaSnapshot> {
+        self.quota.snapshots()
+    }
+
+    fn refresh_tokens_from_store(&self) {
+        if let Some(store) = &self.store {
+            match store.list_tokens(false) {
+                Ok(records) => self.replace_tokens_state(records),
+                Err(e) => {
+                    eprintln!("tunnello-broker: WARNING cannot reload tokens from store: {e}")
+                }
+            }
+        }
+    }
+
+    /// Create a token through the dashboard. Requires the SQLite
+    /// store (the legacy JSON file is CLI-managed); the new token is
+    /// usable immediately, without waiting for the CLI poll reload.
+    pub(crate) fn create_token_dashboard(
+        &self,
+        new: NewToken,
+    ) -> Result<(TokenRecord, Token), BrokerError> {
+        let Some(store) = &self.store else {
+            return Err(BrokerError::Store(
+                "dashboard token creation needs the SQLite store (--db);                  with a legacy JSON store, create tokens with the CLI"
+                    .to_string(),
+            ));
+        };
+        if let Some(slug) = &new.slug {
+            validate_fixed_slug_policy(slug, &self.extra_blocked_slugs, &self.allowed_slugs)?;
+        }
+        let created = store.create_token(new)?;
+        self.refresh_tokens_from_store();
+        Ok(created)
+    }
+
+    pub(crate) fn update_quota_dashboard(
+        &self,
+        token_id: &str,
+        update: &QuotaUpdate,
+    ) -> Result<bool, BrokerError> {
+        let Some(store) = &self.store else {
+            return Err(BrokerError::Store(
+                "dashboard quota editing needs the SQLite store (--db);                  with a legacy JSON store, use `quota set` in the CLI"
+                    .to_string(),
+            ));
+        };
+        let updated = store.update_quota(token_id, update)?;
+        if updated {
+            self.refresh_tokens_from_store();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(crate) fn revoke_token_by_id(&self, id_or_hash: &str) -> bool {
+        if let Some(store) = &self.store {
+            match store.revoke_token(id_or_hash) {
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("tunnello-broker: WARNING cannot revoke token in store: {e}");
+                }
+            }
+        }
+        let removed = {
+            let mut tokens = self.tokens.write().unwrap();
+            let before = tokens.len();
+            tokens.retain(|r| r.id != id_or_hash && r.token_hash != id_or_hash);
+            tokens.len() != before
+        };
+        let mut closed = false;
+        {
+            let sessions = self.sessions.lock().unwrap();
+            for session in sessions.values() {
+                if session.token_id == id_or_hash || session.token_hash == id_or_hash {
+                    session.request_close();
+                    closed = true;
+                }
+            }
+        }
+        removed || closed
+    }
+
+    pub(crate) fn rotate_token_by_id(
+        &self,
+        id_or_hash: &str,
+    ) -> Result<Option<Token>, BrokerError> {
+        let (token_id, new_token) = if let Some(store) = &self.store {
+            let Some(record) = store.get_token(id_or_hash)? else {
+                return Ok(None);
+            };
+            if record.is_revoked() {
+                return Ok(None);
+            }
+            match store.rotate_token(&record.id)? {
+                Some(token) => (record.id, token),
+                None => return Ok(None),
+            }
+        } else {
+            let tokens = self.tokens.read().unwrap();
+            let Some(record) = tokens
+                .iter()
+                .find(|r| (r.id == id_or_hash || r.token_hash == id_or_hash) && !r.is_revoked())
+            else {
+                return Ok(None);
+            };
+            (record.id.clone(), tunnello_proto::generate_token())
+        };
+        {
+            let mut tokens = self.tokens.write().unwrap();
+            for record in tokens.iter_mut() {
+                if record.id == token_id {
+                    record.token_hash = hash_token(&new_token);
+                }
+            }
+        }
+        {
+            let sessions = self.sessions.lock().unwrap();
+            for session in sessions.values() {
+                if session.token_id == token_id {
+                    session.request_close();
+                }
+            }
+        }
+        Ok(Some(new_token))
+    }
+
+    pub(crate) fn replace_tokens_state(&self, records: Vec<TokenRecord>) {
+        let now = now_unix_secs();
+        let removed_ids: Vec<String> = {
+            let mut tokens = self.tokens.write().unwrap();
+            let removed: Vec<String> = tokens
+                .iter()
+                .filter(|old| {
+                    !records.iter().any(|new| {
+                        new.id == old.id
+                            && new.token_hash == old.token_hash
+                            && !new.is_expired_at(now)
+                            && !new.is_revoked()
+                            && !new.account_suspended
+                    })
+                })
+                .map(|old| old.id.clone())
+                .collect();
+            *tokens = records;
+            removed
+        };
+        {
+            let tokens = self.tokens.read().unwrap();
+            for record in tokens.iter() {
+                let effective = effective_limits(&self.limits, &record.limits);
+                self.quota.refresh(record, effective);
+            }
+        }
+        if !removed_ids.is_empty() {
+            let sessions = self.sessions.lock().unwrap();
+            for session in sessions.values() {
+                if removed_ids.contains(&session.token_id) {
+                    session.request_close();
+                }
+            }
+        }
+    }
+
+    /// Identity-free quota usage for doctor/metrics: used vs limit
+    /// only, built from the store when present, else from runtimes.
+    fn quota_usage_vec(&self) -> Vec<QuotaUsage> {
+        let records = self.token_records(false).unwrap_or_default();
+        let usage = self.usage_map();
+        records
+            .iter()
+            .map(|r| QuotaUsage {
+                used_bytes: usage.get(&r.id).map(|u| u.total()).unwrap_or(0),
+                limit_bytes: r.limits.monthly_bytes,
+            })
+            .collect()
+    }
+
+    pub(crate) fn doctor_report(&self) -> DoctorReport {
+        let usage = self.quota_usage_vec();
+        run_doctor(&DoctorInputs {
+            now_unix: now_unix_secs(),
+            // Certificate expiry is not parsed by the broker yet; the
+            // doctor says so (WARN/FAIL) instead of inventing a date.
+            cert: None,
+            cert_expected: self.tls_configured,
+            quota: &usage,
+            store: if self.store.is_some() {
+                StoreStatus::Ok
+            } else {
+                StoreStatus::Degraded
+            },
+            clock_offset_seconds: None,
+            disk: None,
+            thresholds: DoctorThresholds::default(),
+        })
+    }
+
+    /// Refresh gauges from live state before a metrics/health render
+    /// or dashboard page, so exposition can never drift from reality.
+    pub(crate) fn refresh_obs(&self) {
+        let stats = self.stats_snapshot();
+        self.metrics.set_active_sessions(stats.sessions as u64);
+        let counts = quota_counts(&self.quota_usage_vec(), &DoctorThresholds::default());
+        self.metrics
+            .set_quota_accounts(counts.ok, counts.warning, counts.exhausted);
+        self.health.set_check(
+            CheckId::Quota,
+            if counts.exhausted > 0 {
+                HealthCheckStatus::Warn
+            } else {
+                HealthCheckStatus::Pass
+            },
+        );
+        self.metrics.set_ready(self.health.ready());
+    }
+
+    // -- Custom domains -------------------------------------------------
+
+    /// Resolver for ownership/ACME checks: injected, or the system
+    /// resolver built lazily from `/etc/resolv.conf`.
+    pub(crate) fn resolver(&self) -> Result<Arc<dyn DnsResolver>, BrokerError> {
+        match &self.dns_resolver {
+            Some(resolver) => Ok(resolver.clone()),
+            None => SystemDnsResolver::from_resolv_conf()
+                .map(|r| Arc::new(r) as Arc<dyn DnsResolver>)
+                .map_err(|e| BrokerError::Store(format!("custom domain: {e}"))),
+        }
+    }
+
+    fn require_store(&self) -> Result<&TokenStore, BrokerError> {
+        self.store.as_ref().ok_or_else(|| {
+            BrokerError::Store(
+                "custom domains need the SQLite store (--db); \
+                 with a legacy JSON store there is nowhere to keep domain state"
+                    .to_string(),
+            )
+        })
+    }
+
+    /// Reload the routing + HTTP-01 challenge caches from the store.
+    /// Returns the number of verified domains now routing. A store
+    /// error keeps the previous cache (loud log, never a silent
+    /// widening or narrowing) except at startup, where the caller
+    /// treats the error as fatal.
+    pub(crate) fn refresh_custom_domains(&self) -> Result<usize, BrokerError> {
+        let Some(store) = &self.store else {
+            return Ok(0);
+        };
+        let verified = store.list_verified_domains()?;
+        let challenges = store.list_http01_challenges()?;
+        let now = now_unix_secs();
+        let count = verified.len();
+        *self.custom_domains.write().unwrap() = verified.into_iter().collect();
+        *self.acme_http01.write().unwrap() = challenges
+            .into_iter()
+            .filter(|(_, _, _, expires_at)| *expires_at > now)
+            .map(|(token, domain, key_auth, expires_at)| (token, (domain, key_auth, expires_at)))
+            .collect();
+        Ok(count)
+    }
+
+    pub(crate) fn custom_domain_list(
+        &self,
+        include_revoked: bool,
+    ) -> Result<Vec<CustomDomain>, BrokerError> {
+        self.require_store()?.list_domains(None, include_revoked)
+    }
+
+    pub(crate) fn register_domain(
+        &self,
+        token_id: &str,
+        domain: &str,
+        method: VerificationMethod,
+    ) -> Result<CustomDomain, BrokerError> {
+        let row =
+            self.require_store()?
+                .register_domain(token_id, domain, method, &self.base_domain)?;
+        let _ = self.refresh_custom_domains();
+        Ok(row)
+    }
+
+    pub(crate) fn verify_domain(
+        &self,
+        token_id: &str,
+        domain: &str,
+    ) -> Result<CustomDomain, BrokerError> {
+        let resolver = self.resolver()?;
+        let row = self.require_store()?.verify_domain(
+            token_id,
+            domain,
+            &self.base_domain,
+            resolver.as_ref(),
+        )?;
+        let _ = self.refresh_custom_domains();
+        Ok(row)
+    }
+
+    pub(crate) fn revoke_domain(&self, token_id: &str, domain: &str) -> Result<bool, BrokerError> {
+        let done = self.require_store()?.revoke_domain(token_id, domain)?;
+        if done {
+            // Routing closes immediately, not at the next poll.
+            let _ = self.refresh_custom_domains();
+        }
+        Ok(done)
+    }
+
+    pub(crate) fn begin_acme_mock(
+        &self,
+        token_id: &str,
+        domain: &str,
+        challenge_type: AcmeChallengeType,
+    ) -> Result<AcmeChallenge, BrokerError> {
+        let challenge = self
+            .require_store()?
+            .begin_acme_mock(token_id, domain, challenge_type)?;
+        let _ = self.refresh_custom_domains();
+        Ok(challenge)
+    }
+
+    pub(crate) fn complete_acme_mock(
+        &self,
+        token_id: &str,
+        domain: &str,
+    ) -> Result<CustomDomain, BrokerError> {
+        let resolver = self.resolver()?;
+        let result = self.require_store()?.complete_acme_mock(
+            token_id,
+            domain,
+            resolver.as_ref(),
+            self.acme_http_fetcher.as_deref(),
+        );
+        let _ = self.refresh_custom_domains();
+        result
+    }
+
+    /// Owning token id for a verified custom domain host, if routing
+    /// is open for it. Exact match only — no wildcard inheritance.
+    fn custom_domain_owner(&self, host: &str) -> Option<String> {
+        self.custom_domains.read().unwrap().get(host).cloned()
+    }
+
+    /// Key authorization for a mock HTTP-01 challenge token, only
+    /// when the request host is exactly the bound domain and the
+    /// challenge has not expired (host-spoofing guard).
+    fn acme_http01_response(&self, token: &str, host: &str) -> Option<String> {
+        let challenges = self.acme_http01.read().unwrap();
+        let (domain, key_auth, expires_at) = challenges.get(token)?;
+        if domain == host && now_unix_secs() < *expires_at {
+            Some(key_auth.clone())
+        } else {
+            None
         }
     }
 
@@ -776,6 +1702,7 @@ impl BrokerState {
 pub struct BrokerHandle {
     ws_addr: SocketAddr,
     http_addr: SocketAddr,
+    admin_addr: Option<SocketAddr>,
     state: Arc<BrokerState>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -791,49 +1718,70 @@ impl BrokerHandle {
         self.http_addr
     }
 
+    /// Dashboard/metrics listener address, when configured.
+    pub fn admin_addr(&self) -> Option<SocketAddr> {
+        self.admin_addr
+    }
+
+    /// Live tunnel sessions (dashboard Tunnel screen data).
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        self.state.session_infos()
+    }
+
+    /// Aggregate metrics snapshot (no tenant identity).
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        self.state.refresh_obs();
+        self.state.metrics.snapshot()
+    }
+
+    /// Leak-free health body (fixed check names + statuses only).
+    pub fn health_body(&self) -> HealthBody {
+        self.state.refresh_obs();
+        self.state.health.body()
+    }
+
     pub fn session_count(&self) -> usize {
         self.state.session_count()
     }
 
     pub fn stats(&self) -> BrokerStats {
-        let (sessions, streams, bandwidth_charged_bytes) = {
-            let map = self.state.sessions.lock().unwrap();
-            (
-                map.len(),
-                map.values().map(|s| s.stream_count()).sum::<usize>(),
-                map.values().map(|s| s.bucket_charged_bytes()).sum::<u64>(),
-            )
-        };
-        BrokerStats {
-            sessions,
-            streams,
-            bandwidth_charged_bytes,
-            bytes_in: self.state.stats.bytes_in.load(Ordering::Relaxed),
-            bytes_out: self.state.stats.bytes_out.load(Ordering::Relaxed),
-        }
+        self.state.stats_snapshot()
     }
 
     /// Revoke a token by id or full hash: the record is removed (future
     /// upgrades fail with 401) and any live session using it is closed
     /// immediately. Returns true if a record or a live session matched.
+    /// Per-token quota snapshot (sessions/streams/bandwidth/month meter),
+    /// or `None` if the token has no runtime yet in this process.
+    pub fn quota_snapshot(&self, token_id: &str) -> Option<TokenQuotaSnapshot> {
+        self.state.quota.snapshot(token_id)
+    }
+
+    /// Snapshots for every token with a runtime in this process.
+    pub fn quota_snapshots(&self) -> Vec<TokenQuotaSnapshot> {
+        self.state.quota.snapshots()
+    }
+
     pub fn revoke_token(&self, id_or_hash: &str) -> bool {
-        let removed = {
-            let mut tokens = self.state.tokens.write().unwrap();
-            let before = tokens.len();
-            tokens.retain(|r| r.id != id_or_hash && r.token_hash != id_or_hash);
-            tokens.len() != before
-        };
-        let mut closed = false;
-        {
-            let sessions = self.state.sessions.lock().unwrap();
-            for session in sessions.values() {
-                if session.token_id == id_or_hash || session.token_hash == id_or_hash {
-                    session.request_close();
-                    closed = true;
-                }
-            }
+        let done = self.state.revoke_token_by_id(id_or_hash);
+        if done {
+            self.state.audit("token_revoke", None, "via=handle");
         }
-        removed || closed
+        done
+    }
+
+    /// Rotate a token's secret and close its live sessions immediately.
+    /// With a store attached the rotation persists there first (usage and
+    /// quota history keep the same token id); otherwise it is in-memory
+    /// only. Returns the new raw token exactly once, or `Ok(None)` when
+    /// no active token matched. The old secret stops authenticating as
+    /// soon as this returns.
+    pub fn rotate_token(&self, id_or_hash: &str) -> Result<Option<Token>, BrokerError> {
+        let rotated = self.state.rotate_token_by_id(id_or_hash)?;
+        if rotated.is_some() {
+            self.state.audit("token_rotate", None, "via=handle");
+        }
+        Ok(rotated)
     }
 
     /// Replace the token set (e.g. after the operator edited the store file
@@ -841,31 +1789,130 @@ impl BrokerHandle {
     /// are closed immediately, so `token revoke` against a running broker
     /// takes effect on the next reload, not at some cache expiry (SEC-04).
     pub fn replace_tokens(&self, records: Vec<TokenRecord>) {
-        let now = now_unix_secs();
-        let removed_ids: Vec<String> = {
-            let mut tokens = self.state.tokens.write().unwrap();
-            let removed: Vec<String> = tokens
-                .iter()
-                .filter(|old| {
-                    !records.iter().any(|new| {
-                        new.id == old.id
-                            && new.token_hash == old.token_hash
-                            && !new.is_expired_at(now)
-                    })
-                })
-                .map(|old| old.id.clone())
-                .collect();
-            *tokens = records;
-            removed
-        };
-        if !removed_ids.is_empty() {
-            let sessions = self.state.sessions.lock().unwrap();
-            for session in sessions.values() {
-                if removed_ids.contains(&session.token_id) {
-                    session.request_close();
-                }
-            }
-        }
+        self.state.replace_tokens_state(records);
+    }
+
+    /// Reload verified custom-domain routing (and mock HTTP-01
+    /// challenges) from the store. The CLI serve loop calls this on
+    /// its poll tick so `domain add/verify/remove` against a running
+    /// broker takes effect within one interval; dashboard actions
+    /// refresh immediately. Returns verified domains now routing.
+    pub fn refresh_custom_domains(&self) -> Result<usize, BrokerError> {
+        self.state.refresh_custom_domains()
+    }
+
+    /// All custom domains (operator view), revoked included on ask.
+    pub fn custom_domains(&self, include_revoked: bool) -> Result<Vec<CustomDomain>, BrokerError> {
+        self.state.custom_domain_list(include_revoked)
+    }
+
+    /// Register a custom domain for a token (pending ownership
+    /// proof). See `TokenStore::register_domain` for the
+    /// anti-takeover rules.
+    pub fn register_domain(
+        &self,
+        token_id: &str,
+        domain: &str,
+        method: VerificationMethod,
+    ) -> Result<CustomDomain, BrokerError> {
+        self.state.register_domain(token_id, domain, method)
+    }
+
+    /// Run the DNS ownership check for a domain (blocking resolver
+    /// call — keep it off async workers).
+    pub fn verify_domain(&self, token_id: &str, domain: &str) -> Result<CustomDomain, BrokerError> {
+        self.state.verify_domain(token_id, domain)
+    }
+
+    /// Revoke a custom domain: routing closes immediately.
+    pub fn revoke_domain(&self, token_id: &str, domain: &str) -> Result<bool, BrokerError> {
+        self.state.revoke_domain(token_id, domain)
+    }
+
+    /// Begin a mock ACME challenge (no CA, no real certificate).
+    pub fn begin_acme_mock(
+        &self,
+        token_id: &str,
+        domain: &str,
+        challenge_type: AcmeChallengeType,
+    ) -> Result<AcmeChallenge, BrokerError> {
+        self.state.begin_acme_mock(token_id, domain, challenge_type)
+    }
+
+    /// Complete a mock ACME challenge; success stamps
+    /// `issued_mock`, never a real certificate.
+    pub fn complete_acme_mock(
+        &self,
+        token_id: &str,
+        domain: &str,
+    ) -> Result<CustomDomain, BrokerError> {
+        self.state.complete_acme_mock(token_id, domain)
+    }
+
+    /// Aggregate anomaly counters (counts by kind only).
+    pub fn anomaly_snapshot(&self) -> AnomalySnapshot {
+        self.state.anomaly.snapshot()
+    }
+
+    /// Hosted accounts (requires the SQLite store).
+    pub fn accounts(&self) -> Result<Vec<Account>, BrokerError> {
+        self.state.account_list()
+    }
+
+    pub fn create_account(
+        &self,
+        label: &str,
+        monthly_bytes: Option<u64>,
+        max_sessions: Option<u32>,
+    ) -> Result<Account, BrokerError> {
+        self.state
+            .create_account(label, monthly_bytes, max_sessions)
+    }
+
+    /// Suspend an account and close its live sessions immediately.
+    pub fn suspend_account(
+        &self,
+        id_or_label: &str,
+        reason: &str,
+    ) -> Result<Option<Account>, BrokerError> {
+        self.state
+            .set_account_status(id_or_label, AccountStatus::Suspended, Some(reason))
+    }
+
+    pub fn reactivate_account(&self, id_or_label: &str) -> Result<Option<Account>, BrokerError> {
+        self.state
+            .set_account_status(id_or_label, AccountStatus::Active, None)
+    }
+
+    pub fn abuse_reports(
+        &self,
+        status: Option<ReportStatus>,
+        limit: usize,
+    ) -> Result<Vec<AbuseReport>, BrokerError> {
+        self.state.abuse_report_list(status, limit)
+    }
+
+    pub fn create_abuse_report(
+        &self,
+        kind: ReportTargetKind,
+        target_ref: &str,
+        category: &str,
+        detail: &str,
+    ) -> Result<AbuseReport, BrokerError> {
+        self.state
+            .create_abuse_report(kind, target_ref, category, detail)
+    }
+
+    /// Takedown by slug/token/domain/account; live sessions of the
+    /// affected tokens close before this returns.
+    pub fn takedown(
+        &self,
+        kind: ReportTargetKind,
+        target_ref: &str,
+        reason: &str,
+        report_id: Option<&str>,
+    ) -> Result<TakedownOutcome, BrokerError> {
+        self.state.takedown(kind, target_ref, reason, report_id)
     }
 
     /// Stop listeners, close all sessions and drain their connection
@@ -884,6 +1931,8 @@ impl BrokerHandle {
         // No new slug claims from here on; connections still handshaking
         // abort, live sessions are closed below.
         self.state.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.state.health.begin_drain();
+        self.state.metrics.set_ready(false);
         let _ = self.shutdown_tx.send(true);
         let close_sessions = |state: &BrokerState| {
             let sessions = state.sessions.lock().unwrap();
@@ -917,6 +1966,9 @@ impl BrokerHandle {
         for task in conn_tasks {
             let _ = task.await;
         }
+        let _ = self.state.health.mark_stopped();
+        self.state.metrics.set_up(false);
+        self.state.metrics.set_ready(false);
         // Final persist: the freeze file now reflects the registry even
         // if a session's own cleanup persist was the one that failed
         // transiently. After this returns, a restart reads the freeze.
@@ -974,6 +2026,29 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
             "ping_interval, pong_deadline and handshake_timeout must be > 0".to_string(),
         ));
     }
+    if let Some(dashboard) = &config.dashboard {
+        dashboard.validate()?;
+    }
+    config
+        .abuse_policy
+        .validate()
+        .map_err(BrokerError::Config)?;
+    if config.extra_blocked_slugs.len() > 10_000 {
+        return Err(BrokerError::Config(
+            "extra_blocked_slugs exceeds 10000 entries".to_string(),
+        ));
+    }
+    if config.allowed_slugs.len() > 10_000 {
+        return Err(BrokerError::Config(
+            "allowed_slugs exceeds 10000 entries".to_string(),
+        ));
+    }
+    if !(1..=MAX_AUDIT_RETENTION_DAYS).contains(&config.audit_retention_days) {
+        return Err(BrokerError::Config(format!(
+            "audit_retention_days must be within 1..={MAX_AUDIT_RETENTION_DAYS}, got {}",
+            config.audit_retention_days
+        )));
+    }
     let base_domain = config
         .base_domain
         .trim()
@@ -1022,6 +2097,11 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
             .limits
             .validate()
             .map_err(|e| BrokerError::Config(e.to_string()))?;
+        if record.max_sessions == Some(0) {
+            return Err(BrokerError::Config(
+                "max_sessions must be > 0 when set (0 is not unlimited)".to_string(),
+            ));
+        }
         if let Some(slug) = &record.slug {
             // Reserved/invalid fixed slugs are refused at Hello time with a
             // clear slug_unavailable error, so a single bad record does not
@@ -1084,13 +2164,72 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
     let http_listener = TcpListener::bind(config.http_bind).await?;
     let ws_addr = ws_listener.local_addr()?;
     let http_addr = http_listener.local_addr()?;
+    // Admin listener binds before anything spawns, so a dashboard
+    // misconfiguration fails startup instead of half-starting.
+    let (admin_listener, admin_tls_acceptor, admin_addr) = match &config.dashboard {
+        Some(dashboard) => {
+            let listener = TcpListener::bind(dashboard.bind).await?;
+            let addr = listener.local_addr()?;
+            let acceptor = match &dashboard.tls {
+                Some(tls) => Some(build_tls_acceptor(tls)?),
+                None => None,
+            };
+            (Some(listener), acceptor, Some(addr))
+        }
+        None => (None, None, None),
+    };
+    let metrics = Arc::new(Metrics::new(Component::Broker, env!("CARGO_PKG_VERSION")));
+    let health = Health::new();
+    health.set_check(CheckId::Listener, HealthCheckStatus::Pass);
+    health.set_check(
+        CheckId::Store,
+        if config.store.is_some() {
+            HealthCheckStatus::Pass
+        } else {
+            HealthCheckStatus::Warn
+        },
+    );
+    // No cert-expiry/clock/disk probe is wired into the broker yet;
+    // Warn (ready but degraded) is the honest state, never a fake Pass.
+    health.set_check(CheckId::Cert, HealthCheckStatus::Warn);
+    health.set_check(CheckId::Disk, HealthCheckStatus::Warn);
+    health.set_check(CheckId::Clock, HealthCheckStatus::Warn);
+    health.set_check(CheckId::Quota, HealthCheckStatus::Pass);
 
     // Load persisted slug freezes before accepting sessions; a corrupt
     // freeze file refuses startup rather than silently dropping freezes.
     let mut registry = SlugRegistry::with_freeze(config.slug_freeze);
+    registry.set_extra_blocked(config.extra_blocked_slugs.clone());
+    registry.set_allowed_slugs(config.allowed_slugs.clone());
+    if let Some(store) = &config.store {
+        store.set_allowed_slugs(config.allowed_slugs.clone());
+    }
     if let Some(path) = &config.slug_freeze_file {
         let entries = load_slug_freeze_file(path)?;
         registry.load_frozen(entries, now_unix_secs());
+    }
+    if let Some(store) = &config.store {
+        // Corrupt/unreadable store freezes refuse startup (fail-closed),
+        // same as a corrupt freeze file.
+        let entries = store.list_frozen_slugs()?;
+        registry.load_frozen(entries, now_unix_secs());
+        // Audit retention (SL-W3-2): prune rows older than the
+        // configured retention at startup; a daily task below keeps
+        // pruning while running. Failure is loud but does not block
+        // tunnels — the rows stay until the next successful prune,
+        // never silently claimed as deleted.
+        match store.prune_audit(config.audit_retention_days, now_unix_secs()) {
+            Ok(removed) if removed > 0 => {
+                eprintln!(
+                    "tunnello-broker: pruned {removed} audit entr(ies) older than {} day(s)",
+                    config.audit_retention_days
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("tunnello-broker: WARNING cannot prune audit log: {e}");
+            }
+        }
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let state = Arc::new(BrokerState {
@@ -1113,24 +2252,112 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         stats: Arc::new(StatsInner {
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
+            metrics: metrics.clone(),
         }),
         next_owner: AtomicU64::new(1),
-        auth_failures: Mutex::new(HashMap::new()),
+        auth_guard: Mutex::new(AuthGuard::new(config.auth_policy)),
+        quota: Arc::new(QuotaRegistry::new(config.store.clone())),
+        tls_configured: config.tls.is_some(),
+        store: config.store.clone(),
+        metrics,
+        health,
+        custom_domains: RwLock::new(HashMap::new()),
+        acme_http01: RwLock::new(HashMap::new()),
+        dns_resolver: config.dns_resolver.clone(),
+        acme_http_fetcher: config.acme_http_fetcher.clone(),
+        abuse_policy: config.abuse_policy,
+        extra_blocked_slugs: config.extra_blocked_slugs.clone(),
+        allowed_slugs: config.allowed_slugs.clone(),
+        ws_ip_limiter: Mutex::new(BoundedRateLimiter::new(
+            config.abuse_policy.ws_attempts_per_ip,
+            config.abuse_policy.window,
+            config.abuse_policy.max_entries,
+        )),
+        token_session_limiter: Mutex::new(BoundedRateLimiter::new(
+            config.abuse_policy.sessions_per_token,
+            config.abuse_policy.window,
+            config.abuse_policy.max_entries,
+        )),
+        account_session_limiter: Mutex::new(BoundedRateLimiter::new(
+            config.abuse_policy.sessions_per_account,
+            config.abuse_policy.window,
+            config.abuse_policy.max_entries,
+        )),
+        public_ip_limiter: Mutex::new(BoundedRateLimiter::new(
+            config.abuse_policy.public_per_ip,
+            config.abuse_policy.window,
+            config.abuse_policy.max_entries,
+        )),
+        public_token_limiter: Mutex::new(BoundedRateLimiter::new(
+            config.abuse_policy.public_per_token,
+            config.abuse_policy.window,
+            config.abuse_policy.max_entries,
+        )),
+        anomaly: AnomalyCounters::new(),
     });
+    // Verified custom domains route from the first request; a store
+    // that cannot be read refuses startup instead of silently
+    // dropping (or inventing) domain routing.
+    state.refresh_custom_domains()?;
     let ws_task = tokio::spawn(ws_accept_loop(
         ws_listener,
         state.clone(),
         tls_acceptor,
         shutdown_rx.clone(),
     ));
-    let http_task = tokio::spawn(http_accept_loop(http_listener, state.clone(), shutdown_rx));
+    let http_task = tokio::spawn(http_accept_loop(
+        http_listener,
+        state.clone(),
+        shutdown_rx.clone(),
+    ));
+    let mut tasks = vec![ws_task, http_task];
+    if let Some(store) = &config.store {
+        // Daily audit-retention prune for long-running brokers.
+        let store = store.clone();
+        let retention_days = config.audit_retention_days;
+        let mut shutdown = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(24 * 60 * 60)) => {
+                        match store.prune_audit(retention_days, now_unix_secs()) {
+                            Ok(removed) if removed > 0 => {
+                                eprintln!(
+                                    "tunnello-broker: pruned {removed} audit entr(ies) older than {retention_days} day(s)"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!("tunnello-broker: WARNING cannot prune audit log: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    if let (Some(listener), Some(dashboard)) = (admin_listener, &config.dashboard) {
+        let dash = Arc::new(dashboard::DashboardState::from_config(dashboard));
+        tasks.push(tokio::spawn(dashboard::run_admin_listener(
+            listener,
+            state.clone(),
+            dash,
+            admin_tls_acceptor,
+            shutdown_rx,
+        )));
+    }
+    let _ = state.health.mark_running();
+    state.metrics.set_up(true);
+    state.refresh_obs();
 
     Ok(BrokerHandle {
         ws_addr,
         http_addr,
+        admin_addr,
         state,
         shutdown_tx,
-        tasks: Mutex::new(vec![ws_task, http_task]),
+        tasks: Mutex::new(tasks),
         shut_down: AtomicBool::new(false),
     })
 }
@@ -1158,6 +2385,29 @@ async fn ws_accept_loop(
             }
         };
         let _ = stream.set_nodelay(true);
+        // Per-IP upgrade-attempt rate limit, before TLS/auth work:
+        // a flood from one source gets a uniform 429 and cannot
+        // consume handshake resources or other tenants' allowance.
+        if !state
+            .ws_ip_limiter
+            .lock()
+            .unwrap()
+            .check(peer.ip())
+            .is_allowed()
+        {
+            state.note_anomaly(AK::WsRateLimited);
+            state.metrics.inc_session(SessionResult::RateLimited);
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+            continue;
+        }
         // Fail-closed session cap: no permit, no upgrade (SEC-19).
         let permit = match state.session_semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
@@ -1225,26 +2475,52 @@ async fn handle_ws_conn<S>(
     if state.is_shutting_down() {
         return;
     }
+    let handshake_started = std::time::Instant::now();
     // --- Auth at upgrade: Authorization: Bearer <token> ---------------------
     let auth_slot: Arc<Mutex<Option<TokenRecord>>> = Arc::new(Mutex::new(None));
     let callback_state = state.clone();
     let callback_slot = auth_slot.clone();
     let peer_ip = peer.ip();
     let callback = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-        if callback_state.auth_rate_limited(peer_ip) {
+        // Brute-force guard keyed by (source, presented-hash prefix) plus
+        // a per-source aggregate. Every refusal below is uniform: 429 for
+        // locked keys, 401 for anything unauthenticated — neither reveals
+        // whether a token exists, expired, or was revoked.
+        let presented_raw = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|raw| raw.trim().to_string());
+        let hash_prefix = presented_hash_prefix(presented_raw.as_deref().unwrap_or(""));
+        if callback_state.auth_locked(peer_ip, &hash_prefix) {
+            callback_state
+                .metrics
+                .inc_auth_failure(AuthFailureReason::RateLimited);
+            callback_state
+                .metrics
+                .inc_session(SessionResult::RateLimited);
             return Err(http_error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many authentication failures",
             ));
         }
-        let presented = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .and_then(|raw| parse_token(raw.trim()).ok());
+        let fail = |state: &BrokerState| {
+            if state.record_auth_failure(peer_ip, &hash_prefix) {
+                state.audit("auth_lockout", None, "reason=brute_force_guard");
+            }
+        };
+        let presented = presented_raw
+            .as_deref()
+            .and_then(|raw| parse_token(raw).ok());
         let Some(presented) = presented else {
-            callback_state.record_auth_failure(peer_ip);
+            callback_state
+                .metrics
+                .inc_auth_failure(AuthFailureReason::Invalid);
+            callback_state
+                .metrics
+                .inc_session(SessionResult::AuthFailed);
+            fail(&callback_state);
             return Err(http_error_response(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -1252,17 +2528,61 @@ async fn handle_ws_conn<S>(
         };
         match callback_state.authenticate(&presented) {
             None => {
-                callback_state.record_auth_failure(peer_ip);
+                // Reason is for aggregate metrics only; the client
+                // still gets the uniform 401 below.
+                let reason = callback_state.auth_failure_reason(&presented);
+                callback_state.metrics.inc_auth_failure(reason);
+                callback_state
+                    .metrics
+                    .inc_session(SessionResult::AuthFailed);
+                fail(&callback_state);
                 Err(http_error_response(
                     StatusCode::UNAUTHORIZED,
                     "unauthorized",
                 ))
             }
-            Some(record) if record.scopes.is_empty() => Err(http_error_response(
-                StatusCode::FORBIDDEN,
-                "token has no tunnel scope",
-            )),
+            Some(record) if record.scopes.is_empty() => {
+                callback_state
+                    .metrics
+                    .inc_auth_failure(AuthFailureReason::Invalid);
+                callback_state
+                    .metrics
+                    .inc_session(SessionResult::AuthFailed);
+                fail(&callback_state);
+                Err(http_error_response(
+                    StatusCode::FORBIDDEN,
+                    "token has no tunnel scope",
+                ))
+            }
             Some(record) => {
+                // Per-token + per-account session-admission rate:
+                // reconnect churn by one tenant is bounded without
+                // touching any other tenant's allowance. Uniform
+                // 429, same as the brute-force lockout.
+                let token_ok = callback_state
+                    .token_session_limiter
+                    .lock()
+                    .unwrap()
+                    .check(record.id.clone())
+                    .is_allowed();
+                let account_ok = token_ok
+                    && callback_state
+                        .account_session_limiter
+                        .lock()
+                        .unwrap()
+                        .check(BrokerState::account_key(&record))
+                        .is_allowed();
+                if !account_ok {
+                    callback_state.note_anomaly(AK::SessionRateLimited);
+                    callback_state
+                        .metrics
+                        .inc_session(SessionResult::RateLimited);
+                    return Err(http_error_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "too many sessions",
+                    ));
+                }
+                callback_state.record_auth_success(peer_ip, &hash_prefix);
                 *callback_slot.lock().unwrap() = Some(record);
                 Ok(resp)
             }
@@ -1377,11 +2697,13 @@ async fn handle_ws_conn<S>(
     };
 
     if !hello.versions.contains(&PROTOCOL_VERSION) {
+        state.metrics.inc_session(SessionResult::InternalError);
         reject("version_unsupported", "protocol version 2 required");
         let _ = timeout(Duration::from_secs(2), writer).await;
         return;
     }
     if hello.tunnels.is_empty() || hello.tunnels.len() as u32 > limits.max_tunnels {
+        state.metrics.inc_session(SessionResult::QuotaExceeded);
         reject("quota_exceeded", "tunnel count outside token limits");
         let _ = timeout(Duration::from_secs(2), writer).await;
         return;
@@ -1389,11 +2711,13 @@ async fn handle_ws_conn<S>(
     let mut kinds: Vec<TunnelKind> = Vec::new();
     for tunnel in &hello.tunnels {
         if kinds.contains(&tunnel.kind) {
+            state.metrics.inc_session(SessionResult::InternalError);
             reject("protocol_error", "duplicate tunnel kind in Hello");
             let _ = timeout(Duration::from_secs(2), writer).await;
             return;
         }
         if !record.scopes.contains(&tunnel.kind) {
+            state.metrics.inc_session(SessionResult::QuotaExceeded);
             reject("quota_exceeded", "tunnel kind not in token scope");
             let _ = timeout(Duration::from_secs(2), writer).await;
             return;
@@ -1410,6 +2734,28 @@ async fn handle_ws_conn<S>(
         let _ = timeout(Duration::from_secs(2), writer).await;
         return;
     }
+
+    // Per-token quota admission (monthly meter + concurrent-session cap),
+    // aggregate across every session of this token. The client sees one
+    // generic code; the reason goes to audit only.
+    let quota_runtime = match state.quota.acquire_session(&record, limits) {
+        Ok(runtime) => runtime,
+        Err(refusal) => {
+            state.note_anomaly(AK::QuotaRefused);
+            state.metrics.inc_session(SessionResult::QuotaExceeded);
+            state.audit(
+                "quota_refused",
+                Some(&record.id),
+                &format!("reason={refusal}"),
+            );
+            reject("quota_exceeded", "quota exceeded");
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+    };
+    // From here every exit path must release the quota session slot:
+    // slug-claim failure releases directly, later paths go through
+    // cleanup_session (which releases exactly once via the handle).
 
     // --- Slug allocation (atomic) -------------------------------------------
     let owner = state.next_owner.fetch_add(1, Ordering::SeqCst);
@@ -1429,6 +2775,17 @@ async fn handle_ws_conn<S>(
     let slug = match slug {
         Ok(s) => s,
         Err(e) => {
+            if let Some(fixed) = &record.slug {
+                if is_blocked_slug_with_allowlist(
+                    fixed,
+                    &state.extra_blocked_slugs,
+                    &state.allowed_slugs,
+                ) {
+                    state.note_anomaly(AK::BlockedSlug);
+                }
+            }
+            state.metrics.inc_session(SessionResult::SlugUnavailable);
+            state.quota.release_session(&quota_runtime);
             reject("slug_unavailable", &e.to_string());
             let _ = timeout(Duration::from_secs(2), writer).await;
             return;
@@ -1444,6 +2801,7 @@ async fn handle_ws_conn<S>(
         kinds.clone(),
         limits,
         record.expires_at,
+        quota_runtime,
         outbound_tx.clone(),
         shutdown_tx,
         force_close_tx,
@@ -1453,6 +2811,7 @@ async fn handle_ws_conn<S>(
         let mut sessions = state.sessions.lock().unwrap();
         sessions.insert(slug.clone(), session.clone());
     }
+    state.metrics.session_opened();
     // Claimed just before shutdown began but registered after its close
     // sweep: close ourselves so the session loop exits and cleanup
     // releases + persists the freeze before shutdown returns. Either the
@@ -1509,9 +2868,17 @@ async fn handle_ws_conn<S>(
         return;
     }
 
-    eprintln!(
-        "tunnello-broker: session {} slug {} tunnels {:?} from {}",
-        session.session_id, slug, kinds, peer_ip
+    // No identity in logs/audit (metadata minimisation, SL-W3-1):
+    // no slug, session id, token id or source IP — tunnel kinds only.
+    eprintln!("{}", session_accepted_log(&kinds));
+    state.metrics.inc_session(SessionResult::Accepted);
+    state
+        .metrics
+        .observe_handshake_duration(handshake_started.elapsed().as_secs_f64());
+    state.audit(
+        "session_open",
+        Some(&record.id),
+        &format!("tunnels={kinds:?}"),
     );
 
     run_session(
@@ -1548,6 +2915,11 @@ fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>) {
     // The released slug just entered the freeze table; persist it so the
     // freeze survives a broker restart (SEC-10).
     state.persist_slug_freeze();
+    if session.release_quota_once() {
+        state.metrics.session_closed();
+        state.quota.release_session(&session.quota);
+        state.audit("session_close", Some(&session.token_id), "");
+    }
     session.signal_shutdown();
     session.close_all_streams();
 }
@@ -1607,6 +2979,24 @@ async fn http_accept_loop(
             }
         };
         let _ = stream.set_nodelay(true);
+        // Per-IP public request rate, before head parsing: one
+        // flooding visitor source cannot starve other tenants.
+        if !state
+            .public_ip_limiter
+            .lock()
+            .unwrap()
+            .check(peer.ip())
+            .is_allowed()
+        {
+            state.note_anomaly(AK::PublicRateLimited);
+            tokio::spawn(async move {
+                let mut stream = stream;
+                let _ =
+                    write_http_error(&mut stream, 429, "Too Many Requests", "too many requests")
+                        .await;
+            });
+            continue;
+        }
         let permit = match state.public_semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
@@ -1638,7 +3028,7 @@ async fn tcp_accept_loop(
             _ = shutdown.changed() => break,
             a = listener.accept() => a,
         };
-        let (stream, _peer) = match accepted {
+        let (stream, peer) = match accepted {
             Ok(v) => v,
             Err(_) => break,
         };
@@ -1646,16 +3036,40 @@ async fn tcp_accept_loop(
             break;
         }
         let _ = stream.set_nodelay(true);
+        if !state
+            .public_ip_limiter
+            .lock()
+            .unwrap()
+            .check(peer.ip())
+            .is_allowed()
+            || !state
+                .public_token_limiter
+                .lock()
+                .unwrap()
+                .check(session.token_id.clone())
+                .is_allowed()
+        {
+            state.note_anomaly(AK::PublicRateLimited);
+            let mut stream = stream;
+            tokio::spawn(async move {
+                let _ = stream.shutdown().await;
+            });
+            continue;
+        }
         let permit = match state.public_semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => continue,
         };
         let session = session.clone();
+        let conn_state = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
             match session.open_stream(TunnelKind::Tcp).await {
                 Ok(conn) => relay(session, conn, stream, Vec::new()).await,
                 Err(_) => {
+                    conn_state
+                        .metrics
+                        .inc_stream(Protocol::Tcp, StreamResult::UpstreamError);
                     let mut stream = stream;
                     let _ = stream.shutdown().await;
                 }
@@ -1683,15 +3097,7 @@ async fn write_http_error(
 /// Returns None for the bare domain, foreign hosts, multi-label prefixes and
 /// malformed values — the caller answers 404 and never routes elsewhere.
 fn slug_from_host(host: &str, base_domain: &str) -> Option<String> {
-    let host = host.trim().to_ascii_lowercase();
-    let host = host.trim_end_matches('.');
-    // Strip port (not IPv6 literals, which never carry a slug).
-    let host = match host.rsplit_once(':') {
-        Some((name, port)) if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
-            name
-        }
-        _ => host,
-    };
+    let host = normalize_host_header(host)?;
     let suffix = format!(".{base_domain}");
     let slug = host.strip_suffix(&suffix)?;
     if slug.is_empty() || slug.contains('.') {
@@ -1701,6 +3107,8 @@ fn slug_from_host(host: &str, base_domain: &str) -> Option<String> {
 }
 
 struct ParsedHead {
+    method: String,
+    target: String,
     host: String,
     /// Head bytes with spoofed X-Forwarded-* removed and broker-set
     /// X-Forwarded-For/Proto/Host inserted, ending with the blank line.
@@ -1715,8 +3123,8 @@ fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<Pars
     let mut lines = head_text.split("\r\n");
     let request_line = lines.next().ok_or(400u16)?;
     let mut parts = request_line.split_whitespace();
-    let _method = parts.next().ok_or(400u16)?;
-    let _target = parts.next().ok_or(400u16)?;
+    let method = parts.next().ok_or(400u16)?.to_string();
+    let target = parts.next().ok_or(400u16)?.to_string();
     let version = parts.next().ok_or(400u16)?;
     if !version.starts_with("HTTP/") {
         return Err(400);
@@ -1766,6 +3174,23 @@ fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<Pars
         return Err(400);
     }
     let host = host.ok_or(400u16)?;
+    // Absolute-form request target (`GET http://authority/path`): the
+    // authority must agree with Host, otherwise a visitor could make
+    // the origin see a different vhost than the one we routed on
+    // (host-spoofing / cache-poisoning shape). Mismatch = 400.
+    if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        let authority = rest.split('/').next().unwrap_or("");
+        match (
+            normalize_host_header(authority),
+            normalize_host_header(&host),
+        ) {
+            (Some(a), Some(h)) if a == h => {}
+            _ => return Err(400),
+        }
+    }
     let mut forwarded = String::new();
     for line in kept_lines {
         forwarded.push_str(line);
@@ -1773,9 +3198,14 @@ fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<Pars
     }
     forwarded.push_str(&format!("X-Forwarded-For: {}\r\n", peer.ip()));
     forwarded.push_str("X-Forwarded-Proto: http\r\n");
-    forwarded.push_str(&format!("X-Forwarded-Host: {host}\r\n"));
+    // Normalised host only: raw visitor bytes (case, port, trailing
+    // dot) never reach the origin as a forwarding header.
+    let forwarded_host = normalize_host_header(&host).unwrap_or_else(|| host.clone());
+    forwarded.push_str(&format!("X-Forwarded-Host: {forwarded_host}\r\n"));
     forwarded.push_str("\r\n");
     Ok(ParsedHead {
+        method,
+        target,
         host,
         forwarded_head: forwarded.into_bytes(),
         rest: buf[head_len..].to_vec(),
@@ -1839,7 +3269,11 @@ async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<Br
         }
     };
 
-    let Some(slug) = slug_from_host(&parsed.host, &state.base_domain) else {
+    // Routing. One generic 404 for every "no tunnel here" outcome —
+    // unknown slug, pending/failed/revoked custom domain, verified
+    // domain whose owner has no live HTTP session, malformed host —
+    // so probing cannot distinguish them.
+    let Some(host) = normalize_host_header(&parsed.host) else {
         let _ = write_http_error(
             &mut stream,
             404,
@@ -1849,9 +3283,96 @@ async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<Br
         .await;
         return;
     };
-    let session = {
+
+    // Mock ACME HTTP-01 responder: exact bound host + unguessable
+    // token only. Checked before tunnel routing so a challenge can
+    // be answered while the domain's tunnel is offline; a token
+    // presented under any other host is a plain 404.
+    if parsed.method == "GET" {
+        if let Some(token) = parsed
+            .target
+            .strip_prefix("/.well-known/acme-challenge/")
+            .filter(|t| {
+                !t.is_empty()
+                    && t.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            match state.acme_http01_response(token, &host) {
+                Some(key_authorization) => {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        key_authorization.len(),
+                        key_authorization
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+                None => {
+                    let _ = write_http_error(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        "tunnello: no tunnel for this host",
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    let session = if host == state.base_domain || host.ends_with(&format!(".{}", state.base_domain))
+    {
+        // Broker base domain space: slug routing only. A custom
+        // domain can never claim this space, even if a row was
+        // inserted into the DB by hand (defence in depth behind the
+        // registration check).
+        let Some(slug) = slug_from_host(&parsed.host, &state.base_domain) else {
+            let _ = write_http_error(
+                &mut stream,
+                404,
+                "Not Found",
+                "tunnello: no tunnel for this host",
+            )
+            .await;
+            return;
+        };
         let sessions = state.sessions.lock().unwrap();
         sessions.get(&slug).cloned()
+    } else if let Some(token_id) = state.custom_domain_owner(&host) {
+        // Verified custom domain: route only to a live HTTP session
+        // of the owning token, and only while that token is still
+        // active with HTTP scope (revoke/rotate/expiry close
+        // sessions, this check closes the gap before they die).
+        let now = now_unix_secs();
+        let token_ok = state.tokens.read().unwrap().iter().any(|record| {
+            record.id == token_id
+                && !record.is_revoked()
+                && !record.account_suspended
+                && !record.is_expired_at(now)
+                && record.scopes.contains(&TunnelKind::Http)
+        });
+        if !token_ok {
+            let _ = write_http_error(
+                &mut stream,
+                404,
+                "Not Found",
+                "tunnello: no tunnel for this host",
+            )
+            .await;
+            return;
+        }
+        let sessions = state.sessions.lock().unwrap();
+        sessions
+            .values()
+            .filter(|s| s.token_id == token_id && s.kinds.contains(&TunnelKind::Http))
+            .min_by(|a, b| a.slug.cmp(&b.slug))
+            .cloned()
+    } else {
+        None
     };
     let Some(session) = session else {
         let _ = write_http_error(
@@ -1874,9 +3395,26 @@ async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<Br
         return;
     }
 
+    // Per-token public rate: visitor flood aimed at one tenant is
+    // shed here; other tenants' tunnels are unaffected.
+    if !state
+        .public_token_limiter
+        .lock()
+        .unwrap()
+        .check(session.token_id.clone())
+        .is_allowed()
+    {
+        state.note_anomaly(AK::PublicRateLimited);
+        let _ = write_http_error(&mut stream, 429, "Too Many Requests", "too many requests").await;
+        return;
+    }
+    let request_started = std::time::Instant::now();
     let conn = match session.open_stream(TunnelKind::Http).await {
         Ok(c) => c,
         Err(_) => {
+            state
+                .metrics
+                .inc_stream(Protocol::Http, StreamResult::UpstreamError);
             let _ = write_http_error(
                 &mut stream,
                 502,
@@ -1894,6 +3432,9 @@ async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<Br
     let mut initial = parsed.forwarded_head;
     initial.extend_from_slice(&parsed.rest);
     relay(session, conn, stream, initial).await;
+    state
+        .metrics
+        .observe_request_duration(Protocol::Http, request_started.elapsed().as_secs_f64());
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -2012,4 +3553,60 @@ async fn relay(session: Arc<SessionHandle>, conn: StreamConn, stream: TcpStream,
 
     session.cleanup_stream(stream_id, false);
     let _ = write_half.shutdown().await;
+}
+
+/// The one broker log line emitted when a tunnel session is accepted.
+/// Identity-free by construction (SL-W3-1): it takes only the tunnel
+/// kinds, so slug/session-id/token identity cannot reach the log
+/// through this line. Operator correlation lives in the dashboard
+/// (authenticated) and the audit token-id column, not in plain logs.
+fn session_accepted_log(kinds: &[TunnelKind]) -> String {
+    format!("tunnello-broker: session accepted tunnels {kinds:?}")
+}
+
+#[cfg(test)]
+mod log_privacy_tests {
+    use super::*;
+
+    #[test]
+    fn session_log_contains_no_slug_or_session_identity() {
+        // Planted identity values a regression might re-add to the
+        // format string; the line must contain none of them, nor the
+        // words that would label them.
+        let line = session_accepted_log(&[TunnelKind::Http, TunnelKind::Tcp]);
+        for planted in [
+            "demo-secret-shop",
+            "sess-0123456789abcdef",
+            "tok-0123456789abcdef",
+            "slug",
+            "session_id",
+            "token",
+        ] {
+            assert!(
+                !line.contains(planted),
+                "log line leaks {planted:?}: {line}"
+            );
+        }
+        assert_eq!(
+            line,
+            "tunnello-broker: session accepted tunnels [Http, Tcp]"
+        );
+    }
+
+    #[test]
+    fn audit_retention_config_is_validated() {
+        for bad in [0, -1, MAX_AUDIT_RETENTION_DAYS + 1] {
+            let config = BrokerConfig {
+                audit_retention_days: bad,
+                ..BrokerConfig::default()
+            };
+            assert!(validate_config(&config).is_err(), "retention {bad} refused");
+        }
+        let config = BrokerConfig::default();
+        assert_eq!(
+            config.audit_retention_days, DEFAULT_AUDIT_RETENTION_DAYS,
+            "default retention is the documented 90 days"
+        );
+        assert!(validate_config(&config).is_ok());
+    }
 }

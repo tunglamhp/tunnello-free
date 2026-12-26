@@ -1,88 +1,64 @@
-# Tunnello (rebuild)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/tunnello-lockup-dark.svg">
+    <img src="assets/logo/tunnello-lockup-light.svg" alt="Tunnello" width="320">
+  </picture>
+</p>
 
-Tunnello là một tunnel tự host (self-hosted): client chạy sau NAT mở kết nối
-WebSocket qua TLS (cổng 443) tới broker do chính người vận hành chạy, và broker
-chuyển tiếp lưu lượng HTTP/TCP công khai về dịch vụ local mà client đã cấu hình
-cố định.
+# Tunnello
 
-> **Trạng thái: đang xây lại (Wave 2), CHƯA phát hành.**
-> Repo này là bản xây lại từ đầu. Wave 1 (protocol v2, broker, client, echo
-> mẫu, benchmark) và Wave 2 (ACME DNS-01, đóng gói/cài một lệnh, token expiry,
-> giới hạn băng thông theo phiên, slug freeze) đã chạy ghép thật với nhau trên
-> loopback/sandbox và có test + số đo kèm theo (mục dưới). Chưa có bản phát
-> hành công khai, chưa ký số production, chưa có gói thương mại, chưa có
-> dashboard/billing. Tài liệu này không tuyên bố điều gì về mức độ ghi log,
-> giới hạn sử dụng hay giá ngoài những gì đã có bằng chứng chạy thật.
+[Tiếng Việt](README.md) · [English](README.en.md)
 
-## Bằng chứng Wave 2 (2026-12-26, máy phát triển, loopback/sandbox)
+**Đưa dịch vụ chạy trên máy của bạn ra Internet qua một đường hầm mã hoá, trên máy chủ do chính bạn kiểm soát.**
 
-- `cargo test --workspace`: **143 test, 0 fail** — proto 41, broker 29,
-  client 18, echo 5, bench/integration 9, acme 41 (broker ↔ client ↔ echo
-  thật: HTTP GET/POST + body 1 MiB, TCP echo, WebSocket echo qua tunnel HTTP,
-  half-close, token sai/hết hạn bị 401, thu hồi token đóng phiên đang chạy,
-  giới hạn băng thông theo phiên, slug/hostname/tcp_port từ `HelloAck` khớp
-  phía client; ACME test bằng mock ACME/DNS, chưa chạy CA thật).
-- Benchmark loopback (`bash scripts/bench.sh`, broker plain dev loopback
-  không TLS + client + echo thật trong cùng tiến trình, mỗi phép đo 3 lần
-  lấy trung vị): latency HTTP thêm qua tunnel p95 **0,148 ms** (ngưỡng
-  ≤5 ms), throughput TCP 1 stream **3.291 Mbit/s** (≥200), 100 stream
-  **4.974 Mbit/s** (≥500), 1.000 stream mở/đóng fd delta **0** (±5),
-  reconnect sau broker restart **0,25 s** (≤10 s). Số này là loopback
-  cùng máy, không phải hiệu năng qua Internet/WSS.
-- Đóng gói/cài một lệnh (`bash scripts/package.sh`, `scripts/install.sh`,
-  xem [`docs/install.md`](docs/install.md)): tarball deterministic +
-  `SHA256SUMS` + `MANIFEST` hash từng file, installer verify checksum trước
-  khi giải nén/chạy code, upgrade giữ config/data, rollback bằng symlink
-  `previous`, unit systemd hardened mẫu cho broker/client/ACME. Test staging
-  sandbox `bash scripts/test-packaging.sh`: **13/13 check PASS** (cài http
-  loopback + `file://`, tunnel WSS loopback bằng binary đã cài/đã rollback,
-  các đường từ chối checksum/chữ ký/MANIFEST/redirect https→http). Đây là
-  bằng chứng sandbox cùng máy, chưa phải cài systemd thật trên máy sạch.
-- ACME (`crates/tunnello-acme`, xem [`docs/acme.md`](docs/acme.md)): cấp/gia
-  hạn cert wildcard qua DNS-01 (Cloudflare/Porkbun), token DNS không qua argv,
-  state 0700/cert-key 0600, export cert cho broker qua hook riêng. **Chưa
-  chạy ACME thật** (Pebble/staging/production đều chưa), và token DNS chỉ an
-  toàn khi giới hạn ở zone challenge được uỷ quyền — đọc BLOCK B3 trong
-  `docs/acme.md` trước khi cấp token.
-- Playbook 5 bước Launch/Doctor/Drive/Evidence/Cleanup
-  (`bash scripts/playbook.sh`, xem [`docs/playbook.md`](docs/playbook.md))
-  đã chạy thật toàn bộ trên loopback.
+Tunnello là broker tunnel tự host: bạn cài broker trên VPS của mình, client từ máy trong mạng nhà/văn phòng kết nối ra ngoài qua một kết nối WebSocket mã hoá (WSS, cổng 443), và dịch vụ local của bạn có một hostname ổn định (HTTPS khi chứng chỉ đã cấu hình xong; ACME hiện mới kiểm chứng bằng mock). Không cần mở cổng inbound trên router, không cần IP tĩnh ở phía client.
 
-Chưa chứng minh ở Wave 2: phát hành công khai (ký số minisign bằng khoá
-offline của operator, GitHub release thật), ACME thật, cài systemd thật trên
-máy sạch, hiệu năng/độ ổn định qua Internet/WSS, reload cert không downtime
-(gia hạn hiện cần restart broker), giới hạn băng thông theo token (hiện theo
-phiên), chống lạm dụng hosted, và mọi tính năng thương mại.
+> **Trạng thái: đang phát triển, chưa phát hành.** Bản hiện tại (Wave 4 đóng cổng; Wave 5 chống lạm dụng hosted đóng cổng QC 2026-12-26) đã qua kiểm chứng nội bộ (313 test tự động của workspace đạt 3 lần chạy liên tiếp trong QC xác nhận độc lập) nhưng chưa có bản release ký số (`signed=0`), chưa chạy ACME production, chưa kiểm chứng WSS trên Internet thật. Tên miền riêng mới ở mức HTTP + ACME mô phỏng (mock); QUIC đã đo prototype và kết luận **NO-GO tích hợp**, WSS vẫn là transport duy nhất. Đừng dùng cho production quan trọng cho tới khi có thông báo phát hành. Mọi tuyên bố trong trang này gắn với bằng chứng ở [docs/claim-register.md](docs/claim-register.md).
 
-## Cấu trúc workspace
+## Đã làm được (có kiểm chứng nội bộ)
 
-| Crate | Vai trò |
-|---|---|
-| `crates/tunnello-proto` | Protocol v2: frame codec, control message JSON, flow-control credit, slug, token. Không I/O. |
-| `crates/tunnello-broker` | Broker tự host: xác thực token (hash, expiry), cấp slug/cổng TCP, reverse proxy HTTP/WebSocket + TCP, giới hạn băng thông theo phiên. |
-| `crates/tunnello-client` | Client tunnel: kết nối ra ngoài tới broker, đích local cố định, reconnect backoff. |
-| `crates/tunnello-acme` | ACME DNS-01 wildcard (Cloudflare/Porkbun), tiến trình/user riêng, không link vào broker. |
-| `crates/tunnello-echo` | Origin echo mẫu (HTTP/TCP/WebSocket) cho test/benchmark/playbook. |
-| `crates/tunnello-bench` | Harness tích hợp broker↔client↔echo + benchmark loopback. |
+- Tunnel **HTTP và TCP thô** qua một kết nối WSS duy nhất cổng 443, nhiều stream song song có kiểm soát luồng (credit flow-control) và giới hạn cứng.
+- Hostname ổn định theo slug ngẫu nhiên entropy cao (~80 bit), tên dành riêng bị chặn, slug hết hạn được đóng băng 30 ngày trước khi cấp lại (lưu bền best-effort, chưa fsync).
+- **Token và quota gộp theo token** ([docs/token-quota.md](docs/token-quota.md)): kho SQLite có version/migration kèm backup và rollback khi migrate lỗi, chỉ lưu hash SHA-256 của token; một bucket băng thông dùng chung qua mọi phiên của cùng token, đếm phiên/stream, đo dung lượng tháng (UTC) theo hướng fail-closed, phân quyền theo loại tunnel, chống dò token, nhật ký audit đã che danh tính và có thời hạn lưu mặc định 90 ngày. Thu hồi token đóng ngay các phiên đang chạy.
+- **Dashboard quản trị nhúng** ([docs/dashboard.md](docs/dashboard.md)): 7 màn hình (Tổng quan, Tunnel, Token, Tên miền, Quota, Chống lạm dụng, Nhật ký/Doctor) render phía máy chủ, không cần JavaScript; đăng nhập bằng mật khẩu băm Argon2id, phiên phía máy chủ, chống CSRF cho mọi thao tác ghi, token mới chỉ hiện một lần. HTTP thường chỉ nghe trên loopback; TLS thật cho dashboard và MFA chưa làm (xem mục Chưa xong).
+- **Chống lạm dụng hosted** ([docs/abuse.md](docs/abuse.md)): tài khoản hosted gom nhiều token dưới hạn mức tháng/phiên tổng (cấp thêm token không nhân hạn mức), giới hạn tốc độ theo IP/token/tài khoản/khách truy cập với trần bộ nhớ cứng, chặn slug giả mạo dạng gạch nối/leet, báo cáo lạm dụng và gỡ bỏ đóng ngay phiên liên quan, bộ đếm cảnh báo bất thường không chứa danh tính. Người vận hành cấp token thủ công; chưa có cổng tự đăng ký/tự phục vụ hay tiếp nhận báo cáo công khai.
+- **Tên miền riêng của khách** ([docs/custom-domain.md](docs/custom-domain.md)): người vận hành đăng ký tên miền cho một token có phạm vi HTTP, khách chứng minh sở hữu bằng bản ghi DNS TXT/CNAME, chỉ tên miền đã xác minh mới định tuyến HTTP tới tunnel của đúng token sở hữu; thu hồi đóng định tuyến, tên miền đã thu hồi đóng băng 30 ngày với token khác. **Giới hạn thật:** chỉ HTTP thường, ACME là **mô phỏng (mock)** — không có chứng chỉ thật, không TLS theo SNI cho tên miền riêng, resolver chưa DNSSEC/DoH, chưa kiểm chứng lại tự động định kỳ, chưa có cổng tự phục vụ cho khách. Chưa đủ điều kiện production cho khách thật.
+- **QUIC: đã đo, NO-GO tích hợp** ([docs/quic-benchmark.md](docs/quic-benchmark.md)): prototype QUIC/UDP ngoài workspace được đo theo tiêu chí ghi trước; trượt ngưỡng head-of-line, throughput tương đối và handshake ở RTT mô phỏng nên **không tích hợp**, WSS/TCP 443 vẫn là transport duy nhất (kể cả khi mở lại QUIC sau này, WSS vẫn là đường bắt buộc). Không tuyên bố tốc độ Internet từ số đo loopback/mô phỏng này.
+- **Quan sát vận hành** ([docs/observability.md](docs/observability.md)): metrics/health/readiness trên cổng quản trị với nhãn cố định không chứa slug/token/IP/hostname, log JSON đã che dữ liệu nhạy cảm, `doctor` kiểm tra chứng chỉ/quota/kho/đồng hồ/đĩa (bộ tự kiểm tra của doctor đạt 12/12).
+- Client chỉ nối tới đích local cố định trong cấu hình của chính client — broker không ép được client nối host/port tuỳ ý.
+- Module ACME DNS-01 cho chứng chỉ wildcard, tách quyền khỏi broker: broker không nhìn thấy DNS token. **Hiện mới kiểm chứng bằng mock**, chưa cấp chứng chỉ thật ([docs/acme.md](docs/acme.md)).
+- Cài đặt một lệnh (đã kiểm chứng cài staging sandbox, chưa kiểm chứng trên VPS/Internet thật) với kiểm tra checksum SHA-256 bắt buộc trước khi giải nén; sai checksum là từ chối. Có `doctor` kiểm tra sau cài, gỡ/rollback một lệnh; bộ kiểm tra đóng gói đạt 13/13 ([docs/install.md](docs/install.md)).
 
-Đặc tả wire protocol: [`docs/protocol.md`](docs/protocol.md).
-Cài đặt/đóng gói: [`docs/install.md`](docs/install.md).
-ACME: [`docs/acme.md`](docs/acme.md).
-Playbook vận hành local: [`docs/playbook.md`](docs/playbook.md).
+## Số đo (đọc kèm điều kiện)
 
-## Nguyên tắc an toàn đã chốt trong protocol
+Đo loopback cùng máy, WebSocket không TLS, QC Wave 4 chạy lại ở
+load1 ~4,5 — **không phải số đo Internet**:
 
-- **Đích cố định ở client:** message `Open` chỉ chứa `kind` (`http`/`tcp`),
-  tuyệt đối không có host/port/đích. Broker không thể ép client nối tới địa chỉ
-  tuỳ ý (bất biến chống SSRF).
-- **Token không đi qua frame hay argv:** token gửi qua header
-  `Authorization: Bearer …` khi nâng cấp WebSocket; broker chỉ lưu hash SHA-256.
-- **Giới hạn cứng trong protocol:** payload frame ≤ 64 KiB, tối đa 2048 stream
-  mỗi session, credit flow-control có trần — peer vi phạm bị ngắt session.
-- **Broker chấm dứt TLS:** broker nhìn thấy lưu lượng dạng rõ ở tầng tunnel.
-  Đây không phải mã hoá đầu-cuối; dịch vụ local được expose phải tự xác thực.
+- Độ trễ thêm p95 qua tunnel: 0,146 ms.
+- Throughput: 2.663,1 Mbit/s (1 stream), 4.281,5 Mbit/s (100 stream).
+- 1.000 stream mở/đóng theo đợt: không rò file descriptor.
+- Reconnect sau khi broker restart: trung vị 0,39 giây từ lúc khởi động lại tới khi kết nối.
+
+## Bảo mật nói thẳng
+
+- Broker chấm dứt TLS: lưu lượng qua broker ở dạng rõ tại broker, và broker chạy trên VPS của bạn nên dữ liệu rõ nằm trên hạ tầng của nhà cung cấp VPS đó. Tunnello không tuyên bố mã hoá đầu-cuối và không tuyên bố "không log" — broker có metadata vận hành (phiên, dung lượng).
+- Token không truyền qua dòng lệnh; dùng biến môi trường/file quyền 600/stdin.
+- Gói cài hiện **chưa ký số** (`signed=0`, chờ khoá ký offline); checksum bảo vệ tính toàn vẹn của gói tải về, không thay thế chữ ký.
+
+## Chưa xong (các cổng còn chặn)
+
+- Chưa phát hành; chưa có billing hay cổng tự phục vụ cho khách (một admin duy nhất; tài khoản hosted do người vận hành quản lý).
+- ACME thật chưa chạy (mock only); token DNS chỉ được ở zone challenge uỷ quyền.
+- Ký số gói cài chưa có; nội dung website/CMS chưa cập nhật theo bản này.
+- Nhãn hiệu chưa rà soát trước thương mại hoá; rà soát pháp lý/kế toán chưa xong.
+- Dashboard chưa có TLS thật/MFA; giao diện chưa được nghiệm thu trên thiết bị thật.
+- Nhiều broker chạy song song chưa gộp đầy đủ quota xuyên tiến trình.
+- Tên miền riêng chưa có chứng chỉ/TLS thật theo SNI, resolver DNSSEC, kiểm chứng lại tự động hay cổng tự phục vụ; QUIC chưa tích hợp (NO-GO ở Wave 4, giữ WSS).
+
+## Logo
+
+Bộ logo ở [`assets/logo/`](assets/logo/): bản dark dùng trên nền tối, bản light dùng trên nền sáng, hai bản mono và favicon SVG. Trên GitHub chỉ có bản SVG; favicon PNG/ICO được giữ ở máy local, chờ bản đóng gói. Ở cỡ 16px chỉ dùng bản dark/favicon. Chữ trong lockup là font hệ thống, chưa outline — khi dùng công khai cần giữ đúng nền theo bản đã chọn.
 
 ## Giấy phép
 
-MIT — xem [`LICENSE`](LICENSE). Phần lõi theo MIT; mô hình open-core (tính năng
-thương mại đóng) là định hướng đã duyệt nhưng chưa tồn tại trong repo này.
+Lõi MIT ([LICENSE](LICENSE)). Tính năng thương mại (nếu có) nằm ngoài lõi MIT.

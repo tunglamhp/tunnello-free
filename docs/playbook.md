@@ -53,3 +53,11 @@ bash scripts/bench.sh /tmp/tunnello-bench.json
 1.000 stream mở/đóng (fd/RSS trước–sau) và reconnect sau khi broker
 restart, mỗi phép đo 3 lần lấy trung vị, ngưỡng chốt trước trong hợp đồng
 QC Wave 1. Script từ chối đo khi load1 ≥ 6.
+
+## Observability (Wave 3)
+
+Bước Doctor chạy thêm `bash scripts/doctor.sh --self-test` (ngưỡng
+cert/quota/store/disk + fixture chống rò danh tính, log vào evidence).
+Metrics/health/log/doctor đầy đủ: xem `docs/observability.md`. Endpoint
+`/metrics`, `/healthz`, `/readyz` chưa gắn vào broker trong bước này —
+đó là việc của bước tích hợp theo hợp đồng trong tài liệu đó.

@@ -150,6 +150,10 @@ step_doctor() {
     "http://127.0.0.1:$BROKER_WS_PORT/" || true)"
   [ "$status" = "401" ] || fail "doctor: wrong token got HTTP $status, expected 401"
   log "doctor: wrong token rejected with HTTP 401"
+  # Wave 3 observability doctor: thresholds + identity-leak fixtures.
+  bash "$ROOT/scripts/doctor.sh" --self-test >>"$EVIDENCE/doctor-selftest.log" 2>&1 \
+    || fail "doctor: scripts/doctor.sh --self-test failed; see $EVIDENCE/doctor-selftest.log"
+  log "doctor: observability doctor self-test PASS"
   log "Doctor PASS"
 }
 

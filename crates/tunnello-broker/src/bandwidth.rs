@@ -1,4 +1,5 @@
-//! Per-session bandwidth token bucket (SEC-19): one bucket per session,
+//! Per-token bandwidth token bucket (SEC-19): one bucket per token, shared
+//! by every session of that token (Wave 3; Wave 2 was per-session),
 //! charged for `Data` payload bytes in **both** directions combined, so
 //! `bandwidth_bps` is an aggregate cap, not a per-direction allowance.
 //! Control frames and TLS/WebSocket overhead are not counted.
@@ -51,7 +52,15 @@ impl TokenBucket {
     /// Build from a validated cap (`bandwidth_bps > 0`; `Limits::validate`
     /// rejects 0, and a 0 here is clamped to the slowest possible rate
     /// rather than treated as unlimited — fail-closed).
+    #[cfg(test)]
     pub(crate) fn from_bps(bandwidth_bps: u64) -> Self {
+        Self::from_bps_with_charged(bandwidth_bps, 0)
+    }
+
+    /// Like [`TokenBucket::from_bps`], carrying over the charged-byte
+    /// total of a replaced bucket (cap changed) so per-token snapshots
+    /// stay monotonic. The burst starts full at the new rate.
+    pub(crate) fn from_bps_with_charged(bandwidth_bps: u64, charged_bytes: u64) -> Self {
         let rate = (bandwidth_bps / 8).max(1);
         let burst = burst_bytes(bandwidth_bps);
         Self {
@@ -61,7 +70,7 @@ impl TokenBucket {
                 tokens_milli: burst as i128 * 1000,
                 last_refill: Instant::now(),
             }),
-            charged_bytes: AtomicU64::new(0),
+            charged_bytes: AtomicU64::new(charged_bytes),
         }
     }
 

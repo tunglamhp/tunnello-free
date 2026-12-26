@@ -6,37 +6,120 @@
 //! contain tokens or tunnel content.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tunnello_broker::{
-    create_token_record_with_expiry, expires_at_from_ttl, load_slug_freeze_file, load_token_store,
-    load_token_store_or_empty, now_unix_secs, save_slug_freeze_file, save_token_store,
-    slug_freeze_path_for_store, start_broker, upsert_frozen_slug, validate_fixed_slug,
-    BrokerConfig, TlsConfig, TokenRecord, TunnelKind, DEFAULT_SLUG_FREEZE,
+    create_token_record_with_policy, expires_at_from_ttl, hash_admin_password, hash_token,
+    load_slug_freeze_file, load_token_store, load_token_store_or_empty, now_unix_secs,
+    parse_blocklist_file, save_slug_freeze_file, save_token_store, slug_freeze_path_for_store,
+    start_broker, upsert_frozen_slug, utc_period, validate_fixed_slug_policy, AccountStatus,
+    BrokerConfig, DashboardConfig, Limits, NewToken, QuotaUpdate, ReportStatus, ReportTargetKind,
+    TlsConfig, TokenRecord, TokenStore, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS,
+    DEFAULT_SLUG_FREEZE,
 };
 
 fn usage() -> &'static str {
-    "tunnello-broker — WSS tunnel broker (Wave 1)\n\
+    "tunnello-broker — WSS tunnel broker\n\
      \n\
      USAGE:\n\
-     \x20 tunnello-broker token create --store <file> [--slug <slug>] [--scope http,tcp]\n\
-     \x20     [--ttl <30d|12h|90m|3600s>] [--bandwidth-bps <n>]\n\
-     \x20 tunnello-broker token list --store <file>\n\
-     \x20 tunnello-broker token revoke --store <file> <id-or-hash>\n\
-     \x20 tunnello-broker serve --store <file> [--ws-bind <addr>] [--http-bind <addr>]\n\
-     \x20     [--tcp-bind-ip <ip>] [--base-domain <domain>]\n\
+     \x20 tunnello-broker token create (--db <sqlite> | --store <json>) [--slug <slug>]\n\
+     \x20     [--scope http,tcp] [--tenant <name>] [--ttl <30d|12h|90m|3600s>]\n\
+     \x20     [--bandwidth-bps <n>] [--monthly-bytes <n>] [--max-sessions <n>]\n\
+     \x20     [--max-streams <n>] [--max-tunnels <n>] [--account <id-or-label>]\n\
+     \x20     [--blocked-slug-file <file>] [--allowed-slug-file <file>]\n\
+     \x20 tunnello-broker token list (--db <sqlite> | --store <json>) [--include-revoked] [--json]\n\
+     \x20 tunnello-broker token revoke (--db <sqlite> | --store <json>) <id-or-hash>\n\
+     \x20 tunnello-broker token rotate (--db <sqlite> | --store <json>) <id-or-hash>\n\
+     \x20 tunnello-broker quota show --db <sqlite> [--token <id>] [--json]\n\
+     \x20 tunnello-broker quota set (--db <sqlite> | --store <json>) <id-or-hash>\n\
+     \x20     [--bandwidth-bps <n>] [--monthly-bytes <n>] [--max-sessions <n>]\n\
+     \x20     [--max-streams <n>] [--max-tunnels <n>]\n\
+     \x20 tunnello-broker audit list --db <sqlite> [--limit <n>] [--json]\n\
+     \x20 tunnello-broker audit prune --db <sqlite> [--retention-days <n>]\n\
+     \x20 tunnello-broker store import-legacy --db <sqlite> --from <json>\n\
+     \x20 tunnello-broker store info --db <sqlite>\n\
+     \x20 tunnello-broker store backup --db <sqlite> --to <file>\n\
+     \x20 tunnello-broker domain add --db <sqlite> --token <id> <domain> [--method txt|cname]\n\
+     \x20     [--base-domain <domain>]\n\
+     \x20 tunnello-broker domain list --db <sqlite> [--token <id>] [--include-revoked] [--json]\n\
+     \x20 tunnello-broker domain verify --db <sqlite> --token <id> <domain>\n\
+     \x20     [--base-domain <domain>] [--dns-server <ip:port>]\n\
+     \x20 tunnello-broker domain remove --db <sqlite> --token <id> <domain>\n\
+     \x20 tunnello-broker domain acme-begin --db <sqlite> --token <id> <domain> --mock\n\
+     \x20     [--challenge http-01|dns-01]\n\
+     \x20 tunnello-broker domain acme-complete --db <sqlite> --token <id> <domain> --mock\n\
+     \x20 tunnello-broker account create --db <sqlite> <label>\n\
+     \x20     [--monthly-bytes <n>] [--max-sessions <n>] [--json]\n\
+     \x20 tunnello-broker account list --db <sqlite> [--json]\n\
+     \x20 tunnello-broker account suspend --db <sqlite> <id-or-label> [--reason <code>]\n\
+     \x20 tunnello-broker account reactivate --db <sqlite> <id-or-label>\n\
+     \x20 tunnello-broker account assign --db <sqlite> --token <id> [--account <id-or-label>]\n\
+     \x20 tunnello-broker abuse report --db <sqlite> --kind slug|token|domain|account\n\
+     \x20     --target <ref> --category <code> [--detail <text>] [--json]\n\
+     \x20 tunnello-broker abuse list --db <sqlite> [--open] [--limit <n>] [--json]\n\
+     \x20 tunnello-broker abuse takedown --db <sqlite> --kind slug|token|domain|account\n\
+     \x20     --target <ref> [--reason <code>] [--report <id>] [--json]\n\
+     \x20 tunnello-broker abuse dismiss --db <sqlite> <report-id>\n\
+     \x20 tunnello-broker admin set-password --admin-password-file <file>\n\
+     \x20 tunnello-broker serve (--db <sqlite> | --store <json>) [--ws-bind <addr>]\n\
+     \x20     [--http-bind <addr>] [--tcp-bind-ip <ip>] [--base-domain <domain>]\n\
      \x20     [--tls-cert <cert.pem> --tls-key <key.pem>] [--allow-plain-dev]\n\
      \x20     [--max-sessions <n>] [--slug-freeze-days <n>]\n\
+     \x20     [--audit-retention-days <n>]\n\
+     \x20     [--admin-bind <addr> --admin-password-file <file>]\n\
+     \x20     [--admin-tls-cert <cert.pem> --admin-tls-key <key.pem>]\n\
+     \x20     [--admin-secure-cookie] [--admin-demo-label] [--blocked-slug-file <file>]\n\
+     \x20     [--allowed-slug-file <file>]\n\
+     \n\
+     --db is the SQLite token/quota/audit store (schema-migrated with a\n\
+     pre-migration backup); --store is the legacy JSON token file, kept\n\
+     working. Exactly one of them is required. Import a legacy file with\n\
+     `store import-legacy` to move to --db without reissuing tokens.\n\
      \n\
      --ttl sets token expiry (omit for no expiry); expired tokens are refused.\n\
-     --bandwidth-bps caps aggregate Data payload both directions per session;\n\
-     0 explicitly means unlimited (stored as no cap). A released slug stays\n\
-     frozen for --slug-freeze-days (default 30) against other tokens.\n\
+     --bandwidth-bps caps aggregate Data payload both directions per token\n\
+     across all its sessions; --monthly-bytes caps Data payload per UTC\n\
+     calendar month (resets 00:00 UTC on the 1st). For both, and for\n\
+     --max-sessions, 0 explicitly means unlimited (stored as no cap).\n\
+     --max-streams caps concurrent streams per token across sessions.\n\
+     A released slug stays frozen for --slug-freeze-days (default 30)\n\
+     against other tokens. Audit entries (event + token id, never slug,\n\
+     tenant, session id or IP) are kept for --audit-retention-days\n\
+     (default 90, accepted 1..=3650; no keep-forever value): serve\n\
+     prunes older rows at startup and daily, `audit prune` prunes now. Revoke/rotate against a running broker takes\n\
+     effect on its next store reload (<=0.5s) and closes live sessions.\n\
      \n\
-     The raw token is printed once by `token create`; only its SHA-256 hash is\n\
-     stored. Plain WebSocket on a non-loopback bind is refused without TLS\n\
-     unless --allow-plain-dev is given (development only, not encrypted)."
+     `admin set-password` reads the new admin password from stdin (never\n\
+     argv) and writes only its Argon2id hash to the password file (mode\n\
+     600). With --admin-bind, serve also runs the embedded dashboard and\n\
+     /metrics /healthz /readyz on that listener; a plain-HTTP dashboard\n\
+     may only bind loopback, a non-loopback bind needs --admin-tls-*.\n\
+     \n\
+     Accounts group tokens under one aggregate monthly/session cap;\n\
+     suspending an account (or an abuse takedown) stops its tokens\n\
+     authenticating and closes live sessions on the next store reload\n\
+     (<=0.5s; dashboard actions close them at once). Reason/category\n\
+     codes: abuse|phishing|spam|fraud|malware|impersonation|other.\n\
+     Report detail is redacted and truncated; no reporter identity is\n\
+     stored. --blocked-slug-file lists operator-private slug words\n\
+     (one per line) that must never be issued, on top of the generic\n\
+     impersonation blocklist built into the core. --allowed-slug-file\n\
+     lists exact ordinary slugs (one per line) the generic heuristic\n\
+     would otherwise refuse; it never unblocks a reserved or\n\
+     blocked-slug-file name. Pass the same files to token create\n\
+     and serve.\n\
+     \n\
+     Custom domains route only after DNS ownership proof (TXT or CNAME\n\
+     at _tunnello-verify.<domain>) and only to the owning token's HTTP\n\
+     sessions. Pass the same --base-domain as serve. ACME for custom\n\
+     domains is mock-only in this build (--mock required, no real\n\
+     certificate).\n\
+     \n\
+     The raw token is printed once by `token create`/`token rotate`; only\n\
+     its SHA-256 hash is stored. Plain WebSocket on a non-loopback bind\n\
+     is refused without TLS unless --allow-plain-dev is given\n\
+     (development only, not encrypted)."
 }
 
 struct Args {
@@ -51,7 +134,17 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
     while i < raw.len() {
         let arg = &raw[i];
         if let Some(flag) = arg.strip_prefix("--") {
-            if flag == "allow-plain-dev" || flag == "help" {
+            if matches!(
+                flag,
+                "allow-plain-dev"
+                    | "help"
+                    | "json"
+                    | "include-revoked"
+                    | "admin-secure-cookie"
+                    | "admin-demo-label"
+                    | "open"
+                    | "mock"
+            ) {
                 flags.push((flag.to_string(), None));
                 i += 1;
             } else {
@@ -79,11 +172,30 @@ impl Args {
     fn has(&self, name: &str) -> bool {
         self.flags.iter().any(|(n, _)| n == name)
     }
-    fn store_path(&self) -> Result<PathBuf, String> {
-        self.get("store")
-            .map(PathBuf::from)
-            .ok_or_else(|| "--store <file> is required".to_string())
+    /// Exactly one of --db / --store, fail-closed on both or neither.
+    fn backend(&self) -> Result<Backend, String> {
+        match (self.get("db"), self.get("store")) {
+            (Some(db), None) => {
+                let store = TokenStore::open(&PathBuf::from(db)).map_err(|e| e.to_string())?;
+                store.set_allowed_slugs(load_allowlist(self)?);
+                Ok(Backend::Db(store))
+            }
+            (None, Some(store)) => Ok(Backend::Json(PathBuf::from(store))),
+            (Some(_), Some(_)) => Err("give exactly one of --db and --store, not both".into()),
+            (None, None) => Err("one of --db <sqlite> or --store <json> is required".into()),
+        }
     }
+    fn db(&self) -> Result<TokenStore, String> {
+        match self.backend()? {
+            Backend::Db(store) => Ok(store),
+            Backend::Json(_) => Err("this command needs --db <sqlite>".into()),
+        }
+    }
+}
+
+enum Backend {
+    Db(TokenStore),
+    Json(PathBuf),
 }
 
 fn parse_scopes(raw: Option<&str>) -> Result<Vec<TunnelKind>, String> {
@@ -130,70 +242,145 @@ fn parse_ttl(raw: &str) -> Result<std::time::Duration, String> {
     Ok(std::time::Duration::from_secs(secs))
 }
 
-/// Parse `--bandwidth-bps`: 0 explicitly means unlimited (stored as `None`);
-/// any positive value is the aggregate both-directions cap.
-fn parse_bandwidth_bps(raw: Option<&str>) -> Result<Option<u64>, String> {
+/// Parse a cap flag where 0 explicitly means unlimited (stored `None`).
+fn parse_cap(raw: Option<&str>, flag: &str) -> Result<Option<Option<u64>>, String> {
     match raw {
         None => Ok(None),
         Some(v) => {
-            let bps: u64 = v.parse().map_err(|_| {
-                format!("invalid --bandwidth-bps {v:?} (expected bits per second, 0 = unlimited)")
+            let n: u64 = v.parse().map_err(|_| {
+                format!("invalid --{flag} {v:?} (expected a number, 0 = unlimited)")
             })?;
-            Ok(if bps == 0 { None } else { Some(bps) })
+            Ok(Some(if n == 0 { None } else { Some(n) }))
         }
     }
 }
 
-fn token_create(args: &Args) -> Result<(), String> {
-    let store = args.store_path()?;
+fn parse_positive_u32(raw: Option<&str>, flag: &str) -> Result<Option<u32>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let n: u32 = v
+                .parse()
+                .map_err(|_| format!("invalid --{flag} {v:?} (expected a positive number)"))?;
+            if n == 0 {
+                return Err(format!("--{flag} must be > 0"));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+struct CreateParams {
+    slug: Option<String>,
+    extra_blocked: Vec<String>,
+    allowed_slugs: Vec<String>,
+    scopes: Vec<TunnelKind>,
+    tenant: Option<String>,
+    expires_at: Option<i64>,
+    limits: Limits,
+    max_sessions: Option<u32>,
+    account: Option<String>,
+}
+
+fn load_blocklist(args: &Args) -> Result<Vec<String>, String> {
+    match args.get("blocked-slug-file") {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read blocked-slug file {path}: {e}"))?;
+            Ok(parse_blocklist_file(&text))
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+fn load_allowlist(args: &Args) -> Result<Vec<String>, String> {
+    match args.get("allowed-slug-file") {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read allowed-slug file {path}: {e}"))?;
+            Ok(parse_blocklist_file(&text))
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+fn create_params(args: &Args) -> Result<CreateParams, String> {
     let slug = args.get("slug").map(|s| s.to_string());
     if let Some(slug) = &slug {
-        validate_fixed_slug(slug).map_err(|e| e.to_string())?;
+        let extra = load_blocklist(args)?;
+        let allowed = load_allowlist(args)?;
+        validate_fixed_slug_policy(slug, &extra, &allowed).map_err(|e| e.to_string())?;
     }
-    let scopes = parse_scopes(args.get("scope"))?;
     let expires_at = match args.get("ttl") {
         Some(raw) => {
             Some(expires_at_from_ttl(now_unix_secs(), parse_ttl(raw)?).map_err(|e| e.to_string())?)
         }
         None => None,
     };
-    let bandwidth_bps = parse_bandwidth_bps(args.get("bandwidth-bps"))?;
-    let mut records = load_token_store_or_empty(&store).map_err(|e| e.to_string())?;
-    if let Some(slug) = &slug {
-        if records.iter().any(|r| r.slug.as_deref() == Some(slug)) {
-            return Err(format!("slug {slug:?} is already assigned to a token"));
-        }
-        // A slug frozen after release (SEC-10) cannot be re-issued to a new
-        // token until the freeze expires.
-        let freeze_path = slug_freeze_path_for_store(&store);
-        let frozen = load_slug_freeze_file(&freeze_path).map_err(|e| e.to_string())?;
-        let now = now_unix_secs();
-        if let Some(entry) = frozen
-            .iter()
-            .find(|f| &f.slug == slug && f.frozen_until_unix > now)
-        {
-            return Err(format!(
-                "slug {slug:?} is frozen until unix {} after release (SEC-10);                  wait for the freeze to expire or remove its entry from {}",
-                entry.frozen_until_unix,
-                freeze_path.display()
-            ));
-        }
-    }
-    // Unique id (collision is astronomically unlikely; retry anyway).
-    let (mut record, token) = loop {
-        let (record, token) =
-            create_token_record_with_expiry(slug.clone(), scopes.clone(), expires_at)
-                .map_err(|e| e.to_string())?;
-        if records.iter().all(|r| r.id != record.id) {
-            break (record, token);
-        }
+    let mut limits = Limits {
+        max_streams: 1024,
+        ..Limits::default()
     };
-    record.limits.bandwidth_bps = bandwidth_bps;
+    if let Some(v) = parse_cap(args.get("bandwidth-bps"), "bandwidth-bps")? {
+        limits.bandwidth_bps = v;
+    }
+    if let Some(v) = parse_cap(args.get("monthly-bytes"), "monthly-bytes")? {
+        limits.monthly_bytes = v;
+    }
+    if let Some(v) = parse_positive_u32(args.get("max-streams"), "max-streams")? {
+        limits.max_streams = v;
+    }
+    if let Some(v) = parse_positive_u32(args.get("max-tunnels"), "max-tunnels")? {
+        limits.max_tunnels = v;
+    }
+    limits.validate().map_err(|e| e.to_string())?;
+    let max_sessions = match parse_cap(args.get("max-sessions"), "max-sessions")? {
+        Some(v) => v
+            .map(|n| u32::try_from(n).map_err(|_| "--max-sessions is too large".to_string()))
+            .transpose()?,
+        None => Some(8),
+    };
+    Ok(CreateParams {
+        slug,
+        extra_blocked: load_blocklist(args)?,
+        allowed_slugs: load_allowlist(args)?,
+        scopes: parse_scopes(args.get("scope"))?,
+        tenant: args.get("tenant").map(|s| s.to_string()),
+        expires_at,
+        limits,
+        max_sessions,
+        account: args.get("account").map(|s| s.to_string()),
+    })
+}
+
+fn check_slug_not_frozen(store_path: &Path, slug: &str) -> Result<(), String> {
+    // A slug frozen after release (SEC-10) cannot be re-issued to a new
+    // token until the freeze expires.
+    let freeze_path = slug_freeze_path_for_store(store_path);
+    let frozen = load_slug_freeze_file(&freeze_path).map_err(|e| e.to_string())?;
+    let now = now_unix_secs();
+    if let Some(entry) = frozen
+        .iter()
+        .find(|f| f.slug == slug && f.frozen_until_unix > now)
+    {
+        return Err(format!(
+            "slug {slug:?} is frozen until unix {} after release (SEC-10); \
+             wait for the freeze to expire or remove its entry from {}",
+            entry.frozen_until_unix,
+            freeze_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn report_created(record: &TokenRecord) {
     eprintln!(
-        "tunnello-broker: created token id {} slug {} scope {:?} expires_at {} bandwidth_bps {}",
+        "tunnello-broker: created token id {} slug {} scope {:?} tenant {} expires_at {} \
+         bandwidth_bps {} monthly_bytes {} max_sessions {}",
         record.id,
         record.slug.as_deref().unwrap_or("(random per session)"),
         record.scopes,
+        record.tenant.as_deref().unwrap_or("-"),
         record
             .expires_at
             .map(|e| e.to_string())
@@ -202,33 +389,160 @@ fn token_create(args: &Args) -> Result<(), String> {
             .limits
             .bandwidth_bps
             .map(|b| b.to_string())
+            .unwrap_or_else(|| "unlimited".to_string()),
+        record
+            .limits
+            .monthly_bytes
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "unlimited".to_string()),
+        record
+            .max_sessions
+            .map(|b| b.to_string())
             .unwrap_or_else(|| "unlimited".to_string())
     );
-    records.push(record);
-    save_token_store(&store, &records).map_err(|e| e.to_string())?;
-    // The raw token, exactly once, on stdout. Nothing else goes to stdout.
-    println!("{}", token.as_str());
-    Ok(())
+}
+
+fn token_create(args: &Args) -> Result<(), String> {
+    let params = create_params(args)?;
+    match args.backend()? {
+        Backend::Db(store) => {
+            if let Some(slug) = &params.slug {
+                if let Some(db_path) = store.path() {
+                    // Freeze file next to the DB, plus DB freeze table.
+                    check_slug_not_frozen(db_path, slug)?;
+                    let now = now_unix_secs();
+                    if store
+                        .list_frozen_slugs()
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|f| &f.slug == slug && f.frozen_until_unix > now)
+                    {
+                        return Err(format!("slug {slug:?} is frozen after release (SEC-10)"));
+                    }
+                }
+            }
+            let account_id = match &params.account {
+                Some(id_or_label) => Some(
+                    store
+                        .get_account(id_or_label)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("account {id_or_label:?} does not exist"))?
+                        .id,
+                ),
+                None => None,
+            };
+            let (record, token) = store
+                .create_token(NewToken {
+                    tenant: params.tenant,
+                    slug: params.slug,
+                    scopes: params.scopes,
+                    limits: params.limits,
+                    max_sessions: params.max_sessions,
+                    expires_at: params.expires_at,
+                    account_id,
+                })
+                .map_err(|e| e.to_string())?;
+            report_created(&record);
+            println!("{}", token.as_str());
+            Ok(())
+        }
+        Backend::Json(store_path) => {
+            if params.account.is_some() {
+                return Err(
+                    "--account needs --db <sqlite>; the legacy JSON store has no accounts"
+                        .to_string(),
+                );
+            }
+            let mut records = load_token_store_or_empty(&store_path).map_err(|e| e.to_string())?;
+            if let Some(slug) = &params.slug {
+                if records
+                    .iter()
+                    .any(|r| r.slug.as_deref() == Some(slug) && !r.is_revoked())
+                {
+                    return Err(format!("slug {slug:?} is already assigned to a token"));
+                }
+                check_slug_not_frozen(&store_path, slug)?;
+            }
+            let (mut record, token) = loop {
+                let (record, token) = create_token_record_with_policy(
+                    params.slug.clone(),
+                    params.scopes.clone(),
+                    params.expires_at,
+                    &params.extra_blocked,
+                    &params.allowed_slugs,
+                )
+                .map_err(|e| e.to_string())?;
+                if records.iter().all(|r| r.id != record.id) {
+                    break (record, token);
+                }
+            };
+            record.tenant = params.tenant;
+            record.limits = params.limits;
+            record.max_sessions = params.max_sessions;
+            report_created(&record);
+            records.push(record);
+            save_token_store(&store_path, &records).map_err(|e| e.to_string())?;
+            println!("{}", token.as_str());
+            Ok(())
+        }
+    }
+}
+
+fn scope_label(record: &TokenRecord) -> String {
+    record
+        .scopes
+        .iter()
+        .map(|k| match k {
+            TunnelKind::Http => "http",
+            TunnelKind::Tcp => "tcp",
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn token_list(args: &Args) -> Result<(), String> {
-    let store = args.store_path()?;
-    let records = load_token_store(&store).map_err(|e| e.to_string())?;
+    let include_revoked = args.has("include-revoked");
+    let (records, store) = match args.backend()? {
+        Backend::Db(store) => (
+            store
+                .list_tokens(include_revoked)
+                .map_err(|e| e.to_string())?,
+            Some(store),
+        ),
+        Backend::Json(path) => {
+            let all = load_token_store(&path).map_err(|e| e.to_string())?;
+            let records = if include_revoked {
+                all
+            } else {
+                all.into_iter().filter(|r| !r.is_revoked()).collect()
+            };
+            (records, None)
+        }
+    };
+    if args.has("json") {
+        // Hashes are included for operator tooling; raw tokens never exist here.
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let period = utc_period(now_unix_secs());
     for record in &records {
         let hash_prefix: String = record.token_hash.chars().take(8).collect();
-        let scopes: Vec<&str> = record
-            .scopes
-            .iter()
-            .map(|k| match k {
-                TunnelKind::Http => "http",
-                TunnelKind::Tcp => "tcp",
-            })
-            .collect();
+        let usage = match &store {
+            Some(store) => store
+                .usage(&record.id, &period)
+                .map(|u| u.total().to_string())
+                .unwrap_or_else(|_| "?".to_string()),
+            None => "-".to_string(),
+        };
         println!(
-            "{}\tslug={}\tscope={}\tstatus={}\texpires_at={}\tbandwidth_bps={}\thash={}…",
+            "{}\tslug={}\tscope={}\ttenant={}\tstatus={}\texpires_at={}\tbandwidth_bps={}\tmonthly_bytes={}\tmonth_used={}\tmax_sessions={}\tmax_streams={}\thash={}…",
             record.id,
             record.slug.as_deref().unwrap_or("-"),
-            scopes.join(","),
+            scope_label(record),
+            record.tenant.as_deref().unwrap_or("-"),
             record.status_at(now_unix_secs()),
             record
                 .expires_at
@@ -239,32 +553,32 @@ fn token_list(args: &Args) -> Result<(), String> {
                 .bandwidth_bps
                 .map(|b| b.to_string())
                 .unwrap_or_else(|| "unlimited".to_string()),
+            record
+                .limits
+                .monthly_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unlimited".to_string()),
+            usage,
+            record
+                .max_sessions
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unlimited".to_string()),
+            record.limits.max_streams,
             hash_prefix
         );
     }
-    eprintln!("tunnello-broker: {} token(s)", records.len());
+    eprintln!(
+        "tunnello-broker: {} token(s), month {period} (UTC)",
+        records.len()
+    );
     Ok(())
 }
 
-fn token_revoke(args: &Args) -> Result<(), String> {
-    let store = args.store_path()?;
-    let target = args
-        .positional
-        .first()
-        .ok_or_else(|| "token revoke needs an <id-or-hash>".to_string())?;
-    let mut records: Vec<TokenRecord> = load_token_store(&store).map_err(|e| e.to_string())?;
-    let revoked: Vec<TokenRecord> = records
-        .iter()
-        .filter(|r| &r.id == target || &r.token_hash == target)
-        .cloned()
-        .collect();
-    if revoked.is_empty() {
-        return Err(format!("no token with id or hash {target:?}"));
-    }
-    records.retain(|r| &r.id != target && &r.token_hash != target);
-    save_token_store(&store, &records).map_err(|e| e.to_string())?;
-    // Freeze any fixed slug the revoked token held (SEC-10), so it cannot
-    // be re-issued to a different token during the freeze period.
+fn freeze_revoked_slug(
+    store_path: &Path,
+    revoked: &[TokenRecord],
+    args: &Args,
+) -> Result<(), String> {
     let now = now_unix_secs();
     let freeze_secs = match args.get("slug-freeze-days") {
         Some(v) => v
@@ -274,10 +588,10 @@ fn token_revoke(args: &Args) -> Result<(), String> {
             .ok_or_else(|| format!("--slug-freeze-days {v:?} is too large"))?,
         None => DEFAULT_SLUG_FREEZE.as_secs(),
     };
-    let freeze_path = slug_freeze_path_for_store(&store);
+    let freeze_path = slug_freeze_path_for_store(store_path);
     let mut frozen = load_slug_freeze_file(&freeze_path).map_err(|e| e.to_string())?;
     let mut froze_any = false;
-    for record in &revoked {
+    for record in revoked {
         if let Some(slug) = &record.slug {
             upsert_frozen_slug(
                 &mut frozen,
@@ -292,6 +606,42 @@ fn token_revoke(args: &Args) -> Result<(), String> {
     if froze_any {
         save_slug_freeze_file(&freeze_path, &frozen).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+fn token_revoke(args: &Args) -> Result<(), String> {
+    let target = args
+        .positional
+        .first()
+        .ok_or_else(|| "token revoke needs an <id-or-hash>".to_string())?
+        .clone();
+    match args.backend()? {
+        Backend::Db(store) => {
+            let record = store
+                .get_token(&target)
+                .map_err(|e| e.to_string())?
+                .filter(|r| !r.is_revoked())
+                .ok_or_else(|| format!("no active token with id or hash {target:?}"))?;
+            if let Some(db_path) = store.path() {
+                freeze_revoked_slug(db_path, &[record], args)?;
+            }
+            store.revoke_token(&target).map_err(|e| e.to_string())?;
+        }
+        Backend::Json(store_path) => {
+            let mut records = load_token_store(&store_path).map_err(|e| e.to_string())?;
+            let revoked: Vec<TokenRecord> = records
+                .iter()
+                .filter(|r| r.id == target || r.token_hash == target)
+                .cloned()
+                .collect();
+            if revoked.is_empty() {
+                return Err(format!("no token with id or hash {target:?}"));
+            }
+            records.retain(|r| r.id != target && r.token_hash != target);
+            save_token_store(&store_path, &records).map_err(|e| e.to_string())?;
+            freeze_revoked_slug(&store_path, &revoked, args)?;
+        }
+    }
     eprintln!(
         "tunnello-broker: revoked token {target}; a running broker picks this up on its next \
          store reload (<=0.5s) and closes live sessions"
@@ -299,9 +649,731 @@ fn token_revoke(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn token_rotate(args: &Args) -> Result<(), String> {
+    let target = args
+        .positional
+        .first()
+        .ok_or_else(|| "token rotate needs an <id-or-hash>".to_string())?
+        .clone();
+    let token = match args.backend()? {
+        Backend::Db(store) => store
+            .rotate_token(&target)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no active token with id or hash {target:?}"))?,
+        Backend::Json(store_path) => {
+            let mut records = load_token_store(&store_path).map_err(|e| e.to_string())?;
+            let record = records
+                .iter_mut()
+                .find(|r| (r.id == target || r.token_hash == target) && !r.is_revoked())
+                .ok_or_else(|| format!("no active token with id or hash {target:?}"))?;
+            let token = tunnello_proto::generate_token();
+            record.token_hash = hash_token(&token);
+            save_token_store(&store_path, &records).map_err(|e| e.to_string())?;
+            token
+        }
+    };
+    eprintln!(
+        "tunnello-broker: rotated token {target}; the old secret is refused and live sessions \
+         close on the broker's next store reload (<=0.5s)"
+    );
+    // The new raw token, exactly once, on stdout.
+    println!("{}", token.as_str());
+    Ok(())
+}
+
+fn quota_update_from_args(args: &Args) -> Result<QuotaUpdate, String> {
+    Ok(QuotaUpdate {
+        bandwidth_bps: parse_cap(args.get("bandwidth-bps"), "bandwidth-bps")?,
+        monthly_bytes: parse_cap(args.get("monthly-bytes"), "monthly-bytes")?,
+        max_sessions: parse_cap(args.get("max-sessions"), "max-sessions")?
+            .map(|v| {
+                v.map(|n| u32::try_from(n).map_err(|_| "--max-sessions is too large".to_string()))
+                    .transpose()
+            })
+            .transpose()?,
+        max_streams: parse_positive_u32(args.get("max-streams"), "max-streams")?,
+        max_tunnels: parse_positive_u32(args.get("max-tunnels"), "max-tunnels")?,
+    })
+}
+
+fn quota_set(args: &Args) -> Result<(), String> {
+    let target = args
+        .positional
+        .first()
+        .ok_or_else(|| "quota set needs an <id-or-hash>".to_string())?
+        .clone();
+    let update = quota_update_from_args(args)?;
+    match args.backend()? {
+        Backend::Db(store) => {
+            if !store
+                .update_quota(&target, &update)
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("no active token with id or hash {target:?}"));
+            }
+        }
+        Backend::Json(store_path) => {
+            let mut records = load_token_store(&store_path).map_err(|e| e.to_string())?;
+            let record = records
+                .iter_mut()
+                .find(|r| (r.id == target || r.token_hash == target) && !r.is_revoked())
+                .ok_or_else(|| format!("no active token with id or hash {target:?}"))?;
+            if let Some(v) = update.bandwidth_bps {
+                record.limits.bandwidth_bps = v;
+            }
+            if let Some(v) = update.monthly_bytes {
+                record.limits.monthly_bytes = v;
+            }
+            if let Some(v) = update.max_sessions {
+                record.max_sessions = v;
+            }
+            if let Some(v) = update.max_streams {
+                record.limits.max_streams = v;
+            }
+            if let Some(v) = update.max_tunnels {
+                record.limits.max_tunnels = v;
+            }
+            record.limits.validate().map_err(|e| e.to_string())?;
+            save_token_store(&store_path, &records).map_err(|e| e.to_string())?;
+        }
+    }
+    eprintln!(
+        "tunnello-broker: quota updated for {target}; applies to new sessions after the \
+         broker's next store reload (<=0.5s), live sessions keep their admitted limits \
+         except monthly exhaustion, which closes them"
+    );
+    Ok(())
+}
+
+fn quota_show(args: &Args) -> Result<(), String> {
+    let store = args.db()?;
+    let period = utc_period(now_unix_secs());
+    let records = store.list_tokens(false).map_err(|e| e.to_string())?;
+    let only = args.get("token");
+    let mut rows = Vec::new();
+    for record in records
+        .iter()
+        .filter(|r| only.map(|t| t == r.id || t == r.token_hash).unwrap_or(true))
+    {
+        let usage = store
+            .usage(&record.id, &period)
+            .map_err(|e| e.to_string())?;
+        rows.push(serde_json::json!({
+            "token_id": record.id,
+            "tenant": record.tenant,
+            "slug": record.slug,
+            "scope": scope_label(record),
+            "status": record.status_at(now_unix_secs()),
+            "bandwidth_bps": record.limits.bandwidth_bps,
+            "monthly_bytes": record.limits.monthly_bytes,
+            "max_sessions": record.max_sessions,
+            "max_streams": record.limits.max_streams,
+            "max_tunnels": record.limits.max_tunnels,
+            "month_period": period,
+            "month_bytes_in": usage.bytes_in,
+            "month_bytes_out": usage.bytes_out,
+            "month_bytes_total": usage.total(),
+        }));
+    }
+    if args.has("json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+        );
+    } else {
+        for row in &rows {
+            println!(
+                "{}\ttenant={}\tmonth={}\tused={}/{}\tbandwidth_bps={}\tmax_sessions={}\tmax_streams={}",
+                row["token_id"].as_str().unwrap_or("-"),
+                row["tenant"].as_str().unwrap_or("-"),
+                period,
+                row["month_bytes_total"],
+                row["monthly_bytes"]
+                    .as_u64()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unlimited".to_string()),
+                row["bandwidth_bps"]
+                    .as_u64()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unlimited".to_string()),
+                row["max_sessions"]
+                    .as_u64()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unlimited".to_string()),
+                row["max_streams"],
+            );
+        }
+        eprintln!(
+            "tunnello-broker: {} token(s), month {period} (UTC)",
+            rows.len()
+        );
+    }
+    Ok(())
+}
+
+fn audit_list(args: &Args) -> Result<(), String> {
+    let store = args.db()?;
+    let limit: usize = match args.get("limit") {
+        Some(v) => v.parse().map_err(|_| format!("invalid --limit {v:?}"))?,
+        None => 50,
+    };
+    let entries = store.list_audit(limit).map_err(|e| e.to_string())?;
+    if args.has("json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?
+        );
+    } else {
+        for entry in &entries {
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                entry.id,
+                entry.ts,
+                entry.event,
+                entry.token_id.as_deref().unwrap_or("-"),
+                entry.detail
+            );
+        }
+        eprintln!(
+            "tunnello-broker: {} audit entr(ies), newest first",
+            entries.len()
+        );
+    }
+    Ok(())
+}
+
+fn audit_prune(args: &Args) -> Result<(), String> {
+    let store = args.db()?;
+    let retention_days: i64 = match args.get("retention-days") {
+        Some(v) => v
+            .parse()
+            .map_err(|_| format!("invalid --retention-days {v:?}"))?,
+        None => DEFAULT_AUDIT_RETENTION_DAYS,
+    };
+    let removed = store
+        .prune_audit(retention_days, now_unix_secs())
+        .map_err(|e| e.to_string())?;
+    eprintln!(
+        "tunnello-broker: pruned {removed} audit entr(ies) older than {retention_days} day(s)"
+    );
+    Ok(())
+}
+
+fn store_cmd(sub: &str, args: &Args) -> Result<(), String> {
+    match sub {
+        "import-legacy" => {
+            let store = args.db()?;
+            let from = args
+                .get("from")
+                .ok_or_else(|| "--from <legacy-json> is required".to_string())?;
+            let report = store
+                .import_legacy_json(&PathBuf::from(from))
+                .map_err(|e| e.to_string())?;
+            eprintln!(
+                "tunnello-broker: imported {} token(s), skipped {} duplicate(s); \
+                 existing tokens keep working, no reissue needed",
+                report.imported, report.skipped_duplicates
+            );
+            Ok(())
+        }
+        "info" => {
+            let store = args.db()?;
+            let active = store.list_tokens(false).map_err(|e| e.to_string())?.len();
+            let all = store.list_tokens(true).map_err(|e| e.to_string())?.len();
+            println!(
+                "schema_version={} tokens_active={} tokens_total={} month={}",
+                store.schema_version().map_err(|e| e.to_string())?,
+                active,
+                all,
+                utc_period(now_unix_secs())
+            );
+            Ok(())
+        }
+        "backup" => {
+            let store = args.db()?;
+            let to = args
+                .get("to")
+                .ok_or_else(|| "--to <file> is required".to_string())?;
+            store
+                .backup_to(&PathBuf::from(to))
+                .map_err(|e| e.to_string())?;
+            eprintln!("tunnello-broker: backup written to {to} (mode 600)");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown store subcommand {other:?} (expected import-legacy|info|backup)"
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom domains CLI (Wave 4 Track B). Operator surface over the same
+// store API the dashboard uses; every command is token-scoped.
+// ---------------------------------------------------------------------------
+
+fn domain_resolver(
+    args: &Args,
+) -> Result<std::sync::Arc<dyn tunnello_broker::DnsResolver>, String> {
+    match args.get("dns-server") {
+        Some(raw) => {
+            let server: SocketAddr = raw
+                .parse()
+                .map_err(|e| format!("invalid --dns-server {raw:?}: {e}"))?;
+            Ok(std::sync::Arc::new(
+                tunnello_broker::SystemDnsResolver::new(server),
+            ))
+        }
+        None => tunnello_broker::SystemDnsResolver::from_resolv_conf()
+            .map(|r| std::sync::Arc::new(r) as std::sync::Arc<dyn tunnello_broker::DnsResolver>)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+fn print_domain(row: &tunnello_broker::CustomDomain, base_domain: &str) {
+    let (rec_name, rec_type, rec_value) = row.verification_record(base_domain);
+    println!(
+        "{}\ttoken={}\tstatus={}\tmethod={}\tcert={}\trevoked={}",
+        row.domain,
+        row.token_id,
+        row.status.as_str(),
+        row.method.as_str(),
+        row.cert_status.as_str(),
+        row.is_revoked()
+    );
+    if !row.is_revoked() {
+        println!("  publish {rec_type} {rec_name} -> {rec_value}");
+    }
+    if let Some(err) = &row.last_error {
+        println!("  last_error={err}");
+    }
+}
+
+fn domain_cmd(sub: &str, args: &Args) -> Result<(), String> {
+    let base_domain = args.get("base-domain").unwrap_or("localhost").to_string();
+    match sub {
+        "add" => {
+            let store = args.db()?;
+            let token_id = args
+                .get("token")
+                .ok_or_else(|| "--token <token-id> is required".to_string())?;
+            let domain = args
+                .positional
+                .first()
+                .ok_or_else(|| "domain name is required".to_string())?;
+            let method = tunnello_broker::VerificationMethod::parse(
+                args.get("method").unwrap_or("txt"),
+            )
+            .ok_or_else(|| "unknown --method (expected txt|cname)".to_string())?;
+            let row = store
+                .register_domain(token_id, domain, method, &base_domain)
+                .map_err(|e| e.to_string())?;
+            print_domain(&row, &base_domain);
+            eprintln!(
+                "tunnello-broker: domain {} registered pending; publish the record above, \
+                 then run `domain verify`",
+                row.domain
+            );
+            Ok(())
+        }
+        "list" => {
+            let store = args.db()?;
+            let rows = store
+                .list_domains(args.get("token"), args.has("include-revoked"))
+                .map_err(|e| e.to_string())?;
+            if args.has("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                );
+            } else {
+                for row in &rows {
+                    print_domain(row, &base_domain);
+                }
+                eprintln!("tunnello-broker: {} domain(s)", rows.len());
+            }
+            Ok(())
+        }
+        "verify" => {
+            let store = args.db()?;
+            let token_id = args
+                .get("token")
+                .ok_or_else(|| "--token <token-id> is required".to_string())?;
+            let domain = args
+                .positional
+                .first()
+                .ok_or_else(|| "domain name is required".to_string())?;
+            let resolver = domain_resolver(args)?;
+            let row = store
+                .verify_domain(token_id, domain, &base_domain, resolver.as_ref())
+                .map_err(|e| e.to_string())?;
+            print_domain(&row, &base_domain);
+            if row.status == tunnello_broker::DomainStatus::Verified {
+                eprintln!(
+                    "tunnello-broker: domain {} verified; routing opens for the owning \
+                     token's live HTTP sessions (running broker picks it up on its poll)",
+                    row.domain
+                );
+                Ok(())
+            } else {
+                Err(format!(
+                    "domain {} not verified ({}); check the DNS record and retry",
+                    row.domain,
+                    row.last_error.as_deref().unwrap_or("dns_mismatch")
+                ))
+            }
+        }
+        "remove" | "revoke" => {
+            let store = args.db()?;
+            let token_id = args
+                .get("token")
+                .ok_or_else(|| "--token <token-id> is required".to_string())?;
+            let domain = args
+                .positional
+                .first()
+                .ok_or_else(|| "domain name is required".to_string())?;
+            let done = store
+                .revoke_domain(token_id, domain)
+                .map_err(|e| e.to_string())?;
+            if done {
+                eprintln!(
+                    "tunnello-broker: domain {domain} revoked; routing closes on the \
+                     running broker's next poll (dashboard revoke is immediate)"
+                );
+                Ok(())
+            } else {
+                Err(format!(
+                    "no active domain {domain:?} for token {token_id}"
+                ))
+            }
+        }
+        "acme-begin" | "acme-complete" => {
+            // Mock issuer only in this build. The explicit --mock flag
+            // is the operator acknowledging no real certificate and
+            // no CA contact happens here.
+            if !args.has("mock") {
+                return Err(
+                    "ACME for custom domains is mock-only in this build; \
+                     pass --mock to run the simulated challenge (no real \
+                     certificate is issued)"
+                        .to_string(),
+                );
+            }
+            let store = args.db()?;
+            let token_id = args
+                .get("token")
+                .ok_or_else(|| "--token <token-id> is required".to_string())?;
+            let domain = args
+                .positional
+                .first()
+                .ok_or_else(|| "domain name is required".to_string())?;
+            if sub == "acme-begin" {
+                let challenge_type = tunnello_broker::AcmeChallengeType::parse(
+                    args.get("challenge").unwrap_or("dns-01"),
+                )
+                .ok_or_else(|| "unknown --challenge (expected http-01|dns-01)".to_string())?;
+                let challenge = store
+                    .begin_acme_mock(token_id, domain, challenge_type)
+                    .map_err(|e| e.to_string())?;
+                match challenge_type {
+                    tunnello_broker::AcmeChallengeType::Dns01 => {
+                        println!(
+                            "publish TXT {} -> {}",
+                            challenge.txt_name, challenge.txt_value
+                        );
+                    }
+                    tunnello_broker::AcmeChallengeType::Http01 => {
+                        println!(
+                            "broker serves /.well-known/acme-challenge/{} for host {} \
+                             (running broker picks the challenge up on its poll)",
+                            challenge.token, challenge.domain
+                        );
+                    }
+                }
+                eprintln!(
+                    "tunnello-broker: mock ACME {} challenge started for {} (mock only)",
+                    challenge_type.as_str(),
+                    challenge.domain
+                );
+                Ok(())
+            } else {
+                let resolver = domain_resolver(args)?;
+                // No HTTP fetcher in the CLI: mock HTTP-01 completion
+                // fails honestly here; DNS-01 completes via DNS.
+                let row = store
+                    .complete_acme_mock(token_id, domain, resolver.as_ref(), None)
+                    .map_err(|e| e.to_string())?;
+                print_domain(&row, &base_domain);
+                eprintln!(
+                    "tunnello-broker: mock ACME complete for {} (issued_mock, \
+                     no real certificate)",
+                    row.domain
+                );
+                Ok(())
+            }
+        }
+        other => Err(format!(
+            "unknown domain subcommand {other:?} (expected add|list|verify|remove|acme-begin|acme-complete)"
+        )),
+    }
+}
+
+/// Read the admin password from stdin and write only its Argon2id
+fn account_cmd(sub: &str, args: &Args) -> Result<(), String> {
+    let store = args.db()?;
+    match sub {
+        "create" => {
+            let label = args
+                .positional
+                .first()
+                .ok_or("account create needs a <label>")?;
+            let monthly = parse_cap(args.get("monthly-bytes"), "monthly-bytes")?.unwrap_or(None);
+            let max_sessions = parse_cap(args.get("max-sessions"), "max-sessions")?
+                .unwrap_or(None)
+                .map(|n| u32::try_from(n).map_err(|_| "--max-sessions is too large".to_string()))
+                .transpose()?;
+            let account = store
+                .create_account(label, monthly, max_sessions)
+                .map_err(|e| e.to_string())?;
+            if args.has("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string(&account).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{} {}", account.id, account.label);
+            }
+            Ok(())
+        }
+        "list" => {
+            let accounts = store.list_accounts().map_err(|e| e.to_string())?;
+            if args.has("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string(&accounts).map_err(|e| e.to_string())?
+                );
+            } else {
+                for a in &accounts {
+                    println!(
+                        "{} {} status={} monthly_bytes={} max_sessions={}",
+                        a.id,
+                        a.label,
+                        a.status.as_str(),
+                        a.monthly_bytes
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "unlimited".into()),
+                        a.max_sessions
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "unlimited".into())
+                    );
+                }
+            }
+            Ok(())
+        }
+        "suspend" | "reactivate" => {
+            let id = args
+                .positional
+                .first()
+                .ok_or("account suspend/reactivate needs <id-or-label>")?;
+            let (status, reason) = if sub == "suspend" {
+                (
+                    AccountStatus::Suspended,
+                    Some(args.get("reason").unwrap_or("abuse")),
+                )
+            } else {
+                (AccountStatus::Active, None)
+            };
+            match store
+                .set_account_status(id, status, reason)
+                .map_err(|e| e.to_string())?
+            {
+                Some(account) => {
+                    eprintln!(
+                        "tunnello-broker: account {} now {} (live sessions close on next broker reload)",
+                        account.id,
+                        account.status.as_str()
+                    );
+                    Ok(())
+                }
+                None => Err(format!("account {id:?} not found")),
+            }
+        }
+        "assign" => {
+            let token = args.get("token").ok_or("--token <id> is required")?;
+            let account_id = match args.get("account") {
+                Some(id_or_label) => Some(
+                    store
+                        .get_account(id_or_label)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("account {id_or_label:?} does not exist"))?
+                        .id,
+                ),
+                None => None,
+            };
+            if store
+                .assign_token_account(token, account_id.as_deref())
+                .map_err(|e| e.to_string())?
+            {
+                eprintln!("tunnello-broker: token account assignment updated");
+                Ok(())
+            } else {
+                Err(format!("token {token:?} not found"))
+            }
+        }
+        other => Err(format!(
+            "unknown account subcommand {other:?} (create|list|suspend|reactivate|assign)"
+        )),
+    }
+}
+
+fn parse_target_kind(args: &Args) -> Result<ReportTargetKind, String> {
+    let raw = args
+        .get("kind")
+        .ok_or("--kind slug|token|domain|account is required")?;
+    ReportTargetKind::parse(raw)
+        .ok_or_else(|| format!("unknown --kind {raw:?} (slug|token|domain|account)"))
+}
+
+fn abuse_cmd(sub: &str, args: &Args) -> Result<(), String> {
+    let store = args.db()?;
+    match sub {
+        "report" => {
+            let kind = parse_target_kind(args)?;
+            let target = args.get("target").ok_or("--target <ref> is required")?;
+            let category = args.get("category").unwrap_or("abuse");
+            let detail = args.get("detail").unwrap_or("");
+            let report = store
+                .create_abuse_report(kind, target, category, detail)
+                .map_err(|e| e.to_string())?;
+            if args.has("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{} open {}:{}", report.id, kind.as_str(), report.target_ref);
+            }
+            Ok(())
+        }
+        "list" => {
+            let limit: usize = match args.get("limit") {
+                Some(v) => v.parse().map_err(|_| format!("invalid --limit {v:?}"))?,
+                None => 50,
+            };
+            let status = if args.has("open") {
+                Some(ReportStatus::Open)
+            } else {
+                None
+            };
+            let reports = store
+                .list_abuse_reports(status, limit)
+                .map_err(|e| e.to_string())?;
+            if args.has("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string(&reports).map_err(|e| e.to_string())?
+                );
+            } else {
+                for r in &reports {
+                    println!(
+                        "{} {} {}:{} category={} status={}",
+                        r.id,
+                        r.created_at,
+                        r.target_kind.as_str(),
+                        r.target_ref,
+                        r.category,
+                        r.status.as_str()
+                    );
+                }
+            }
+            Ok(())
+        }
+        "takedown" => {
+            let kind = parse_target_kind(args)?;
+            let target = args.get("target").ok_or("--target <ref> is required")?;
+            let reason = args.get("reason").unwrap_or("abuse");
+            let outcome = store
+                .takedown(kind, target, reason, args.get("report"))
+                .map_err(|e| e.to_string())?;
+            if args.has("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string(&outcome).map_err(|e| e.to_string())?
+                );
+            } else {
+                eprintln!(
+                    "tunnello-broker: takedown revoked {} token(s){}; live sessions close on next broker reload",
+                    outcome.revoked_token_ids.len(),
+                    if outcome.suspended_account_id.is_some() {
+                        ", suspended 1 account"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(())
+        }
+        "dismiss" => {
+            let id = args
+                .positional
+                .first()
+                .ok_or("abuse dismiss needs <report-id>")?;
+            if store.dismiss_abuse_report(id).map_err(|e| e.to_string())? {
+                eprintln!("tunnello-broker: report {id} dismissed");
+                Ok(())
+            } else {
+                Err(format!("open report {id:?} not found"))
+            }
+        }
+        other => Err(format!(
+            "unknown abuse subcommand {other:?} (report|list|takedown|dismiss)"
+        )),
+    }
+}
+
+/// hash (mode 600). The password itself never touches argv, disk or
+/// logs. One line of stdin is the password.
+fn admin_set_password(args: &Args) -> Result<(), String> {
+    use std::io::Read as _;
+    let path = args
+        .get("admin-password-file")
+        .ok_or_else(|| "--admin-password-file <file> is required".to_string())?;
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("cannot read password from stdin: {e}"))?;
+    let password = raw.trim_end_matches(['\n', '\r']);
+    let hash = hash_admin_password(password).map_err(|e| e.to_string())?;
+    let path = PathBuf::from(path);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{hash}\n"))
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    eprintln!(
+        "tunnello-broker: admin password hash written to {} (mode 600)",
+        path.display()
+    );
+    Ok(())
+}
+
 async fn serve(args: &Args) -> Result<(), String> {
-    let store = args.store_path()?;
-    let tokens = load_token_store(&store).map_err(|e| e.to_string())?;
+    let backend = args.backend()?;
+    let (tokens, store, freeze_base) = match &backend {
+        Backend::Db(store) => (
+            store.list_tokens(false).map_err(|e| e.to_string())?,
+            Some(store.clone()),
+            store.path().map(|p| p.to_path_buf()),
+        ),
+        Backend::Json(path) => (
+            load_token_store(path).map_err(|e| e.to_string())?,
+            None,
+            Some(path.clone()),
+        ),
+    };
     if tokens.is_empty() {
         return Err(
             "token store is empty; create a token first (broker refuses anonymous tunnels)"
@@ -310,6 +1382,7 @@ async fn serve(args: &Args) -> Result<(), String> {
     }
     let mut config = BrokerConfig {
         tokens,
+        store,
         ..BrokerConfig::default()
     };
     if let Some(v) = args.get("ws-bind") {
@@ -345,10 +1418,29 @@ async fn serve(args: &Args) -> Result<(), String> {
         _ => return Err("--tls-cert and --tls-key must be given together".to_string()),
     }
     config.allow_plain_dev = args.has("allow-plain-dev");
+    config.extra_blocked_slugs = load_blocklist(args)?;
+    if !config.extra_blocked_slugs.is_empty() {
+        eprintln!(
+            "tunnello-broker: {} operator blocked-slug entr(ies) loaded",
+            config.extra_blocked_slugs.len()
+        );
+    }
+    config.allowed_slugs = load_allowlist(args)?;
+    if !config.allowed_slugs.is_empty() {
+        eprintln!(
+            "tunnello-broker: {} operator allowed-slug entr(ies) loaded",
+            config.allowed_slugs.len()
+        );
+    }
     if let Some(v) = args.get("max-sessions") {
         config.max_sessions = v
             .parse::<usize>()
             .map_err(|e| format!("invalid --max-sessions {v:?}: {e}"))?;
+    }
+    if let Some(v) = args.get("audit-retention-days") {
+        config.audit_retention_days = v
+            .parse::<i64>()
+            .map_err(|e| format!("invalid --audit-retention-days {v:?}: {e}"))?;
     }
     if let Some(v) = args.get("slug-freeze-days") {
         let days: u64 = v
@@ -359,18 +1451,70 @@ async fn serve(args: &Args) -> Result<(), String> {
                 .ok_or_else(|| format!("--slug-freeze-days {v:?} is too large"))?,
         );
     }
-    // Persist slug freezes next to the token store so they survive restarts.
-    config.slug_freeze_file = Some(slug_freeze_path_for_store(&store));
+    // Persist slug freezes next to the token store (and in the DB when
+    // --db is used) so they survive restarts.
+    if let Some(base) = &freeze_base {
+        config.slug_freeze_file = Some(slug_freeze_path_for_store(base));
+    }
+
+    match (args.get("admin-bind"), args.get("admin-password-file")) {
+        (Some(bind), Some(password_file)) => {
+            let bind = bind
+                .parse::<SocketAddr>()
+                .map_err(|e| format!("invalid --admin-bind {bind:?}: {e}"))?;
+            let password_hash = std::fs::read_to_string(password_file)
+                .map_err(|e| format!("cannot read admin password file: {e}"))?
+                .trim()
+                .to_string();
+            let mut dashboard = DashboardConfig::new(bind, password_hash);
+            dashboard.password_file = Some(PathBuf::from(password_file));
+            dashboard.secure_cookie = args.has("admin-secure-cookie");
+            dashboard.demo_label = args.has("admin-demo-label");
+            match (args.get("admin-tls-cert"), args.get("admin-tls-key")) {
+                (Some(cert), Some(key)) => {
+                    dashboard.tls = Some(TlsConfig {
+                        cert_pem: PathBuf::from(cert),
+                        key_pem: PathBuf::from(key),
+                    });
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(
+                        "--admin-tls-cert and --admin-tls-key must be given together".to_string(),
+                    )
+                }
+            }
+            config.dashboard = Some(dashboard);
+        }
+        (None, None) => {}
+        _ => {
+            return Err("--admin-bind and --admin-password-file must be given together".to_string())
+        }
+    }
 
     let broker = start_broker(config).await.map_err(|e| e.to_string())?;
     eprintln!(
-        "tunnello-broker: ws={} http={} (Ctrl-C to stop)",
+        "tunnello-broker: ws={} http={} admin={} (Ctrl-C to stop)",
         broker.ws_addr(),
-        broker.http_addr()
+        broker.http_addr(),
+        broker
+            .admin_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "off".to_string())
     );
-    // Poll the store file so `token create/revoke` against a running broker
-    // takes effect promptly (revocation closes live sessions, SEC-04).
-    let mut last_store = std::fs::read_to_string(&store).unwrap_or_default();
+    // Poll the store so `token create/revoke/rotate` and `quota set`
+    // against a running broker take effect promptly (revoke/rotate close
+    // live sessions, SEC-04). A failed reload keeps the previous set.
+    let fingerprint =
+        |records: &[TokenRecord]| -> String { serde_json::to_string(records).unwrap_or_default() };
+    let mut last_domain_count = broker.refresh_custom_domains().unwrap_or(0);
+    let mut last_fingerprint = match &backend {
+        Backend::Db(store) => store
+            .list_tokens(false)
+            .map(|r| fingerprint(&r))
+            .unwrap_or_default(),
+        Backend::Json(path) => std::fs::read_to_string(path).unwrap_or_default(),
+    };
     loop {
         tokio::select! {
             r = tokio::signal::ctrl_c() => {
@@ -378,17 +1522,45 @@ async fn serve(args: &Args) -> Result<(), String> {
                 break;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                if let Ok(current) = std::fs::read_to_string(&store) {
-                    if current != last_store {
-                        last_store = current;
-                        match load_token_store(&store) {
-                            Ok(records) => {
-                                eprintln!("tunnello-broker: token store reloaded ({} token(s))", records.len());
-                                broker.replace_tokens(records);
+                let loaded = match &backend {
+                    Backend::Db(store) => store.list_tokens(false).map_err(|e| e.to_string()),
+                    Backend::Json(path) => load_token_store(path).map_err(|e| e.to_string()),
+                };
+                match loaded {
+                    Ok(records) => {
+                        let current = match &backend {
+                            Backend::Db(_) => fingerprint(&records),
+                            Backend::Json(path) => {
+                                std::fs::read_to_string(path).unwrap_or_default()
                             }
-                            Err(e) => eprintln!("tunnello-broker: token store reload failed, keeping previous set: {e}"),
+                        };
+                        if current != last_fingerprint {
+                            last_fingerprint = current;
+                            eprintln!(
+                                "tunnello-broker: token store reloaded ({} token(s))",
+                                records.len()
+                            );
+                            broker.replace_tokens(records);
                         }
                     }
+                    Err(e) => eprintln!(
+                        "tunnello-broker: token store reload failed, keeping previous set: {e}"
+                    ),
+                }
+                // Custom-domain routing follows the store on the same
+                // poll: CLI add/verify/remove takes effect here,
+                // dashboard actions refresh immediately.
+                match broker.refresh_custom_domains() {
+                    Ok(count) if count != last_domain_count => {
+                        last_domain_count = count;
+                        eprintln!(
+                            "tunnello-broker: custom domains reloaded ({count} verified)"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!(
+                        "tunnello-broker: custom domain reload failed, keeping previous set: {e}"
+                    ),
                 }
             }
         }
@@ -411,14 +1583,102 @@ fn main() -> ExitCode {
     let result: Result<(), String> = match raw[0].as_str() {
         "token" => {
             if raw.len() < 2 {
-                Err("token subcommand required: create|list|revoke".to_string())
+                Err("token subcommand required: create|list|revoke|rotate".to_string())
             } else {
                 match parse_args(&raw[2..]) {
                     Ok(args) => match raw[1].as_str() {
                         "create" => token_create(&args),
                         "list" => token_list(&args),
                         "revoke" => token_revoke(&args),
+                        "rotate" => token_rotate(&args),
                         other => Err(format!("unknown token subcommand {other:?}")),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "quota" => {
+            if raw.len() < 2 {
+                Err("quota subcommand required: show|set".to_string())
+            } else {
+                match parse_args(&raw[2..]) {
+                    Ok(args) => match raw[1].as_str() {
+                        "show" => quota_show(&args),
+                        "set" => quota_set(&args),
+                        other => Err(format!("unknown quota subcommand {other:?}")),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "audit" => {
+            if raw.len() < 2 {
+                Err("audit subcommand required: list|prune".to_string())
+            } else {
+                match parse_args(&raw[2..]) {
+                    Ok(args) => match raw[1].as_str() {
+                        "list" => audit_list(&args),
+                        "prune" => audit_prune(&args),
+                        other => Err(format!("unknown audit subcommand {other:?}")),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "store" => {
+            if raw.len() < 2 {
+                Err("store subcommand required: import-legacy|info|backup".to_string())
+            } else {
+                match parse_args(&raw[2..]) {
+                    Ok(args) => store_cmd(&raw[1], &args),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "domain" => {
+            if raw.len() < 2 {
+                Err(
+                    "domain subcommand required: add|list|verify|remove|acme-begin|acme-complete"
+                        .to_string(),
+                )
+            } else {
+                match parse_args(&raw[2..]) {
+                    Ok(args) => domain_cmd(&raw[1], &args),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "account" => {
+            if raw.len() < 2 {
+                Err(
+                    "account subcommand required: create|list|suspend|reactivate|assign"
+                        .to_string(),
+                )
+            } else {
+                match parse_args(&raw[2..]) {
+                    Ok(args) => account_cmd(&raw[1], &args),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "abuse" => {
+            if raw.len() < 2 {
+                Err("abuse subcommand required: report|list|takedown|dismiss".to_string())
+            } else {
+                match parse_args(&raw[2..]) {
+                    Ok(args) => abuse_cmd(&raw[1], &args),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "admin" => {
+            if raw.len() < 2 {
+                Err("admin subcommand required: set-password".to_string())
+            } else {
+                match parse_args(&raw[2..]) {
+                    Ok(args) => match raw[1].as_str() {
+                        "set-password" => admin_set_password(&args),
+                        other => Err(format!("unknown admin subcommand {other:?}")),
                     },
                     Err(e) => Err(e),
                 }

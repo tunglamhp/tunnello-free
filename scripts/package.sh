@@ -8,8 +8,10 @@
 #   packaging/systemd/*.service|*.timer
 #   packaging/config/*.env.example
 #   packaging/acme-export-cert.sh
-#   scripts/install.sh|uninstall.sh
-#   docs/install.md  README.md  LICENSE  MANIFEST
+#   scripts/install.sh|uninstall.sh|doctor.sh
+#   docs/install.md|dashboard.md|token-quota.md|observability.md|
+#        custom-domain.md|quic-benchmark.md|abuse.md
+#   README.md  LICENSE  MANIFEST
 # MANIFEST records version/target and the SHA-256 of every file;
 # install.sh re-verifies it after extraction, before switching the
 # `current` symlink or running any binary.
@@ -144,8 +146,11 @@ for f in packaging/systemd/tunnello-broker.service \
          packaging/config/client.env.example \
          packaging/config/acme.env.example \
          packaging/acme-export-cert.sh \
-         scripts/install.sh scripts/uninstall.sh \
-         docs/install.md README.md LICENSE; do
+         scripts/install.sh scripts/uninstall.sh scripts/doctor.sh \
+         docs/install.md docs/dashboard.md docs/token-quota.md \
+         docs/observability.md docs/custom-domain.md \
+         docs/quic-benchmark.md docs/abuse.md \
+         scripts/check-public-snapshot.sh README.md LICENSE; do
   [ -f "$f" ] || die "missing packaging input: $f"
 done
 
@@ -175,9 +180,22 @@ install -m 0644 packaging/config/acme.env.example "$STAGE/packaging/config/"
 install -m 0755 packaging/acme-export-cert.sh "$STAGE/packaging/"
 install -m 0755 scripts/install.sh "$STAGE/scripts/"
 install -m 0755 scripts/uninstall.sh "$STAGE/scripts/"
+install -m 0755 scripts/doctor.sh "$STAGE/scripts/"
 install -m 0644 docs/install.md "$STAGE/docs/"
+install -m 0644 docs/dashboard.md "$STAGE/docs/"
+install -m 0644 docs/token-quota.md "$STAGE/docs/"
+install -m 0644 docs/observability.md "$STAGE/docs/"
+install -m 0644 docs/custom-domain.md "$STAGE/docs/"
+install -m 0644 docs/quic-benchmark.md "$STAGE/docs/"
+install -m 0644 docs/abuse.md "$STAGE/docs/"
 install -m 0644 README.md "$STAGE/"
 install -m 0644 LICENSE "$STAGE/"
+
+# Public-core guard (Wave 5): the staged tree is what ships, so a
+# strong commercial marker anywhere in it blocks packaging. Generic
+# prose words do not trip it; see the script header.
+sh scripts/check-public-snapshot.sh "$STAGE" \
+  || die "commercial marker in staged public package; refusing to package"
 
 # MANIFEST: identity + per-file SHA-256 (MANIFEST itself excluded).
 {

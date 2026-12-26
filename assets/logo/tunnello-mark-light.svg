@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Tunnello">
+  <rect width="64" height="64" rx="14" fill="#FFFFFF" stroke="#C9D4E3" stroke-width="1.5"/>
+  <path d="M14 50 V34 a18 18 0 0 1 36 0 V50" fill="none" stroke="#0B4F8A" stroke-width="5" stroke-linecap="round"/>
+  <path d="M23 50 V36 a9 9 0 0 1 18 0 V50" fill="none" stroke="#B7791F" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="32" cy="45" r="3.4" fill="#0B1F3A"/>
+</svg>

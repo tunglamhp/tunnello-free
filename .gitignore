@@ -1,4 +1,7 @@
+# Build output: workspace root and any nested crate (incl. the detached
+# crates/tunnello-quic-proto prototype, whose target/ must never be added)
 /target
+**/target/
 **/*.rs.bk
 
 # Secrets / tokens — never commit

@@ -44,6 +44,7 @@ fn record(slug: Option<&str>, scopes: Vec<TunnelKind>) -> (TokenRecord, Token) {
                 initial_window: tunnello_proto::INITIAL_WINDOW,
             },
             expires_at: None,
+            ..TokenRecord::default()
         },
         token,
     )

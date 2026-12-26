@@ -128,7 +128,25 @@ check1() {
       record 1 FAIL "MANIFEST lists itself in [files] (self-hash near-miss regression)"
       return 1
     fi
-    record 1 PASS "tarball $(basename "$TARBALL") size=${size}B sha256=$sha + SHA256SUMS + .sha256; MANIFEST does not list itself"
+    # SL-W3-4 + QC Wave 4 G7: operator material must ship in the
+    # package — doctor script + dashboard/token-quota/observability
+    # docs (Wave 3) and custom-domain/quic-benchmark docs (Wave 4),
+    # both as tarball entries and as MANIFEST-hashed files.
+    local listing required
+    listing="$(tar -tzf "$TARBALL")"
+    for required in scripts/doctor.sh docs/dashboard.md \
+                    docs/token-quota.md docs/observability.md \
+                    docs/custom-domain.md docs/quic-benchmark.md docs/abuse.md; do
+      if ! printf '%s\n' "$listing" | grep -qxF "$top/$required"; then
+        record 1 FAIL "tarball is missing required file $required (SL-W3-4/G7)"
+        return 1
+      fi
+      if ! printf '%s\n' "$manifest" | grep -qE "^[0-9a-f]{64}  ${required}$"; then
+        record 1 FAIL "MANIFEST does not hash required file $required (SL-W3-4/G7)"
+        return 1
+      fi
+    done
+    record 1 PASS "tarball $(basename "$TARBALL") size=${size}B sha256=$sha + SHA256SUMS + .sha256; MANIFEST does not list itself; doctor.sh + Wave 3/4 docs present and hashed"
     return 0
   fi
   record 1 FAIL "tarball/SHA256SUMS/.sha256 incomplete in $DIST"

@@ -30,7 +30,7 @@ use tunnello_proto::{
     SessionWindow, StreamIdAllocator, TunnelKind, WindowUpdate, MAX_FRAME_PAYLOAD,
 };
 
-use crate::bandwidth::TokenBucket;
+use crate::quota::{Direction, TokenRuntime};
 use crate::{now_unix_secs, BrokerError, StatsInner};
 
 /// Bounded outbound frame queue per session. At most this many frames wait
@@ -108,9 +108,12 @@ pub(crate) struct SessionHandle {
     pub(crate) limits: Limits,
     /// Token expiry (unix seconds); the session is closed when reached.
     pub(crate) expires_at: Option<i64>,
-    /// Aggregate both-directions bandwidth bucket; `None` = no cap
-    /// configured by the operator (unlimited).
-    pub(crate) bucket: Option<Arc<TokenBucket>>,
+    /// Per-token quota runtime (session/stream counters, monthly meter,
+    /// and the aggregate bandwidth bucket shared by every session of
+    /// this token). The bucket is fetched per chunk so a quota edit
+    /// reload applies to live sessions.
+    pub(crate) quota: Arc<TokenRuntime>,
+    quota_released: AtomicBool,
     pub(crate) tcp_port: Mutex<Option<u16>>,
     outbound_tx: mpsc::Sender<Outbound>,
     streams: Mutex<HashMap<u32, StreamEntry>>,
@@ -119,7 +122,6 @@ pub(crate) struct SessionHandle {
     shutdown_tx: watch::Sender<bool>,
     force_close_tx: watch::Sender<bool>,
     stats: Arc<StatsInner>,
-    session_bytes: AtomicU64,
     anomalous_frames: AtomicU64,
 }
 
@@ -134,6 +136,7 @@ impl SessionHandle {
         kinds: Vec<TunnelKind>,
         limits: Limits,
         expires_at: Option<i64>,
+        quota: Arc<TokenRuntime>,
         outbound_tx: mpsc::Sender<Outbound>,
         shutdown_tx: watch::Sender<bool>,
         force_close_tx: watch::Sender<bool>,
@@ -148,9 +151,8 @@ impl SessionHandle {
             kinds,
             limits,
             expires_at,
-            bucket: limits
-                .bandwidth_bps
-                .map(|bps| Arc::new(TokenBucket::from_bps(bps))),
+            quota,
+            quota_released: AtomicBool::new(false),
             tcp_port: Mutex::new(None),
             outbound_tx,
             streams: Mutex::new(HashMap::new()),
@@ -159,13 +161,15 @@ impl SessionHandle {
             shutdown_tx,
             force_close_tx,
             stats,
-            session_bytes: AtomicU64::new(0),
             anomalous_frames: AtomicU64::new(0),
         }
     }
 
-    pub(crate) fn bucket_charged_bytes(&self) -> u64 {
-        self.bucket.as_ref().map(|b| b.charged_bytes()).unwrap_or(0)
+    /// True exactly once: the caller that wins releases the quota
+    /// session slot. Cleanup paths may race; the slot must not leak or
+    /// double-release.
+    pub(crate) fn release_quota_once(&self) -> bool {
+        !self.quota_released.swap(true, Ordering::SeqCst)
     }
 
     pub(crate) fn stream_count(&self) -> usize {
@@ -250,17 +254,27 @@ impl SessionHandle {
             if streams.len() as u32 >= self.limits.max_streams {
                 return Err(BrokerError::TooManyStreams);
             }
+            // Aggregate per-token stream cap across all its sessions.
+            if !self.quota.try_acquire_stream() {
+                return Err(BrokerError::TooManyStreams);
+            }
             // Aggregate granted-credit cap (64 MiB) checked before the stream
             // exists, so a peer cannot force unbounded buffering.
-            self.session_window
+            if self
+                .session_window
                 .lock()
                 .unwrap()
                 .try_grant(initial)
-                .map_err(|_| BrokerError::TooManyStreams)?;
+                .is_err()
+            {
+                self.quota.release_stream();
+                return Err(BrokerError::TooManyStreams);
+            }
             let id = match self.allocator.lock().unwrap().next_id() {
                 Ok(id) => id,
                 Err(e) => {
                     self.session_window.lock().unwrap().release(initial);
+                    self.quota.release_stream();
                     return Err(BrokerError::Proto(e));
                 }
             };
@@ -311,7 +325,14 @@ impl SessionHandle {
             }
         };
         match ack_result {
-            Ok(Ok(Ok(()))) => Ok(StreamConn { state, inbound_rx }),
+            Ok(Ok(Ok(()))) => {
+                self.stats.metrics.stream_opened(crate::protocol_of(kind));
+                self.stats
+                    .metrics
+                    .inc_stream(crate::protocol_of(kind), tunnello_obs::StreamResult::Ok);
+                Ok(StreamConn { state, inbound_rx })
+            }
+            // OpenAck rejection already ran cleanup_stream in dispatch.
             Ok(Ok(Err(reason))) => Err(BrokerError::OpenRejected(reason)),
             _ => {
                 self.cleanup_stream(id, true);
@@ -328,6 +349,14 @@ impl SessionHandle {
         let Some(entry) = entry else {
             return false;
         };
+        self.quota.release_stream();
+        // Gauge was raised only after OpenAck; a rejected stream
+        // never raised it, so it must not lower another stream's.
+        if entry.state.opened.swap(false, Ordering::SeqCst) {
+            self.stats
+                .metrics
+                .stream_closed(crate::protocol_of(entry.state.kind));
+        }
         let state = &entry.state;
         {
             let mut inner = state.recv_inner.lock().unwrap();
@@ -363,7 +392,8 @@ impl SessionHandle {
         mut bytes: &[u8],
     ) -> Result<(), BrokerError> {
         while !bytes.is_empty() {
-            let chunk_cap = match &self.bucket {
+            let bucket = self.quota.bucket();
+            let chunk_cap = match &bucket {
                 Some(bucket) => (bucket.burst() as usize).min(MAX_FRAME_PAYLOAD),
                 None => MAX_FRAME_PAYLOAD,
             };
@@ -393,7 +423,14 @@ impl SessionHandle {
                 }
                 continue;
             }
-            if let Some(bucket) = &self.bucket {
+            // Already exhausted (possibly by another session of this
+            // token): fail closed before sending anything more.
+            // Token meter and account-aggregate meter alike.
+            if self.quota.quota_exhausted() {
+                self.queue_error_and_close("quota_exceeded", "monthly byte quota exceeded");
+                return Err(BrokerError::SessionClosed);
+            }
+            if let Some(bucket) = &bucket {
                 let wait = bucket.reserve(chunk_len as u64);
                 if !wait.is_zero() {
                     let mut abort = state.abort_rx();
@@ -408,11 +445,13 @@ impl SessionHandle {
             let (chunk, rest) = bytes.split_at(chunk_len);
             let frame = Frame::data(state.id, chunk.to_vec()).map_err(BrokerError::Proto)?;
             self.send_frame_await(frame).await?;
-            self.stats
-                .bytes_out
-                .fetch_add(chunk_len as u64, Ordering::Relaxed);
-            self.session_bytes
-                .fetch_add(chunk_len as u64, Ordering::Relaxed);
+            self.stats.record_bytes_out(state.kind, chunk_len as u64);
+            // Meter what was actually sent; crossing the cap (or a
+            // persistence failure) closes the session fail-closed.
+            if self.quota.charge(Direction::Out, chunk_len as u64).exceeded {
+                self.queue_error_and_close("quota_exceeded", "monthly byte quota exceeded");
+                return Err(BrokerError::SessionClosed);
+            }
             bytes = rest;
         }
         Ok(())
@@ -428,7 +467,7 @@ impl SessionHandle {
         if n == 0 {
             return;
         }
-        if let Some(bucket) = &self.bucket {
+        if let Some(bucket) = &self.quota.bucket() {
             let wait = bucket.debt_wait();
             if !wait.is_zero() {
                 let mut abort = state.abort_rx();
@@ -461,13 +500,6 @@ impl SessionHandle {
             // Relay task may await queue space; bounded queue keeps memory
             // capped. Ignore failure: session is closing anyway.
             let _ = timeout(Duration::from_secs(10), self.send_frame_await(frame)).await;
-        }
-    }
-
-    fn monthly_exceeded(&self) -> bool {
-        match self.limits.monthly_bytes {
-            Some(cap) => self.session_bytes.load(Ordering::Relaxed) > cap,
-            None => false,
         }
     }
 }
@@ -685,19 +717,17 @@ fn dispatch_frame(
             // Credit consumed: release from the session aggregate. It is
             // re-granted when the relay drains the bytes to the public socket.
             session.session_window.lock().unwrap().release(len);
-            if let Some(bucket) = &session.bucket {
+            if let Some(bucket) = &session.quota.bucket() {
                 // Meter inbound payload immediately (debt allowed); repaid
                 // by delaying credit grants and outbound sends.
                 bucket.charge_received(len as u64);
             }
-            session
-                .stats
-                .bytes_in
-                .fetch_add(len as u64, Ordering::Relaxed);
-            session
-                .session_bytes
-                .fetch_add(len as u64, Ordering::Relaxed);
-            if session.monthly_exceeded() {
+            session.stats.record_bytes_in(state.kind, len as u64);
+            // Aggregate per-token monthly meter (all sessions, both
+            // directions); persistence failure also closes (fail-closed).
+            if session.quota.charge(Direction::In, len as u64).exceeded
+                || session.quota.quota_exhausted()
+            {
                 session.queue_error_and_close("quota_exceeded", "monthly byte quota exceeded");
                 return Dispatch::End;
             }
