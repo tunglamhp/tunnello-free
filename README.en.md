@@ -18,7 +18,7 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.2`, not an official release.**
+> **Status: lab/preview `v0.1.0-lab.3`, not an official release.**
 > Internal verification: 394 workspace tests passed three consecutive
 > full runs, an independent 85-check staging pentest (Wave 6) plus a
 > quick parser/auth pentest in the lab round, packaging 13/13, SBOM
@@ -55,8 +55,11 @@ is configured). No inbound router ports, no static IP client-side.
 - Fixed local client target — the broker cannot make it dial
   arbitrary hosts/ports. Privilege-separated ACME DNS-01; the broker
   never sees the DNS token ([docs/acme.md](docs/acme.md)). QUIC was
-  benchmarked as a prototype: **NO-GO for integration**, WSS is the
-  only transport ([docs/quic-benchmark.md](docs/quic-benchmark.md)).
+  benchmarked as a prototype, including a real-netem re-measurement
+  against full WSS+TLS in lab.3: **NO-GO for integration**, WSS is
+  the only transport ([docs/quic-benchmark.md](docs/quic-benchmark.md)).
+- ARM64 musl static cross-build passes and tests run under qemu
+  emulation (no real ARM64 hardware yet) — [docs/arm64.md](docs/arm64.md).
 - One-command install, mandatory SHA-256 verification before
   extraction, doctor, one-command uninstall/rollback (staging
   sandbox; real VPS/Internet unproven) — [docs/install.md](docs/install.md).
@@ -69,7 +72,13 @@ load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
 streams in batches with no fd leak; reconnect after restart 0.58 s
 median. Stripped lab binaries: broker 4,374,744 B (6 MiB budget),
 client 2,228,704 B (3 MiB budget), acme 2,863,048 B. Building needs
-Rust ≥ 1.89.
+Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
+7,804 KiB RSS, 50 sessions 17,380 KiB, **Argon2 login peak
+25.5 MiB — do not set a hard 16 MiB memory limit**; broker cold
+start to HTTPS `/readyz` 8.71 ms median —
+[docs/resource-budget.md](docs/resource-budget.md). ARM64 musl
+stripped: broker 4,107,392 B, client 2,035,336 B (within budget;
+qemu emulation, no real ARM64 machine yet).
 
 ## Security, plainly
 
