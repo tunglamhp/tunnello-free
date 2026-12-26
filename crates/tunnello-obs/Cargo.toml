@@ -1,0 +1,11 @@
+[package]
+name = "tunnello-obs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Tunnello observability: fixed-cardinality metrics, health/readiness, redacted structured logs and doctor checks (no tenant identity in any output)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

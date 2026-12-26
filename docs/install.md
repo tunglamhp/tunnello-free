@@ -1,0 +1,310 @@
+# Cài đặt Tunnello (một lệnh, verify checksum trước)
+
+> **Trạng thái: chưa phát hành.** Tài liệu này mô tả cơ chế đóng gói/cài đặt
+> đã có trong repo và đã test staging trong sandbox (xem mục "Bằng chứng").
+> Chưa có GitHub release thật, chưa ký số production, chưa cài systemd thật
+> trên máy sạch. Những phần chưa chứng minh ghi rõ ở cuối — không suy diễn
+> thành "đã production".
+
+## Nguyên tắc an toàn của trình cài
+
+1. **Checksum trước, code sau.** `install.sh` tải tarball + `SHA256SUMS`
+   (hoặc file `.sha256` riêng) và verify SHA-256 của tarball **trước khi
+   giải nén và trước khi chạy bất kỳ code nào trong gói**. Checksum sai
+   hoặc thiếu → từ chối, exit khác 0, **không ghi gì vào prefix** (thư mục
+   prefix còn không được tạo).
+2. **Không `curl | bash` mù.** Cách cài khuyến nghị: tải `install.sh` và
+   `SHA256SUMS` về, verify chính `install.sh` bằng `sha256sum -c`, đọc
+   script nếu muốn, rồi mới chạy. Script tự verify tarball như mục 1.
+3. **Ký số minisign (hook đã sẵn, khoá thật BLOCK).** Khi có pubkey
+   (`--minisign-pubkey` / `TUNNELLO_MINISIGN_PUBKEY`), chữ ký
+   `SHA256SUMS.minisig` được verify **trước khi** tin checksum.
+   `--require-signature` từ chối cài khi thiếu pubkey/chữ ký/công cụ.
+   **Chưa có khoá ký production**: khoá phải do operator tạo **offline**
+   (máy không nối mạng), pubkey ghim vào tài liệu/phát hành. Trình cài và
+   trình đóng gói không bao giờ tự sinh khoá. Cho tới lúc đó, checksum chỉ
+   chứng minh file không hỏng/không bị sửa sau khi `SHA256SUMS` được tạo —
+   không chứng minh `SHA256SUMS` đến từ đúng người phát hành. Đó là lý do
+   `--require-signature` tồn tại và là BLOCK phát hành, không phải chi
+   tiết trang trí.
+   - Vì sao minisign chứ không cosign: minisign đơn giản, verify offline
+     bằng một pubkey ngắn ghim sẵn, không cần tài khoản/OIDC. Cosign
+     keyless mạnh khi có CI + OIDC (chữ ký gắn với workflow phát hành),
+     nhưng thêm phụ thuộc hạ tầng; khi có CI phát hành thật có thể bổ
+     sung cosign bên cạnh, không thay minisign ngay.
+4. **Tarball bị kiểm cấu trúc**: đường dẫn tuyệt đối, `..`, symlink,
+   hardlink, device/fifo đều bị từ chối. Sau giải nén, hash từng file
+   trong `MANIFEST` được verify lại trước khi symlink `current` đổi hoặc
+   binary nào được chạy; file thừa không liệt kê trong `MANIFEST`, đường
+   dẫn trong `MANIFEST` là tuyệt đối/chứa `..`, và `MANIFEST` tự liệt kê
+   chính nó cũng bị từ chối.
+5. **Upgrade không ghi đè config/data.** Bản mới cài cạnh bản cũ
+   (`versions/<version>/`), symlink `current` đổi nguyên tử bằng rename,
+   bản cũ giữ ở symlink `previous` để rollback. Config đã sửa giữ nguyên
+   (bản mẫu mới ghi cạnh bên dạng `.example`), data không bị chạm.
+   Config mode `600`; nếu mode bị lệch, trình cài siết lại 600 và báo rõ.
+6. **Sandbox `--prefix` không cần root/systemd** và không ghi ra ngoài
+   prefix. Unit systemd chỉ được copy khi có cờ tường minh
+   `--install-systemd`; trình cài không tự enable/start dịch vụ.
+
+## Đóng gói (người phát hành)
+
+```bash
+bash scripts/package.sh                 # gói production (không echo)
+bash scripts/package.sh --include-echo  # gói test/playbook (có tunnello-echo)
+```
+
+- Build release `tunnello-broker + tunnello-client + tunnello-acme`
+  (echo chỉ khi `--include-echo`; gói production mặc định **không** chứa
+  origin echo mẫu). Kỷ luật build: chờ `load1 < 6`, `flock -w` có timeout
+  trên `/tmp/tunnello-build.lock` (mặc định chờ 600 giây, đổi bằng
+  `TUNNELLO_BUILD_LOCK_WAIT_SECS`; hết hạn thì báo lỗi rõ và dừng, không
+  treo vô hạn — và không bọc `package.sh` trong cùng flock từ ngoài vì
+  flock không tái nhập), `nice -n 10`, `CARGO_BUILD_JOBS=2`.
+- Đầu ra trong `dist/`: `tunnello-<version>-<target>.tar.gz`,
+  `SHA256SUMS` (gồm tarball + `install.sh` + `uninstall.sh`),
+  `tunnello-<version>-<target>.tar.gz.sha256`, và bản copy
+  `install.sh`/`uninstall.sh` để phát hành kèm. Tarball deterministic
+  (tên sắp xếp, owner 0, mtime cố định, `gzip -n`) và chứa `MANIFEST`
+  với SHA-256 từng file.
+- Ký số: chỉ khi `TUNNELLO_MINISIGN_SECRET_KEY` trỏ tới khoá có sẵn do
+  operator cấp từ ngoài và máy có `minisign`; khi đó sinh
+  `SHA256SUMS.minisig` và `<tarball>.sha256.minisig` (trình cài ưu tiên
+  file `.sha256`, cả hai đều phải verify được). Không có biến này, gói
+  **không ký** và script in
+  cảnh báo rõ. Không tự sinh khoá, không commit khoá riêng.
+
+## Cài đặt
+
+### Từ GitHub release (khi đã có release thật)
+
+```bash
+# Tải installer + checksum, verify installer trước khi chạy:
+curl -fsSLO https://github.com/<owner>/<repo>/releases/download/v<version>/install.sh
+curl -fsSLO https://github.com/<owner>/<repo>/releases/download/v<version>/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing   # install.sh phải OK
+bash install.sh --version <version> --repo <owner>/<repo>
+```
+
+Repo không hard-code trong script: `--repo` hoặc biến `TUNNELLO_REPO`
+bắt buộc với `--version`, URL suy ra dạng
+`https://github.com/<repo>/releases/download/v<v>/tunnello-<v>-<target>.tar.gz`.
+
+### Từ URL hoặc file local
+
+```bash
+bash install.sh --url https://example.com/tunnello-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh --tarball ./tunnello-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+bash install.sh --tarball file:///path/to/tunnello-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+Checksum tự tìm theo thứ tự `<tarball>.sha256` rồi `SHA256SUMS` cạnh
+tarball; ghi đè bằng `--checksum <file|url>`. HTTP thường chỉ được phép
+cho loopback (test staging); non-loopback phải HTTPS, trừ khi operator
+tường minh `--allow-insecure-http` và chấp nhận rủi ro. Nguồn `https://`
+bị ghim `--proto '=https' --proto-redir '=https'`: redirect từ https xuống
+http bị curl từ chối, không vòng qua được kiểm tra URL ban đầu. Đánh đổi
+đã ghi rõ: nguồn `http://` (loopback staging, hoặc non-loopback khi có
+`--allow-insecure-http`) được phép redirect trong http/https vì server
+staging thường làm vậy — trên đường đó, thứ bảo vệ nội dung là checksum
+bắt buộc (và chữ ký khi có khoá), không phải kênh truyền; vì vậy http
+non-loopback vẫn là lựa chọn rủi ro tường minh của operator, không phải
+mặc định. `file://`/file local không qua mạng nên không chịu các giới hạn
+này.
+
+Ký số khi đã có khoá:
+
+```bash
+bash install.sh --version <version> --repo <owner>/<repo> \
+  --minisign-pubkey <pubkey-file|RW...> --require-signature
+```
+
+### Bố cục thư mục
+
+Mặc định hệ thống (chạy root): prefix `/opt/tunnello`, config
+`/etc/tunnello/`, data broker `/var/lib/tunnello/`, state ACME
+`/var/lib/tunnello-acme/`, cert export `/var/lib/tunnello-certs/`,
+symlink `/usr/local/bin/tunnello-{broker,client,acme}`.
+Sandbox: `--prefix <dir>` đặt mọi thứ dưới `<dir>`
+(`etc/tunnello`, `var/lib/tunnello`, …), không root, không systemd,
+không tạo user. Ghi đè từng thư mục bằng `--config-dir`, `--data-dir`,
+`--acme-data-dir`, `--cert-dir`; bố cục đã cài được ghi vào
+`<prefix>/.tunnello-install` để doctor/uninstall/rollback dùng lại.
+
+```text
+<prefix>/
+  versions/<version>/bin/… packaging/… scripts/… docs/… MANIFEST
+  current  -> versions/<version>     (đổi nguyên tử khi upgrade/rollback)
+  previous -> versions/<version cũ>  (đích rollback)
+  bin/tunnello-* -> ../current/bin/tunnello-*
+```
+
+### Sau khi cài: doctor
+
+Trình cài tự chạy doctor sau cài; chạy lại bất cứ lúc nào:
+
+```bash
+bash install.sh --doctor --prefix /opt/tunnello   # hoặc --prefix <sandbox>
+```
+
+Doctor kiểm: `current` hợp lệ; `tunnello-broker/client --help` exit 0
+(`tunnello-acme --help` in usage và exit 2 theo thiết kế CLI hiện tại);
+config tồn tại mode 600 và không chứa token thô; unit đủ directive
+hardening; `systemd-analyze verify` nếu có (trong sandbox chỉ là cảnh
+báo tư vấn vì đường dẫn/user trong unit mô tả bố cục hệ thống); thư mục
+data tồn tại. Cảnh báo (WARN) cho config còn `example.invalid` hoặc chưa
+có cert — đó là việc operator phải làm tiếp, không phải lỗi cài đặt.
+
+## Cấu hình và chạy dịch vụ (systemd)
+
+Unit mẫu trong `packaging/systemd/`, config mẫu trong
+`packaging/config/*.env.example` (cài thành `/etc/tunnello/*.env`,
+mode 600, **không chứa secret**). Copy unit tường minh:
+
+```bash
+sudo bash install.sh --version <version> --repo <owner>/<repo> --install-systemd
+# sửa /etc/tunnello/broker.env, acme.env trước khi enable bất cứ thứ gì
+sudo systemctl enable --now tunnello-acme.timer   # sau khi ACME config đúng
+sudo systemctl enable --now tunnello-broker       # sau khi có cert export
+```
+
+Trình cài tạo user hệ thống `tunnello` + `tunnello-acme` khi chạy root
+ở bố cục hệ thống (tắt bằng `--no-create-users`), nhưng **không** tự
+enable/start dịch vụ: config mẫu dùng `example.invalid` và sẽ không phục
+vụ domain thật cho tới khi operator sửa.
+
+### Hardening từng directive (broker; client/ACME tương tự, chặt hơn)
+
+| Directive | Ý nghĩa |
+|---|---|
+| `User=tunnello` / `User=tunnello-acme` / client `DynamicUser=yes` | Không chạy root; ACME tách user riêng vì chỉ nó giữ DNS token |
+| `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` + `AmbientCapabilities=…` | Broker bind 80/443 không cần root, và không có capability nào khác. Client/ACME: `CapabilityBoundingSet=` rỗng |
+| `ProtectSystem=strict` | Toàn bộ filesystem read-only trừ đường dẫn ghi tường minh |
+| `ReadWritePaths=/var/lib/tunnello` + `StateDirectory` | Chỉ ghi token store (hash) + slug-freeze trong data dir của mình |
+| `ReadOnlyPaths=/var/lib/tunnello-certs` | Broker đọc cặp cert đã export; không thấy state ACME/DNS token |
+| `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes` | Không home, /tmp riêng, không device thật |
+| `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes` | Không leo quyền qua exec/setuid |
+| `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname` | Không sửa kernel/sysctl/cgroup/giờ/hostname |
+| `ProtectProc=invisible`, `ProcSubset=pid` | /proc tối thiểu, không thấy tiến trình user khác |
+| `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` | Chỉ socket mạng cần thiết |
+| `RestrictNamespaces=yes`, `RestrictRealtime=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `RemoveIPC=yes` | Thu hẹp bề mặt kernel/IPC |
+| `SystemCallFilter=@system-service`, `SystemCallErrorNumber=EPERM` | Chỉ syscall của dịch vụ hệ thống thông thường |
+| `UMask=0077`, `LimitNOFILE=65536`, `Restart=on-failure` | File tạo ra riêng tư, đủ fd cho nhiều tunnel, tự khởi động lại khi lỗi |
+
+Client nhận token qua `LoadCredential=client.token:/etc/tunnello/client.token`:
+file token mode 600 của root, systemd cấp vào thư mục credential riêng;
+token không nằm trong argv/env/config. Đặt token bằng
+`install -m 600 /dev/null /etc/tunnello/client.token` rồi ghi token vào
+(không dán token vào chat/repo). Broker tạo token bằng
+`tunnello-broker token create --store /var/lib/tunnello/tokens.json
+--slug <slug> --scope http,tcp [--ttl 30d] [--bandwidth-bps <n>]`;
+token thô chỉ in một lần, store chỉ lưu hash.
+
+### ACME và cert cho broker
+
+`tunnello-acme` (timer 12 giờ, oneshot) là tiến trình duy nhất giữ DNS
+token; điều kiện token hẹp/uỷ quyền challenge zone là **BLOCK B3** —
+đọc `docs/acme.md` trước khi cấp token. State ACME 0700, cert/key 0600
+của user `tunnello-acme`; broker user khác nên không đọc trực tiếp được
+và **không nới mode lặng lẽ**. Cơ chế đã chốt ở tầng đóng gói: reload
+hook `packaging/acme-export-cert.sh` (chạy dưới user ACME sau khi swap
+generation nguyên tử) copy **chỉ** `fullchain.pem` + `privkey.pem` sang
+`/var/lib/tunnello-certs/` (owner `tunnello-acme`, group `tunnello`,
+2750; file 640) bằng temp-file + rename. Broker mount thư mục đó
+read-only và đọc cert từ đó. DNS token/account credential không bao giờ
+vào thư mục export.
+
+Giới hạn nói thẳng: broker hiện **chưa có giao diện reload cert khi đang
+chạy** (chưa xử lý SIGHUP/swap `CertifiedKey`), nên sau gia hạn cần
+restart broker — gián đoạn tunnel ngắn. Hook chỉ tự restart khi
+`TUNNELLO_BROKER_RESTART=1` và operator đã cấp quyền hẹp cho user ACME
+restart đúng `tunnello-broker.service`; mặc định hook không restart và
+operator tự làm. Không tuyên bố reload không downtime cho tới khi giao
+diện phía broker có thật và được test. Export cũng chỉ atomic **từng
+file** (temp-file + rename), không atomic theo cặp: crash giữa hai lần
+rename để lại cặp cert/key lệch trong thư mục export; broker đang chạy
+giữ cặp cũ trong bộ nhớ, còn restart đúng lúc đó sẽ fail-closed (không
+nạp được cặp không khớp) — chạy lại hook/ensure để export cặp khớp rồi
+mới restart.
+
+## Upgrade, rollback, uninstall
+
+```bash
+# Upgrade: cài version mới (giữ config/data, previous = bản cũ)
+bash install.sh --version <version-mới> --repo <owner>/<repo>
+
+# Rollback: đổi current <-> previous rồi chạy doctor; không xoá gì.
+# Chạy lại --rollback là roll forward.
+bash uninstall.sh --rollback                    # hệ thống
+bash uninstall.sh --rollback --prefix <sandbox>
+
+# Uninstall: gỡ binary/version/symlink/unit, GIỮ config + data (in đường dẫn)
+bash uninstall.sh --prefix <sandbox>
+sudo bash uninstall.sh                          # hệ thống (gỡ cả unit thật)
+
+# Purge: xoá thêm config + data (hỏi xác nhận; non-interactive cần --yes)
+bash uninstall.sh --prefix <sandbox> --purge --yes
+```
+
+Uninstall từ chối đường dẫn nguy hiểm (`/`, `/usr`, `/etc`, `/var`,
+`/opt`, home, rỗng) và từ chối prefix không có marker
+`.tunnello-install` trừ khi `--force` tường minh. Unit systemd chỉ bị
+chạm khi `--systemd-dir` tường minh, hoặc uninstall hệ thống chạy root
+(khi đó stop/disable + gỡ unit trong `/etc/systemd/system`).
+
+Diễn tập rollback chuẩn (staging, trước khi tin vào production): cài
+bản cũ → upgrade → rollback → doctor PASS → tunnel thật chạy lại trên
+binary đã rollback. `scripts/test-packaging.sh` làm đúng diễn tập này
+trong sandbox mỗi lần chạy.
+
+## Test staging
+
+```bash
+bash scripts/test-packaging.sh            # 13 check, thư mục tạm, tự dọn
+bash scripts/test-packaging.sh --keep-work  # giữ evidence để xem
+```
+
+13 check: (1) package tạo tarball+`SHA256SUMS`, `MANIFEST` không tự liệt
+kê chính nó; (2) checksum đúng verify OK; (3) checksum sai bị từ chối,
+không ghi prefix; (4) thiếu checksum bị từ chối; (5) cài từ http loopback
+vào prefix tạm, đo thời gian cài; (6) doctor PASS; (7) config mode 600 +
+upgrade qua `file://` giữ config/data; (8) unit đủ hardening directive +
+cert-export hook chạy thật + `systemd-analyze` không báo directive lạ
+(`Unknown key`/`Failed to parse` là FAIL); (9) broker+client+echo **đã
+cài** chạy tunnel HTTP thật qua WSS loopback, token sai 401;
+(10) uninstall sạch, giữ config/data mặc định, `--purge` xoá,
+`--prefix /` bị từ chối; (11) rollback về bản trước, doctor + tunnel chạy
+lại; (12) `--require-signature` thiếu chữ ký bị từ chối (và verify hook
+bằng khoá test dùng một lần trong sandbox nếu máy có `minisign`);
+(13) hồi quy QC Wave 2: redirect https→http bị từ chối, tarball có file
+thừa/`MANIFEST` chứa đường dẫn `..`/tuyệt đối bị từ chối, build-lock bị
+giữ thì `package.sh` báo lỗi timeout rõ thay vì treo. In bảng PASS/FAIL +
+tổng, exit khác 0 nếu bất kỳ FAIL. Token/store test bị xoá khi dọn, kể cả
+với `--keep-work`.
+
+## Bằng chứng và giới hạn chưa chứng minh
+
+Đã chứng minh bằng test staging sandbox trên máy phát triển (số đo cụ
+thể trong báo cáo đợt đóng gói): đóng gói + checksum + cài http
+loopback/`file://` + doctor + upgrade giữ config + rollback + tunnel
+WSS loopback bằng binary đã cài + uninstall/purge + các đường từ chối
+(checksum sai/thiếu, `--require-signature`, đường dẫn nguy hiểm).
+
+Chưa chứng minh / BLOCK:
+
+1. **Ký số production BLOCK** — chưa khoá minisign offline của operator;
+   gói hiện không ký, `--require-signature` sẽ từ chối cho tới khi có
+   khoá + pubkey ghim. Hook verify đã sẵn và được test khi có công cụ.
+2. **Systemd thật chưa cài** trên máy sạch: unit mới copy vào thư mục
+   sandbox trong test + `systemd-analyze verify` tư vấn. Chưa chứng minh
+   enable/start/restart, `LoadCredential`, capability bind 443, hay
+   `StateDirectory` trên hệ thống đích.
+3. **GitHub release thật chưa có**: URL `--version/--repo` đúng dạng
+   nhưng chưa tải từ release thật nào.
+4. **WSS qua Internet chưa đo**: tunnel test là WSS loopback cùng máy
+   với cert tự ký test; hiệu năng/độ ổn định qua mạng thật, ACME thật
+   (staging/production/Pebble), và DNS wildcard thật đều chưa chạy.
+5. **Reload cert không downtime chưa có** phía broker (mục ACME ở trên);
+   gia hạn hiện cần restart broker.
+6. Thời gian cài đo trong sandbox cùng máy, không phải thời gian tải
+   qua Internet.

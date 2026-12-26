@@ -1,0 +1,55 @@
+# Tunnello ACME manager — separate-privilege oneshot (sample).
+# This is the ONLY process that sees the DNS token. It runs as its own
+# user, on a timer (tunnello-acme.timer), and exports the issued cert
+# pair for the broker via the reload hook (packaging/acme-export-cert.sh).
+# Edit /etc/tunnello/acme.env (mode 600) before enabling the timer.
+[Unit]
+Description=Tunnello ACME DNS-01 wildcard certificate ensure/renew
+Documentation=file:/opt/tunnello/current/docs/install.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=tunnello-acme
+Group=tunnello-acme
+SupplementaryGroups=tunnello
+EnvironmentFile=/etc/tunnello/acme.env
+ExecStart=/opt/tunnello/current/bin/tunnello-acme $TUNNELLO_ACME_ARGS
+TimeoutStartSec=900s
+LimitNOFILE=4096
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+# ACME state: account credentials + cert generations, 0700, ACME user only.
+StateDirectory=tunnello-acme
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/tunnello-acme
+# Cert export dir (setgid tunnello, 2750): the hook writes the pair here
+# mode 640 so the broker user can read it and nothing else can.
+ReadWritePaths=/var/lib/tunnello-certs
+# DNS token file (0600, owned by tunnello-acme) lives here.
+ReadOnlyPaths=/etc/tunnello-acme
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+# Run the ACME ensure/renew oneshot twice a day (sample).
+# `tunnello-acme ensure` is a no-op when the cert is not near expiry
+# (renewal window default: < 30 days remaining), so a frequent timer
+# is cheap and gives many retries before expiry.
+[Unit]
+Description=Tunnello ACME certificate renewal check
+Documentation=file:/opt/tunnello/current/docs/install.md
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=12h
+RandomizedDelaySec=1h
+Persistent=yes
+Unit=tunnello-acme.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,27 @@
+# Wave 4 Track A prototype crate. Detached from the rebuild workspace on
+# purpose (empty [workspace]) so benchmarking QUIC touches neither the
+# workspace manifest nor broker/client/dashboard (Track B owns broker).
+[workspace]
+
+[package]
+name = "tunnello-quic-proto"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.75"
+description = "QUIC/UDP transport prototype + benchmark for Tunnello Wave 4 (quinn + rustls, no hand-rolled crypto)"
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.13"
+tokio = { version = "1", features = ["full"] }
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[dev-dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "ring"] }
+tokio = { version = "1", features = ["full"] }
