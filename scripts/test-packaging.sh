@@ -145,7 +145,10 @@ check1() {
     listing="$(tar -tzf "$TARBALL")"
     for required in scripts/doctor.sh docs/dashboard.md \
                     docs/token-quota.md docs/observability.md \
-                    docs/custom-domain.md docs/quic-benchmark.md docs/abuse.md; do
+                    docs/custom-domain.md docs/quic-benchmark.md docs/abuse.md \
+                    docs/getting-started.md docs/getting-started.en.md \
+                    docs/faq.md docs/faq.en.md \
+                    docs/security-plain.md docs/security-plain.en.md; do
       if ! printf '%s\n' "$listing" | grep -qxF "$top/$required"; then
         record 1 FAIL "tarball is missing required file $required (SL-W3-4/G7)"
         return 1

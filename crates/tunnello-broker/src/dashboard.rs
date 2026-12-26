@@ -1188,7 +1188,7 @@ fn login_page(dash: &DashboardState, theme: &str, error: Option<&str>, status: u
         ""
     };
     let sso = if dash.oidc.is_some() {
-        "<p class=\"muted small\">hoặc</p>\
+        "<p class=\"muted small\" style=\"text-align:center;margin:12px 0 0\">hoặc</p>\
          <p><a class=\"btn block\" href=\"/login/oidc\">Đăng nhập bằng SSO (OIDC)</a></p>"
     } else {
         ""
@@ -2358,6 +2358,7 @@ fn fmt_bps(v: Option<u64>) -> String {
 
 const CSS: &str = r#"
 *{box-sizing:border-box}
+html{scrollbar-gutter:stable}
 :root{--bg:#f4f6f9;--surface:#ffffff;--surface2:#edf1f7;--text:#16233a;
 --muted:#43536b;--border:#d3dce8;--accent:#0b5cad;--btn:#1d5fc4;--btn-text:#ffffff;
 --danger:#b42318;--danger-bg:#fef3f2;--ok:#05603a;--ok-bg:#ecfdf3;
@@ -2396,7 +2397,7 @@ border-radius:16px;padding:20px;margin:0 0 16px}
 .alert.danger{background:var(--danger-bg);color:var(--danger)}
 .alert.ok{background:var(--ok-bg);color:var(--ok)}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;
-min-height:44px;padding:10px 18px;border-radius:12px;border:1px solid var(--border);
+height:44px;padding:0 18px;border-radius:12px;border:1px solid var(--border);white-space:nowrap;
 background:var(--surface);color:var(--text);font-size:15px;font-weight:600;
 text-decoration:none;cursor:pointer;font-family:inherit}
 .btn.primary{background:var(--btn);border-color:var(--btn);color:var(--btn-text)}
@@ -2406,7 +2407,7 @@ text-decoration:none;cursor:pointer;font-family:inherit}
 summary:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
 label{display:block;font-weight:600;margin:14px 0 6px}
 input[type="text"],input[type="password"],input[type="number"],select{
-width:100%;min-height:44px;padding:10px 12px;border:1px solid var(--border);
+width:100%;height:44px;padding:0 12px;border:1px solid var(--border);
 border-radius:12px;background:var(--surface);color:var(--text);font-size:16px;
 font-family:inherit}
 input[readonly]{background:var(--surface2);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px}
@@ -2427,25 +2428,29 @@ border-radius:12px;color:var(--text);text-decoration:none;font-weight:550}
 .sidebar form{margin:0}
 .sidebar form .btn{margin-top:8px;width:100%}
 .theme-row{display:flex;gap:8px;padding:8px}
-.theme-row a{display:inline-flex;align-items:center;min-height:44px;padding:6px 12px;
+.theme-row a{display:inline-flex;flex:1;align-items:center;justify-content:center;height:44px;padding:0 12px;
 border:1px solid var(--border);border-radius:999px;text-decoration:none;color:var(--text);font-size:14px}
 .main{flex:1;min-width:0;padding:32px;max-width:1160px;margin:0 auto;width:100%}
 .page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:20px}
 .page-head p{color:var(--muted);margin:0}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin-bottom:16px}
 .stat .num{font-size:30px;font-weight:750;line-height:1.15;min-height:40px;display:flex;align-items:center;margin:0 0 6px}
+.stat{display:flex;flex-direction:column}
 .stat .cap{color:var(--muted);font-weight:600;font-size:14px}
+.stat .muted.small{margin-top:auto}
 .table-wrap{overflow-x:auto}
 table{width:100%;border-collapse:collapse;min-width:620px}
 th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--border);vertical-align:middle}
-th{color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:.4px}
+th{color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:.4px;
+white-space:nowrap;vertical-align:bottom}
 td.num,th.num{text-align:right}
 tr:last-child td{border-bottom:none}
 .row-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .row-actions form{margin:0}
 .row-actions .btn{margin-top:0}
-details.confirm summary{display:inline-flex;align-items:center;min-height:44px;
-padding:10px 18px;border-radius:12px;border:1px solid var(--danger);
+.row-actions .btn,.row-actions details.confirm summary,td .btn,td details.confirm summary{min-width:124px;justify-content:center}
+details.confirm summary{display:inline-flex;align-items:center;height:44px;
+padding:0 18px;white-space:nowrap;border-radius:12px;border:1px solid var(--danger);
 background:var(--danger-bg);color:var(--danger);font-weight:600;cursor:pointer;list-style:none}
 details.confirm summary::-webkit-details-marker{display:none}
 details.confirm .btn{margin-top:8px}
@@ -2467,6 +2472,10 @@ border-bottom:none;padding:6px 2px;text-align:right;word-break:break-word}
 td::before{content:attr(data-label);color:var(--muted);font-weight:650;
 text-align:left;flex:none}
 td.num{text-align:right}
+td:has(code){flex-direction:column;align-items:stretch;text-align:left;gap:4px}
+td code{word-break:break-all;text-align:left}
+td:has(form):not(:has(.row-actions)){flex-direction:column;align-items:stretch;text-align:left;gap:4px}
+td:has(form):not(:has(.row-actions)) form{width:100%}
 .row-actions{justify-content:flex-end}
 .shell{flex-direction:column}
 .sidebar{width:auto;height:auto;border-right:none;border-bottom:1px solid var(--border);
@@ -2480,10 +2489,16 @@ padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
 padding:8px 0;font-size:11px;line-height:1.25;min-height:52px;
 white-space:nowrap;border-radius:10px}
 .nav .nav-full{display:none}
-.nav .nav-short{display:inline}
+.nav .nav-short{display:inline;white-space:nowrap}
 .sidebar form .btn{width:auto;margin-top:0}
 .sidebar .logout-row{display:flex;justify-content:flex-end;margin-top:-40px}
 .main{padding:20px 16px 88px}
+.page-head{flex-direction:column;align-items:stretch}
+.page-head .btn{width:100%}
+.grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+.stat .badge{white-space:normal;text-align:center}
+.stat .num{font-size:26px;min-height:34px}
+.stat .cap{font-size:13px}
 h1{font-size:24px}
 .card{padding:16px}
 }
@@ -2523,10 +2538,10 @@ const NAV: [(&str, &str, &str, &str); 7] = [
     ("overview", "/overview", "Tổng quan", "Chính"),
     ("tunnels", "/tunnels", "Tunnel", "Tunnel"),
     ("tokens", "/tokens", "Token", "Token"),
-    ("domains", "/domains", "Tên miền", "Domain"),
+    ("domains", "/domains", "Tên miền", "Miền"),
     ("quota", "/quota", "Quota", "Quota"),
-    ("abuse", "/abuse", "Chống lạm dụng", "Lạm dụng"),
-    ("logs", "/logs", "Nhật ký", "Nhật ký"),
+    ("abuse", "/abuse", "Chống lạm dụng", "Lạm"),
+    ("logs", "/logs", "Nhật ký", "Nhật"),
 ];
 
 fn layout(
@@ -3407,7 +3422,7 @@ fn domains_page(
             };
             rows.push_str(&format!(
                 "<tr><td data-label=\"Tên miền\"><span><strong>{}</strong><br>\
-                 <span class=\"muted small\">token {}</span></span></td>\
+                 <span class=\"muted small\" style=\"white-space:nowrap\">token {}</span></span></td>\
                  <td data-label=\"Trạng thái\">{}<br><span class=\"muted small\">{}</span>{}</td>\
                  <td data-label=\"Bản ghi xác minh\">{}</td>\
                  <td data-label=\"Chứng chỉ\">{}</td>\

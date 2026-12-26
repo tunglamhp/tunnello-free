@@ -8,8 +8,10 @@ Cập nhật đợt phát hành lab (2026-12-26): 379 test tự động của wo
 bản lab, quét OSV 177 package ngoài workspace 0 advisory tại thời điểm
 đóng gói (rusqlite 0.41 vá CVE-2026-119375, bỏ rustls-pemfile
 unmaintained), ACME cấp wildcard qua Pebble lab local. MSRV Rust 1.89. Wave 5 trước đó: 313 test đạt 3 lần
-chạy liên tiếp. Tài liệu này là nơi đối chiếu cho README tiếng
-Việt/tiếng Anh; tuyên bố nào không có dòng ở đây thì không được đưa
+chạy liên tiếp. Cập nhật Phase 3 Lane C (2026-12-26): tài liệu người thường vi/en
+(getting-started/faq/security-plain) + README gọn; số liệu giữ nguyên
+bằng chứng đợt lab, không thêm tuyên bố mới. Tài liệu này là nơi đối
+chiếu cho README + docs người thường tiếng Việt/tiếng Anh; tuyên bố nào không có dòng ở đây thì không được đưa
 vào nội dung công khai.
 
 | Tuyên bố | Bằng chứng | Trạng thái |
@@ -37,9 +39,15 @@ vào nội dung công khai.
 | RBAC 4 vai viewer/operator/admin/owner kiểm phía máy chủ mọi route, operator chỉ sửa token mình tạo (IDOR 403 đồng nhất), audit actor+vai, schema v5 migration backup/rollback, đổi vai/khoá/đặt lại mật khẩu qua dashboard hoặc CLI thu hồi phiên ở yêu cầu kế tiếp | Wave 6 Track B (ma trận route×vai + leo thang/IDOR test) + QC pentest 85 kiểm tra + test hồi quy CLI-demote đóng cổng | Đã chứng minh nội bộ/staging; biểu mẫu vẫn hiện cho vai thấp (máy chủ chặn 403), chưa nghiệm thu mắt người dùng/thiết bị thật |
 | SSO OIDC authorization-code+PKCE một IdP, allowlist sub bắt buộc, chỉ RS256/ES256, chống alg=none/HS256-confusion/state-nonce replay; MFA TOTP owner chống replay bền qua restart; đăng xuất mọi phiên | Wave 6 Track C (mock IdP ES256) + QC pentest mock HTTPS RS256 thật | Đã chứng minh với mock đúng chuẩn; **chưa thử IdP thật**, SSO chỉ ánh xạ owner, MFA chỉ owner, không recovery code |
 | HA hai broker chung kho SQLite: slug lease fencing chống split-brain, quota tháng/trần phiên token chính xác chéo broker, client fallback endpoint, failover loopback ~2,6–3,8s timing nhanh / ~9–10s mặc định, store restore từ snapshot | Wave 6 Track A chaos test SIGKILL + QC pentest hai broker thật | Đã chứng minh loopback cùng máy; không consensus, chưa hai máy thật/WSS Internet/shared storage/phân vùng kho, bucket băng thông theo tiến trình |
-| Ngân sách binary: broker stripped 4.374.744 B ≤ 6 MiB, client 1.959.872 B ≤ 3 MiB, acme 2.863.048 B (profile release fat LTO + opt-level s) | Đo đợt lab trên host, strip bản sao; acme cắt reqwest/platform-verifier giảm ~18,6% so trước cắt | Đã chứng minh; hiệu năng kèm số bench loopback trước/sau profile trong báo cáo Wave 6 |
+| Ngân sách binary: broker stripped 4.374.744 B ≤ 6 MiB, client 2.228.704 B ≤ 3 MiB (Phase 3 connect/doctor, +13,7% so lab.1), acme 2.863.048 B (profile release fat LTO + opt-level s) | Đo đợt lab trên host, strip bản sao; acme cắt reqwest/platform-verifier giảm ~18,6% so trước cắt | Đã chứng minh; hiệu năng kèm số bench loopback trước/sau profile trong báo cáo Wave 6 |
 | Billing, cổng tự phục vụ khách, tiếp nhận báo cáo công khai, CMS website, nhãn hiệu, pháp lý/kế toán, dashboard TLS thật, nghiệm thu UI thiết bị thật, chứng chỉ/TLS SNI tên miền riêng, resolver DNSSEC, re-verify tự động, cổng tự phục vụ, tích hợp QUIC, IdP thật, HA hai máy thật | Wave 3/4/5/6 BLOCK | Chưa xong — không tuyên bố đã có |
 | Cấm dùng: tuyên bố băng thông vô hạn, miễn phí vĩnh viễn, tốc độ Internet, sẵn sàng cho production, nhắc tên hãng/nguồn khác để so sánh | — | Không dùng trong nội dung công khai |
+
+| Bản lab `v0.1.0-lab.1` trên GitHub prerelease: tarball 4.724.487 B, sha256 `38cde337408ebe4e5946919c3fa693fd9ce323f0c068d277b81cf78d6479bb3c`, kèm `SHA256SUMS`/`install.sh`/`uninstall.sh`/SBOM CycloneDX+SPDX, `sha256sum -c` 3/3 OK, digest asset khớp local | Báo cáo đợt lab `release-lab/00-report.md`, PR #9 merged | Lab/preview unsigned — không gọi là phát hành chính thức; cài từ release trên VPS/Internet thật chưa kiểm chứng đầu-cuối |
+| "Bắt đầu 5 phút" + "kết nối hai bước" trong getting-started | Thiết kế tài liệu Phase 3; playbook loopback + CLI token/client đã có test | Mục tiêu thiết kế cho đường loopback, **chưa đo với người dùng thật** — không tuyên bố mọi người xong trong 5 phút; đường VPS lâu hơn (DNS/chứng chỉ) |
+| Tài liệu người thường vi/en parity: getting-started, faq, security-plain (cùng cấu trúc/mục, liên kết chéo) | Phase 3 Lane C, đếm mục/heading hai bản khớp | Đã có trong repo và trong tarball từ lab.2 (`scripts/package.sh` manifest + test-packaging check 1 khoá 6 file) |
+| FAQ lỗi thường gặp (401/`slug_unavailable`/404/429/checksum/doctor WARN/dashboard loopback) | Hành vi đã có test/pentest Wave 1–6 + đợt lab; doctor không in slug/token/hostname (observability) | Mô tả hành vi hiện tại; không hứa thời gian hỗ trợ/SLA |
+| Phase 3 usability: connect 2 chạm (mã/link + xác nhận, lần sau 1 lệnh), doctor tự sửa có xác nhận/rollback, dashboard 7 màn sửa 12/12 lệch (28 ảnh Chromium DEMO), docs người thường vi/en | QC độc lập đóng cổng 2026-12-26: 394 test ×3, clippy/fmt sạch, packaging 13/13, pentest connect-code 14 mã giả/hết hạn/private/metadata từ chối hết + doctor rollback nguyên bytes | Lab/preview unsigned; chưa mắt người dùng thật/WebKitGTK/điện thoại/WSS Internet; mã kết nối là bearer-equivalent chưa ký số, hết hạn mã không thu hồi token |
 
 ## Quy định dùng logo
 
