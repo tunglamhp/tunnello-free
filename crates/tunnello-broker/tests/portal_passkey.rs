@@ -1016,3 +1016,82 @@ async fn ceremony_does_not_survive_broker_restart() {
     let _ = std::fs::remove_file(&fx.key_file);
     fx.broker.shutdown().await;
 }
+
+#[tokio::test]
+async fn lab8_pentest_revoke_unconfigured_cross_tenant_and_replay() {
+    // QC lab.8 pentest: the unconfigured-RP revoke path must keep
+    // every other gate — tenant isolation, CSRF, and one-shot
+    // semantics (replaying a successful revoke finds nothing).
+    let fx = start("revoke-pentest-1", true).await;
+    register_user(&fx, "victim8").await;
+    let (cookie, csrf) = login_full(&fx, "victim8").await;
+    let (cookie, csrf, secret, _codes) = enroll_totp(&fx, &cookie, &csrf).await;
+    let va = VirtualAuthenticator::new(29);
+    let (_cookie, _csrf) = enroll_passkey(&fx, &cookie, &csrf, &va).await;
+    let store = fx.store.clone();
+    fx.broker.shutdown().await;
+
+    let fx = start_with_store("revoke-pentest-2", false, Some(store)).await;
+    let cred_id = b64(&va.cred_id);
+    // Attacker: own account, own TOTP, fresh step-up, correct own
+    // password — but the credential belongs to another tenant.
+    register_user(&fx, "attacker8").await;
+    let (acookie, acsrf) = login_full(&fx, "attacker8").await;
+    let (acookie, acsrf, _s, _c) = enroll_totp(&fx, &acookie, &acsrf).await;
+    let cross = post(
+        &fx,
+        "/portal/passkey/revoke",
+        &acookie,
+        &acsrf,
+        &[("password", PORTAL_PASSWORD), ("credential_id", &cred_id)],
+    )
+    .await;
+    assert_eq!(cross.status, 404, "cross-tenant revoke: {}", cross.body);
+    // Victim credential untouched.
+    let code = totp_code(
+        &base32_decode(&secret),
+        ((now_unix_secs() + 30) / 30) as u64,
+    );
+    let (cookie, _csrf) = login_with_code(&fx, "victim8", &code).await;
+    let security = get(&fx, "/portal/security", &cookie).await;
+    assert!(security.body.contains("Virtual Key"), "{}", security.body);
+    let csrf = csrf_from(&security.body);
+    // Wrong CSRF cannot revoke even with the right password.
+    let bad_csrf = post(
+        &fx,
+        "/portal/passkey/revoke",
+        &cookie,
+        "bogus-csrf-token",
+        &[("password", PORTAL_PASSWORD), ("credential_id", &cred_id)],
+    )
+    .await;
+    assert_eq!(bad_csrf.status, 403, "bad csrf revoke: {}", bad_csrf.body);
+    // Legit revoke, then replay with the rotated session: 404.
+    let revoke = post(
+        &fx,
+        "/portal/passkey/revoke",
+        &cookie,
+        &csrf,
+        &[("password", PORTAL_PASSWORD), ("credential_id", &cred_id)],
+    )
+    .await;
+    assert_eq!(revoke.status, 200, "revoke: {}", revoke.body);
+    let rotated = format!(
+        "tunnello_portal={}",
+        revoke.cookie("tunnello_portal").expect("rotated session")
+    );
+    let security = get(&fx, "/portal/security", &rotated).await;
+    assert_eq!(security.status, 200);
+    assert!(!security.body.contains("Virtual Key"), "{}", security.body);
+    let replay = post(
+        &fx,
+        "/portal/passkey/revoke",
+        &rotated,
+        &csrf_from(&security.body),
+        &[("password", PORTAL_PASSWORD), ("credential_id", &cred_id)],
+    )
+    .await;
+    assert_eq!(replay.status, 404, "revoke replay: {}", replay.body);
+    let _ = std::fs::remove_file(&fx.key_file);
+    fx.broker.shutdown().await;
+}
