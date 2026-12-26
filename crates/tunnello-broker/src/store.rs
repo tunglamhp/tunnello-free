@@ -29,14 +29,15 @@ use crate::abuse::{
 };
 use crate::domain::{
     check_acme_challenge, check_ownership, generate_challenge, new_acme_challenge,
-    validate_custom_domain, AcmeChallenge, AcmeChallengeType, AcmeHttpFetcher, CertStatus,
-    CustomDomain, DnsResolver, DomainStatus, VerificationMethod, DOMAIN_REVOKE_FREEZE_SECS,
-    MAX_DOMAINS_PER_TOKEN, MOCK_CERT_TTL_SECS, PENDING_CLAIM_TTL_SECS,
+    reverify_delay_secs, validate_custom_domain, AcmeChallenge, AcmeChallengeType, AcmeHttpFetcher,
+    CertStatus, CustomDomain, DnsResolver, DnssecStatus, DomainStatus, VerificationMethod,
+    DOMAIN_REVOKE_FREEZE_SECS, MAX_DOMAINS_PER_TOKEN, MOCK_CERT_TTL_SECS, PENDING_CLAIM_TTL_SECS,
+    REVERIFY_BATCH, REVERIFY_GRACE_SECS, REVERIFY_LEASE_SECS,
 };
 use crate::{now_unix_secs, validate_fixed_slug_policy, BrokerError, FrozenSlug, TokenRecord};
 
 /// Current schema version this build migrates to.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Default audit-log retention: entries older than this many days are
 /// pruned (broker startup + daily while running, or `audit prune`).
@@ -178,12 +179,59 @@ ALTER TABLE audit_log ADD COLUMN actor_role TEXT;
 ALTER TABLE tokens ADD COLUMN created_by TEXT;
 ";
 
+/// Lab.5 customer portal: self-service customers, strictly separate
+/// from dashboard RBAC users. Each customer owns exactly one hosted
+/// account (the tenant/isolation unit above tokens); portal sessions
+/// resolve to that account server-side and every portal query is
+/// scoped by it, so a customer can never name another tenant's
+/// token/domain/quota into existence. Passwords are Argon2id PHC
+/// hashes only. The pre-migration backup + rollback machinery covers
+/// v5→v6 like every earlier step, and a v6 database opened by an
+/// older build is refused by the newer-schema check.
+const MIGRATION_V6: &str = "
+CREATE TABLE portal_customers (
+    username TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id),
+    disabled_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    session_generation INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX portal_customers_account ON portal_customers(account_id);
+";
+
+/// Lab.5: DNSSEC state + automatic re-verification schedule for
+/// custom domains. Existing verified rows get a first re-check one
+/// interval after their last known check (backfilled below), so an
+/// upgrade never leaves a verified domain un-rechecked forever and
+/// never freezes one merely for being old. The pre-migration
+/// backup + rollback machinery covers v6→v7 like every earlier
+/// step, and a v7 database opened by an older build is refused by
+/// the newer-schema check.
+const MIGRATION_V7: &str = "
+ALTER TABLE custom_domains ADD COLUMN dnssec_status TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE custom_domains ADD COLUMN next_reverify_at INTEGER;
+ALTER TABLE custom_domains ADD COLUMN reverify_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE custom_domains ADD COLUMN grace_until INTEGER;
+ALTER TABLE custom_domains ADD COLUMN routing_frozen_at INTEGER;
+ALTER TABLE custom_domains ADD COLUMN reverify_lease_until INTEGER;
+ALTER TABLE custom_domains ADD COLUMN reverify_lease_owner TEXT;
+UPDATE custom_domains
+   SET next_reverify_at = COALESCE(last_checked_at, verified_at, updated_at) + 86400
+ WHERE status = 'verified' AND revoked_at IS NULL;
+CREATE INDEX custom_domains_reverify
+    ON custom_domains(status, next_reverify_at);
+";
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
     (5, MIGRATION_V5),
+    (6, MIGRATION_V6),
+    (7, MIGRATION_V7),
 ];
 
 /// Hard cap on simultaneously open abuse reports. Intake in this
@@ -304,6 +352,26 @@ pub struct DashboardUser {
     /// refused once it moves, so a CLI change (separate process)
     /// revokes live sessions on the next request, on every broker
     /// sharing this store (Wave 6 QC F-CLI-DEMOTE).
+    #[serde(skip_serializing)]
+    pub session_generation: i64,
+}
+
+/// One self-service portal customer (lab.5). Deliberately NOT a
+/// dashboard user: no role, no admin route access; the linked
+/// `account_id` is the tenant boundary for every portal action.
+/// `password_hash` is an Argon2id PHC string, skipped in JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PortalCustomer {
+    pub username: String,
+    #[serde(skip_serializing)]
+    pub password_hash: String,
+    pub account_id: String,
+    pub disabled_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Bumped on disable/password change; portal sessions minted
+    /// under an older generation are refused on the next request
+    /// (same revocation shape as dashboard users).
     #[serde(skip_serializing)]
     pub session_generation: i64,
 }
@@ -1727,6 +1795,240 @@ impl TokenStore {
         Ok(changed > 0)
     }
 
+    // -- Portal customers (lab.5, schema v6) -------------------------
+    //
+    // Self-service customers, separate from dashboard RBAC users.
+    // Registration creates the customer and its hosted account (the
+    // tenant boundary) in ONE transaction: a duplicate username
+    // creates neither row and returns `Ok(None)`, so the portal can
+    // answer duplicates and fresh signups identically
+    // (anti-enumeration) without leaking which happened. The account
+    // label is `portal:<username>` — the `portal:` prefix can never
+    // collide with a dashboard username in `created_by`/audit, and
+    // the case-insensitive label index makes the pair atomic.
+
+    fn validate_portal_customer(username: &str, password_hash: &str) -> Result<(), BrokerError> {
+        if !crate::rbac::valid_username(username) || username == crate::rbac::BOOTSTRAP_OWNER {
+            return Err(BrokerError::Store(format!(
+                "portal username must be 3..=32 chars of [a-z0-9._-] and not {:?}",
+                crate::rbac::BOOTSTRAP_OWNER
+            )));
+        }
+        if !password_hash.starts_with("$argon2") {
+            return Err(BrokerError::Store(
+                "portal customer password must be an Argon2id PHC hash".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Register a portal customer + its account atomically.
+    /// `Ok(None)` = username already taken (nothing was created);
+    /// the caller must not reveal that distinction to the client.
+    pub fn create_portal_customer(
+        &self,
+        username: &str,
+        password_hash: &str,
+        monthly_bytes: Option<u64>,
+        max_sessions: Option<u32>,
+    ) -> Result<Option<PortalCustomer>, BrokerError> {
+        Self::validate_portal_customer(username, password_hash)?;
+        if max_sessions == Some(0) {
+            return Err(BrokerError::Store(
+                "portal account max_sessions must be > 0 when set".into(),
+            ));
+        }
+        let now = now_unix_secs();
+        let customer = PortalCustomer {
+            username: username.to_string(),
+            password_hash: password_hash.to_string(),
+            account_id: format!("acct-{}", generate_slug()),
+            disabled_at: None,
+            created_at: now,
+            updated_at: now,
+            session_generation: 1,
+        };
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(store_err)?;
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM portal_customers WHERE username=?1)",
+                    params![username],
+                    |r| r.get(0),
+                )
+                .map_err(store_err)?;
+            if exists {
+                return Ok(None);
+            }
+            match tx.execute(
+                "INSERT INTO accounts(id, label, status, monthly_bytes, max_sessions, \
+                 created_at, updated_at) VALUES(?1,?2,'active',?3,?4,?5,?5)",
+                params![
+                    customer.account_id,
+                    format!("portal:{username}"),
+                    monthly_bytes.map(|v| v as i64),
+                    max_sessions,
+                    now
+                ],
+            ) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("UNIQUE constraint failed") => {
+                    // Label race with an operator-created account of
+                    // the same portal: name: read exactly like a
+                    // duplicate signup (Ok(None), identical page) —
+                    // an error here would enumerate the label
+                    // (lab.5 pentest). Transaction rolls back on drop.
+                    return Ok(None);
+                }
+                Err(e) => return Err(store_err(e)),
+            }
+            tx.execute(
+                "INSERT INTO portal_customers(username, password_hash, account_id, \
+                 disabled_at, created_at, updated_at, session_generation) \
+                 VALUES(?1,?2,?3,NULL,?4,?4,1)",
+                params![username, password_hash, customer.account_id, now],
+            )
+            .map_err(store_err)?;
+            tx.commit().map_err(store_err)?;
+        }
+        // Audit carries no username/account identity (same rule as
+        // account_create): the event alone is the operator signal.
+        self.audit("portal_register", None, "via=portal")?;
+        Ok(Some(customer))
+    }
+
+    pub fn get_portal_customer(
+        &self,
+        username: &str,
+    ) -> Result<Option<PortalCustomer>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let customer = conn
+            .query_row(
+                "SELECT username, password_hash, account_id, disabled_at, \
+                 created_at, updated_at, session_generation \
+                 FROM portal_customers WHERE username=?1",
+                params![username],
+                row_to_portal_customer,
+            )
+            .optional()
+            .map_err(store_err)?;
+        Ok(customer)
+    }
+
+    /// Disable/enable a portal customer. Bumps the session
+    /// generation either way, so live portal sessions die on their
+    /// next request. Operator action (CLI/dashboard future); the
+    /// portal itself never calls this.
+    pub fn set_portal_customer_disabled(
+        &self,
+        username: &str,
+        disabled: bool,
+    ) -> Result<bool, BrokerError> {
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE portal_customers SET disabled_at=?1, updated_at=?2, \
+                 session_generation=session_generation+1 WHERE username=?3",
+                params![
+                    if disabled {
+                        Some(now_unix_secs())
+                    } else {
+                        None
+                    },
+                    now_unix_secs(),
+                    username
+                ],
+            )
+            .map_err(store_err)?
+        };
+        if changed > 0 {
+            self.audit(
+                if disabled {
+                    "portal_customer_disable"
+                } else {
+                    "portal_customer_enable"
+                },
+                None,
+                "via=store",
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    /// Tokens of exactly one account (the portal tenant scope).
+    /// Revoked rows only when `include_revoked` (portal history).
+    pub fn list_tokens_for_account(
+        &self,
+        account_id: &str,
+        include_revoked: bool,
+    ) -> Result<Vec<TokenRecord>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if include_revoked {
+            format!(
+                "SELECT {COLUMNS} FROM tokens t LEFT JOIN accounts a ON a.id = t.account_id \
+                 WHERE t.account_id = ?1 ORDER BY t.created_at, t.id"
+            )
+        } else {
+            format!(
+                "SELECT {COLUMNS} FROM tokens t LEFT JOIN accounts a ON a.id = t.account_id \
+                 WHERE t.account_id = ?1 AND t.revoked_at IS NULL \
+                 ORDER BY t.created_at, t.id"
+            )
+        };
+        let mut stmt = conn.prepare(&sql).map_err(store_err)?;
+        let rows = stmt
+            .query_map(params![account_id], row_to_record)
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    /// Active-token count of one account (portal creation cap).
+    pub fn count_active_tokens_for_account(&self, account_id: &str) -> Result<i64, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM tokens WHERE account_id=?1 AND revoked_at IS NULL",
+            params![account_id],
+            |r| r.get(0),
+        )
+        .map_err(store_err)
+    }
+
+    /// Custom domains whose owning token belongs to one account.
+    pub fn list_domains_for_account(
+        &self,
+        account_id: &str,
+        include_revoked: bool,
+    ) -> Result<Vec<CustomDomain>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        // DOMAIN_COLUMNS is unqualified; qualify via a subquery join
+        // shape that keeps column order for row_to_domain.
+        let sql = if include_revoked {
+            format!(
+                "SELECT {DOMAIN_COLUMNS} FROM custom_domains \
+                 WHERE token_id IN (SELECT id FROM tokens WHERE account_id=?1) \
+                 ORDER BY created_at DESC, domain"
+            )
+        } else {
+            format!(
+                "SELECT {DOMAIN_COLUMNS} FROM custom_domains \
+                 WHERE token_id IN (SELECT id FROM tokens WHERE account_id=?1) \
+                 AND revoked_at IS NULL ORDER BY created_at DESC, domain"
+            )
+        };
+        let mut stmt = conn.prepare(&sql).map_err(store_err)?;
+        let rows = stmt
+            .query_map(params![account_id], row_to_domain)
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
     /// Delete audit entries strictly older than `retention_days`
     /// relative to `now_unix`; returns how many rows were removed.
     /// Only `audit_log` is touched — tokens, usage and slug freezes
@@ -1865,15 +2167,49 @@ impl TokenStore {
 // Custom domains (Wave 4 Track B)
 // ---------------------------------------------------------------------------
 
+/// Outcome counts of one automatic re-verification sweep. Counts
+/// only — no domain, token or challenge identity — so the report is
+/// safe to log and audit verbatim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ReverifyReport {
+    /// Domains claimed and checked this sweep.
+    pub checked: usize,
+    /// Proof still valid (grace/freeze cleared if present).
+    pub ok: usize,
+    /// Recovered from grace/freeze this sweep.
+    pub recovered: usize,
+    /// Proof lost, grace period started (routing still open).
+    pub grace_started: usize,
+    /// Routing frozen this sweep (grace expired or bogus).
+    pub frozen: usize,
+    /// Bogus DNSSEC answers (fail-closed, frozen immediately).
+    pub bogus: usize,
+    /// Transient resolver failures (timeout/server): proof state
+    /// unknown, retry scheduled with backoff, no grace started.
+    pub transient: usize,
+    /// Results discarded because the domain changed mid-check
+    /// (revoke / re-register / manual verify / lease takeover).
+    pub skipped_race: usize,
+}
+
+impl ReverifyReport {
+    /// Anything an operator should be alerted about.
+    pub fn alerts(&self) -> usize {
+        self.grace_started + self.frozen + self.bogus
+    }
+}
+
 const DOMAIN_COLUMNS: &str = "domain, token_id, status, method, challenge, verified_at, \
     last_checked_at, last_error, cert_status, cert_challenge_type, cert_not_after, \
-    created_at, updated_at, revoked_at";
+    created_at, updated_at, revoked_at, dnssec_status, next_reverify_at, \
+    reverify_failures, grace_until, routing_frozen_at";
 
 fn row_to_domain(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustomDomain> {
     let status_raw: String = row.get(2)?;
     let method_raw: String = row.get(3)?;
     let cert_raw: String = row.get(8)?;
     let cert_type_raw: Option<String> = row.get(9)?;
+    let dnssec_raw: String = row.get(14)?;
     Ok(CustomDomain {
         domain: row.get(0)?,
         token_id: row.get(1)?,
@@ -1891,6 +2227,13 @@ fn row_to_domain(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustomDomain> {
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
         revoked_at: row.get(13)?,
+        // Unknown stored values fail closed to Unknown, never to
+        // Authenticated.
+        dnssec_status: DnssecStatus::parse(&dnssec_raw).unwrap_or(DnssecStatus::Unknown),
+        next_reverify_at: row.get(15)?,
+        reverify_failures: row.get(16)?,
+        grace_until: row.get(17)?,
+        routing_frozen_at: row.get(18)?,
     })
 }
 
@@ -2042,6 +2385,9 @@ impl TokenStore {
             tx.execute(
                 "UPDATE custom_domains SET token_id=?1, status='pending', method=?2, \
                  challenge=?3, verified_at=NULL, last_checked_at=NULL, last_error=NULL, \
+                 dnssec_status='unknown', next_reverify_at=NULL, reverify_failures=0, \
+                 grace_until=NULL, routing_frozen_at=NULL, \
+                 reverify_lease_until=NULL, reverify_lease_owner=NULL, \
                  cert_status='none', cert_challenge_type=NULL, cert_not_after=NULL, \
                  acme_token=NULL, acme_key_authorization=NULL, acme_txt_value=NULL, \
                  acme_expires_at=NULL, created_at=?4, updated_at=?4, revoked_at=NULL \
@@ -2125,14 +2471,17 @@ impl TokenStore {
         Ok(rows)
     }
 
-    /// Verified, non-revoked `(domain, token_id)` pairs for the
-    /// broker routing cache.
+    /// Verified, non-revoked, non-frozen `(domain, token_id)` pairs
+    /// for the broker routing cache. A domain frozen by
+    /// re-verification (grace expired / bogus) keeps its claim but
+    /// routes nothing until a fresh proof succeeds.
     pub fn list_verified_domains(&self) -> Result<Vec<(String, String)>, BrokerError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
                 "SELECT domain, token_id FROM custom_domains \
-                 WHERE status='verified' AND revoked_at IS NULL ORDER BY domain",
+                 WHERE status='verified' AND revoked_at IS NULL \
+                 AND routing_frozen_at IS NULL ORDER BY domain",
             )
             .map_err(store_err)?;
         let rows = stmt
@@ -2173,13 +2522,18 @@ impl TokenStore {
         Ok(rows)
     }
 
-    /// Run the ownership check for a domain owned by `token_id`.
-    /// The DNS lookup happens without the DB lock held; the result is
-    /// applied with a guard on `(domain, token_id, challenge)` so a
-    /// concurrent revoke/re-register cannot be overwritten by a stale
-    /// check. Re-checking a verified domain whose proof disappeared
-    /// demotes it to `failed` and closes routing (keep the DNS
-    /// record published).
+    /// Run the ownership check for a domain owned by `token_id`
+    /// (manual verify / operator re-check). The DNS lookup happens
+    /// without the DB lock held; the result is applied with a guard
+    /// on `(domain, token_id, challenge)` so a concurrent
+    /// revoke/re-register cannot be overwritten by a stale check,
+    /// and any re-verification lease is cleared so a stale worker
+    /// cannot overwrite the manual result either. Manual re-check
+    /// is authoritative and immediate: proof gone demotes to
+    /// `failed` at once (the grace period belongs to the automatic
+    /// schedule, not to an operator pressing re-check). Success
+    /// clears grace/freeze/failures and schedules the next
+    /// automatic re-verification. A bogus answer fails closed.
     pub fn verify_domain(
         &self,
         token_id: &str,
@@ -2203,15 +2557,31 @@ impl TokenStore {
         }
         let outcome = check_ownership(resolver, &row, base_domain);
         let now = now_unix_secs();
-        let (status, verified_at, last_error) = match &outcome {
-            Ok(()) => (DomainStatus::Verified, Some(now), None),
-            Err(code) => (DomainStatus::Failed, None, Some(code.to_string())),
+        let (status, verified_at, last_error, dnssec, next_reverify) = match &outcome {
+            Ok(dnssec) => (
+                DomainStatus::Verified,
+                Some(now),
+                None,
+                Some(*dnssec),
+                Some(now + reverify_delay_secs(&domain, 0)),
+            ),
+            Err(failure) => (
+                DomainStatus::Failed,
+                None,
+                Some(failure.code.to_string()),
+                failure.dnssec,
+                None,
+            ),
         };
         let changed = {
             let conn = self.conn.lock().unwrap();
             conn.execute(
                 "UPDATE custom_domains SET status=?1, verified_at=?2, \
-                 last_checked_at=?3, last_error=?4, updated_at=?3 \
+                 last_checked_at=?3, last_error=?4, updated_at=?3, \
+                 dnssec_status=COALESCE(?8, dnssec_status), \
+                 next_reverify_at=?9, reverify_failures=0, \
+                 grace_until=NULL, routing_frozen_at=NULL, \
+                 reverify_lease_until=NULL, reverify_lease_owner=NULL \
                  WHERE domain=?5 AND token_id=?6 AND challenge=?7 AND revoked_at IS NULL",
                 params![
                     status.as_str(),
@@ -2220,7 +2590,9 @@ impl TokenStore {
                     last_error,
                     domain,
                     token_id,
-                    row.challenge
+                    row.challenge,
+                    dnssec.map(|d| d.as_str()),
+                    next_reverify
                 ],
             )
             .map_err(store_err)?
@@ -2237,10 +2609,321 @@ impl TokenStore {
                 "domain_verify_fail"
             },
             Some(token_id),
-            &format!("method={} status={}", row.method.as_str(), status.as_str()),
+            &format!(
+                "method={} status={} dnssec={} code={}",
+                row.method.as_str(),
+                status.as_str(),
+                dnssec.map(|d| d.as_str()).unwrap_or("unknown"),
+                last_error.as_deref().unwrap_or("none")
+            ),
         )?;
         self.get_domain(&domain)?
             .ok_or_else(|| BrokerError::Store("custom domain: vanished after verification".into()))
+    }
+
+    /// Automatic re-verification sweep at wall-clock now. See
+    /// [`Self::reverify_due_domains_at`].
+    pub fn reverify_due_domains(
+        &self,
+        base_domain: &str,
+        resolver: &dyn DnsResolver,
+        worker_id: &str,
+    ) -> Result<ReverifyReport, BrokerError> {
+        self.reverify_due_domains_at(
+            now_unix_secs(),
+            base_domain,
+            resolver,
+            worker_id,
+            REVERIFY_BATCH,
+        )
+    }
+
+    /// Claim and re-check every verified domain whose schedule is
+    /// due at `now` (explicit clock for tests and operator runs).
+    ///
+    /// Race/takeover rules:
+    /// - Claiming is one `BEGIN IMMEDIATE` transaction stamping a
+    ///   lease (`worker_id` + expiry) on due rows; a second worker
+    ///   (peer broker, CLI) sees the live lease and skips the
+    ///   domain. A crashed worker's lease expires after
+    ///   [`REVERIFY_LEASE_SECS`] and the domain is retried.
+    /// - The DNS check runs with no DB lock held. Applying the
+    ///   result is guarded on `(domain, token_id, challenge,
+    ///   lease owner, status='verified', not revoked)`: a revoke,
+    ///   re-register (new challenge), manual verify (clears the
+    ///   lease) or lease takeover during the check makes the stale
+    ///   result a no-op counted in `skipped_race` — it can never
+    ///   resurrect routing for a previous owner.
+    /// - Status stays `verified` through grace and freeze, so the
+    ///   anti-takeover rule (another token can never register a
+    ///   verified domain) holds even while frozen.
+    ///
+    /// Outcomes: success clears grace/freeze/failures and
+    /// reschedules one interval out; proof loss (mismatch /
+    /// not-found) starts a [`REVERIFY_GRACE_SECS`] grace with
+    /// backoff retries, then freezes routing; bogus freezes
+    /// immediately (fail-closed); transient resolver failure only
+    /// backs off — it neither starts grace nor extends it, but a
+    /// grace that expires while the resolver is unreachable still
+    /// freezes (proof could not be re-established in time).
+    /// Every transition is audited with method/status/dnssec/code
+    /// only — never the domain or challenge.
+    pub fn reverify_due_domains_at(
+        &self,
+        now: i64,
+        base_domain: &str,
+        resolver: &dyn DnsResolver,
+        worker_id: &str,
+        limit: usize,
+    ) -> Result<ReverifyReport, BrokerError> {
+        if worker_id.trim().is_empty() {
+            return Err(BrokerError::Store(
+                "custom domain: re-verification worker id must not be empty".into(),
+            ));
+        }
+        let limit = limit.clamp(1, 256);
+        // Claim due rows under a lease, atomically.
+        let claimed: Vec<CustomDomain> = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(store_err)?;
+            let due: Vec<CustomDomain> = {
+                let mut stmt = tx
+                    .prepare(&format!(
+                        "SELECT {DOMAIN_COLUMNS} FROM custom_domains \
+                         WHERE status='verified' AND revoked_at IS NULL \
+                         AND next_reverify_at IS NOT NULL AND next_reverify_at <= ?1 \
+                         AND (reverify_lease_until IS NULL OR reverify_lease_until <= ?1) \
+                         ORDER BY next_reverify_at, domain LIMIT ?2"
+                    ))
+                    .map_err(store_err)?;
+                let rows = stmt
+                    .query_map(params![now, limit as i64], row_to_domain)
+                    .map_err(store_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(store_err)?;
+                rows
+            };
+            let mut claimed = Vec::new();
+            for row in due {
+                let changed = tx
+                    .execute(
+                        "UPDATE custom_domains \
+                         SET reverify_lease_owner=?1, reverify_lease_until=?2 \
+                         WHERE domain=?3 AND status='verified' AND revoked_at IS NULL \
+                         AND (reverify_lease_until IS NULL OR reverify_lease_until <= ?4)",
+                        params![worker_id, now + REVERIFY_LEASE_SECS, row.domain, now],
+                    )
+                    .map_err(store_err)?;
+                if changed == 1 {
+                    claimed.push(row);
+                }
+            }
+            tx.commit().map_err(store_err)?;
+            claimed
+        };
+
+        let mut report = ReverifyReport::default();
+        for row in &claimed {
+            report.checked += 1;
+            let outcome = check_ownership(resolver, row, base_domain);
+            // Compute the transition from the claimed snapshot; the
+            // guarded UPDATE below proves the row did not change
+            // underneath us before any of it lands.
+            let mut events: Vec<(&'static str, String)> = Vec::new();
+            let detail = |status: &str, dnssec: Option<DnssecStatus>, code: &str| {
+                format!(
+                    "method={} status={} dnssec={} code={}",
+                    row.method.as_str(),
+                    status,
+                    dnssec.map(|d| d.as_str()).unwrap_or("unknown"),
+                    code
+                )
+            };
+            let (verified_at, last_error, dnssec, failures, grace_until, frozen_at, next) =
+                match &outcome {
+                    Ok(dnssec) => {
+                        let recovered =
+                            row.grace_until.is_some() || row.routing_frozen_at.is_some();
+                        events.push((
+                            "domain_reverify_ok",
+                            format!(
+                                "{} recovered={}",
+                                detail("verified", Some(*dnssec), "none"),
+                                recovered
+                            ),
+                        ));
+                        (
+                            Some(now),
+                            None,
+                            Some(*dnssec),
+                            0,
+                            None,
+                            None,
+                            now + reverify_delay_secs(&row.domain, 0),
+                        )
+                    }
+                    Err(failure) => {
+                        let failures = row.reverify_failures + 1;
+                        let next = now + reverify_delay_secs(&row.domain, failures);
+                        if failure.is_bogus() {
+                            // Fail-closed: freeze now, no grace
+                            // routing on a bogus answer.
+                            events.push((
+                                "domain_reverify_bogus",
+                                detail("verified", failure.dnssec, failure.code),
+                            ));
+                            if row.routing_frozen_at.is_none() {
+                                events.push((
+                                    "domain_routing_frozen",
+                                    detail("frozen", failure.dnssec, failure.code),
+                                ));
+                            }
+                            (
+                                row.verified_at,
+                                Some(failure.code.to_string()),
+                                failure.dnssec,
+                                failures,
+                                row.grace_until.or(Some(now + REVERIFY_GRACE_SECS)),
+                                row.routing_frozen_at.or(Some(now)),
+                                next,
+                            )
+                        } else if failure.is_proof_loss() {
+                            let grace_until = row.grace_until.unwrap_or(now + REVERIFY_GRACE_SECS);
+                            let expired = row.grace_until.is_some() && now >= grace_until;
+                            if row.grace_until.is_none() {
+                                events.push((
+                                    "domain_reverify_grace",
+                                    detail("grace", failure.dnssec, failure.code),
+                                ));
+                            }
+                            let frozen_at = if expired {
+                                if row.routing_frozen_at.is_none() {
+                                    events.push((
+                                        "domain_routing_frozen",
+                                        detail("frozen", failure.dnssec, failure.code),
+                                    ));
+                                }
+                                row.routing_frozen_at.or(Some(now))
+                            } else {
+                                row.routing_frozen_at
+                            };
+                            (
+                                row.verified_at,
+                                Some(failure.code.to_string()),
+                                failure.dnssec,
+                                failures,
+                                Some(grace_until),
+                                frozen_at,
+                                next,
+                            )
+                        } else {
+                            // Transient: proof state unknown. No
+                            // grace started or extended; an already
+                            // expired grace still freezes.
+                            events.push((
+                                "domain_reverify_transient",
+                                detail("verified", failure.dnssec, failure.code),
+                            ));
+                            let expired = matches!(row.grace_until, Some(until) if now >= until);
+                            let frozen_at = if expired {
+                                if row.routing_frozen_at.is_none() {
+                                    events.push((
+                                        "domain_routing_frozen",
+                                        detail("frozen", failure.dnssec, failure.code),
+                                    ));
+                                }
+                                row.routing_frozen_at.or(Some(now))
+                            } else {
+                                row.routing_frozen_at
+                            };
+                            (
+                                row.verified_at,
+                                Some(failure.code.to_string()),
+                                failure.dnssec,
+                                failures,
+                                row.grace_until,
+                                frozen_at,
+                                next,
+                            )
+                        }
+                    }
+                };
+            // Apply + audit atomically, guarded against every race.
+            let applied = {
+                let mut conn = self.conn.lock().unwrap();
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(store_err)?;
+                let changed = tx
+                    .execute(
+                        "UPDATE custom_domains SET verified_at=?1, \
+                         last_checked_at=?2, last_error=?3, updated_at=?2, \
+                         dnssec_status=COALESCE(?4, dnssec_status), \
+                         next_reverify_at=?5, reverify_failures=?6, \
+                         grace_until=?7, routing_frozen_at=?8, \
+                         reverify_lease_until=NULL, reverify_lease_owner=NULL \
+                         WHERE domain=?9 AND token_id=?10 AND challenge=?11 \
+                         AND status='verified' AND revoked_at IS NULL \
+                         AND reverify_lease_owner=?12",
+                        params![
+                            verified_at,
+                            now,
+                            last_error,
+                            dnssec.map(|d| d.as_str()),
+                            next,
+                            failures,
+                            grace_until,
+                            frozen_at,
+                            row.domain,
+                            row.token_id,
+                            row.challenge,
+                            worker_id
+                        ],
+                    )
+                    .map_err(store_err)?;
+                if changed == 1 {
+                    for (event, detail) in &events {
+                        audit_conn(&tx, event, Some(&row.token_id), detail)?;
+                    }
+                }
+                tx.commit().map_err(store_err)?;
+                changed == 1
+            };
+            if !applied {
+                report.skipped_race += 1;
+                continue;
+            }
+            match &outcome {
+                Ok(_) => {
+                    report.ok += 1;
+                    if row.grace_until.is_some() || row.routing_frozen_at.is_some() {
+                        report.recovered += 1;
+                    }
+                }
+                Err(failure) if failure.is_bogus() => {
+                    report.bogus += 1;
+                    if row.routing_frozen_at.is_none() {
+                        report.frozen += 1;
+                    }
+                }
+                Err(failure) if failure.is_proof_loss() => {
+                    if row.grace_until.is_none() {
+                        report.grace_started += 1;
+                    } else if row.routing_frozen_at.is_none() && frozen_at.is_some() {
+                        report.frozen += 1;
+                    }
+                }
+                Err(_) => {
+                    report.transient += 1;
+                    if row.routing_frozen_at.is_none() && frozen_at.is_some() {
+                        report.frozen += 1;
+                    }
+                }
+            }
+        }
+        Ok(report)
     }
 
     /// Revoke a domain owned by `token_id`: routing closes (the row
@@ -2255,6 +2938,8 @@ impl TokenStore {
             let conn = self.conn.lock().unwrap();
             conn.execute(
                 "UPDATE custom_domains SET revoked_at=?1, updated_at=?1, \
+                 next_reverify_at=NULL, grace_until=NULL, \
+                 reverify_lease_until=NULL, reverify_lease_owner=NULL, \
                  cert_status='none', cert_challenge_type=NULL, cert_not_after=NULL, \
                  acme_token=NULL, acme_key_authorization=NULL, acme_txt_value=NULL, \
                  acme_expires_at=NULL \
@@ -2450,6 +3135,18 @@ fn row_to_dashboard_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<DashboardU
         updated_at: row.get(5)?,
         created_by: row.get(6)?,
         session_generation: row.get(7)?,
+    })
+}
+
+fn row_to_portal_customer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PortalCustomer> {
+    Ok(PortalCustomer {
+        username: row.get(0)?,
+        password_hash: row.get(1)?,
+        account_id: row.get(2)?,
+        disabled_at: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+        session_generation: row.get(6)?,
     })
 }
 

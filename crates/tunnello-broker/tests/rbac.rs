@@ -845,7 +845,10 @@ fn v4_database_migrates_to_v5_with_backup() {
     let db = dir.join("broker.db");
     write_v4_db(&db, "");
     let store = TokenStore::open(&db).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        tunnello_broker::SCHEMA_VERSION
+    );
     assert_eq!(
         store.list_tokens(false).unwrap().len(),
         1,

@@ -49,6 +49,8 @@ fn usage() -> &'static str {
      \x20 tunnello-broker domain verify --db <sqlite> --token <id> <domain>\n\
      \x20     [--base-domain <domain>] [--dns-server <ip:port>]\n\
      \x20 tunnello-broker domain remove --db <sqlite> --token <id> <domain>\n\
+     \x20 tunnello-broker domain reverify-due --db <sqlite>\n\
+     \x20     [--base-domain <domain>] [--dns-server <ip:port>] [--limit <n>] [--json]\n\
      \x20 tunnello-broker domain acme-begin --db <sqlite> --token <id> <domain> --mock\n\
      \x20     [--challenge http-01|dns-01]\n\
      \x20 tunnello-broker domain acme-complete --db <sqlite> --token <id> <domain> --mock\n\
@@ -77,10 +79,11 @@ fn usage() -> &'static str {
      \x20     [--http-bind <addr>] [--tcp-bind-ip <ip>] [--base-domain <domain>]\n\
      \x20     [--tls-cert <cert.pem> --tls-key <key.pem>] [--allow-plain-dev]\n\
      \x20     [--max-sessions <n>] [--slug-freeze-days <n>]\n\
-     \x20     [--audit-retention-days <n>]\n\
+     \x20     [--audit-retention-days <n>] [--no-domain-reverify]\n\
+     \x20     [--domain-reverify-tick-secs <n>]\n\
      \x20     [--admin-bind <addr> --admin-password-file <file>]\n\
      \x20     [--admin-tls-cert <cert.pem> --admin-tls-key <key.pem>]\n\
-     \x20     [--admin-secure-cookie] [--admin-demo-label] [--blocked-slug-file <file>]\n\
+     \x20     [--admin-secure-cookie] [--admin-demo-label] [--portal] [--blocked-slug-file <file>]\n\
      \x20     [--allowed-slug-file <file>] [--broker-id <id>]\n\
      \x20     [--ha-heartbeat-secs <n>] [--ha-stale-secs <n>] [--ha-lease-ttl-secs <n>]\n\
      \x20     [--admin-totp-file <file> [--admin-totp-key-file <file>]]\n\
@@ -111,6 +114,12 @@ fn usage() -> &'static str {
      600). With --admin-bind, serve also runs the embedded dashboard and\n\
      /metrics /healthz /readyz on that listener; a plain-HTTP dashboard\n\
      may only bind loopback, a non-loopback bind needs --admin-tls-*.\n\
+     \n\
+     Customer portal (lab.5 staging, docs/portal.md): --portal (with\n\
+     --admin-bind/--admin-password-file and --db) enables /portal on\n\
+     the dashboard listener: customer signup/login, own scoped\n\
+     tokens, quota, custom domains, abuse reports. Separate from\n\
+     admin RBAC; off by default; no payment/email verification.\n\
      \n\
      Dashboard SSO/MFA (basic core tier, docs/sso.md): --admin-oidc-*\n\
      enables one OpenID Provider (authorization-code + PKCE, maps to\n\
@@ -149,9 +158,13 @@ fn usage() -> &'static str {
      \n\
      Custom domains route only after DNS ownership proof (TXT or CNAME\n\
      at _tunnello-verify.<domain>) and only to the owning token's HTTP\n\
-     sessions. Pass the same --base-domain as serve. ACME for custom\n\
-     domains is mock-only in this build (--mock required, no real\n\
-     certificate).\n\
+     sessions. Pass the same --base-domain as serve. Verified domains\n\
+     are re-verified automatically (DNSSEC-aware: authenticated/\n\
+     insecure/bogus, bogus fails closed); proof loss starts a grace\n\
+     period, then routing freezes. `domain reverify-due` runs one\n\
+     sweep by hand; serve does it on a tick unless\n\
+     --no-domain-reverify. ACME for custom domains is mock-only in\n\
+     this build (--mock required, no real certificate).\n\
      \n\
      The raw token is printed once by `token create`/`token rotate`; only\n\
      its SHA-256 hash is stored. Plain WebSocket on a non-loopback bind\n\
@@ -179,8 +192,10 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                     | "include-revoked"
                     | "admin-secure-cookie"
                     | "admin-demo-label"
+                    | "portal"
                     | "open"
                     | "force"
+                    | "no-domain-reverify"
                     | "mock"
             ) {
                 flags.push((flag.to_string(), None));
@@ -1068,6 +1083,20 @@ fn print_domain(row: &tunnello_broker::CustomDomain, base_domain: &str) {
     if let Some(err) = &row.last_error {
         println!("  last_error={err}");
     }
+    println!(
+        "  dnssec={} next_reverify_at={} reverify_failures={} grace_until={} routing_frozen_at={}",
+        row.dnssec_status.as_str(),
+        row.next_reverify_at
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        row.reverify_failures,
+        row.grace_until
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        row.routing_frozen_at
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
 }
 
 fn domain_cmd(sub: &str, args: &Args) -> Result<(), String> {
@@ -1168,6 +1197,64 @@ fn domain_cmd(sub: &str, args: &Args) -> Result<(), String> {
                 ))
             }
         }
+        "reverify-due" => {
+            // One automatic-schedule sweep by hand (cron/operator).
+            // Counts only on stdout; alerts also warn on stderr.
+            // The worker id is unique to this process so a running
+            // broker sweeping at the same moment skips claimed
+            // domains instead of double-checking them.
+            let store = args.db()?;
+            let resolver = domain_resolver(args)?;
+            let limit = match args.get("limit") {
+                Some(v) => v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --limit {v:?}: {e}"))?,
+                None => tunnello_broker::REVERIFY_BATCH,
+            };
+            let worker = format!(
+                "cli-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let report = store
+                .reverify_due_domains_at(
+                    tunnello_broker::now_unix_secs(),
+                    &base_domain,
+                    resolver.as_ref(),
+                    &worker,
+                    limit,
+                )
+                .map_err(|e| e.to_string())?;
+            if args.has("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "checked={} ok={} recovered={} grace_started={} frozen={} bogus={} transient={} skipped_race={}",
+                    report.checked,
+                    report.ok,
+                    report.recovered,
+                    report.grace_started,
+                    report.frozen,
+                    report.bogus,
+                    report.transient,
+                    report.skipped_race
+                );
+            }
+            if report.alerts() > 0 {
+                eprintln!(
+                    "tunnello-broker: WARNING custom-domain re-verification alerts: \
+                     {} grace started, {} routing frozen, {} bogus",
+                    report.grace_started, report.frozen, report.bogus
+                );
+            }
+            Ok(())
+        }
         "acme-begin" | "acme-complete" => {
             // Mock issuer only in this build. The explicit --mock flag
             // is the operator acknowledging no real certificate and
@@ -1234,7 +1321,7 @@ fn domain_cmd(sub: &str, args: &Args) -> Result<(), String> {
             }
         }
         other => Err(format!(
-            "unknown domain subcommand {other:?} (expected add|list|verify|remove|acme-begin|acme-complete)"
+            "unknown domain subcommand {other:?} (expected add|list|verify|remove|reverify-due|acme-begin|acme-complete)"
         )),
     }
 }
@@ -1786,6 +1873,20 @@ async fn serve(args: &Args) -> Result<(), String> {
             .parse::<i64>()
             .map_err(|e| format!("invalid --audit-retention-days {v:?}: {e}"))?;
     }
+    if args.has("no-domain-reverify") {
+        config.domain_reverify_enabled = false;
+        eprintln!(
+            "tunnello-broker: WARNING automatic custom-domain re-verification \
+             disabled (--no-domain-reverify); a transferred domain keeps \
+             routing until an operator re-checks it"
+        );
+    }
+    if let Some(v) = args.get("domain-reverify-tick-secs") {
+        let secs: u64 = v
+            .parse()
+            .map_err(|e| format!("invalid --domain-reverify-tick-secs {v:?}: {e}"))?;
+        config.domain_reverify_tick = std::time::Duration::from_secs(secs);
+    }
     if let Some(v) = args.get("slug-freeze-days") {
         let days: u64 = v
             .parse()
@@ -1814,6 +1915,7 @@ async fn serve(args: &Args) -> Result<(), String> {
             dashboard.password_file = Some(PathBuf::from(password_file));
             dashboard.secure_cookie = args.has("admin-secure-cookie");
             dashboard.demo_label = args.has("admin-demo-label");
+            dashboard.portal_enabled = args.has("portal");
             dashboard.totp = totp_config_from_args(args);
             if args.get("admin-totp-key-file").is_some() && dashboard.totp.is_none() {
                 return Err("--admin-totp-key-file needs --admin-totp-file".to_string());
@@ -1839,6 +1941,11 @@ async fn serve(args: &Args) -> Result<(), String> {
             // SSO/MFA flags without a dashboard would be silently
             // inert; refuse instead of pretending they protect
             // something.
+            if args.has("portal") {
+                return Err("--portal needs the dashboard \
+                     (--admin-bind + --admin-password-file) and --db"
+                    .to_string());
+            }
             if args.get("admin-totp-file").is_some() || args.get("admin-oidc-issuer").is_some() {
                 return Err("--admin-totp-file/--admin-oidc-* need the dashboard \
                      (--admin-bind + --admin-password-file)"
@@ -2006,7 +2113,7 @@ fn main() -> ExitCode {
         "domain" => {
             if raw.len() < 2 {
                 Err(
-                    "domain subcommand required: add|list|verify|remove|acme-begin|acme-complete"
+                    "domain subcommand required: add|list|verify|remove|reverify-due|acme-begin|acme-complete"
                         .to_string(),
                 )
             } else {
