@@ -32,6 +32,29 @@ impl Directory {
         matches!(self, Directory::Production)
     }
 
+    /// True only for a custom directory whose host is loopback
+    /// (local Pebble lab). Gates the challtestsrv mock-DNS provider.
+    pub fn is_custom_loopback(&self) -> bool {
+        match self {
+            Directory::Custom(url) => {
+                let rest = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"));
+                match rest {
+                    Some(rest) => {
+                        let host = match rest.strip_prefix('[') {
+                            Some(v6) => v6.split(']').next().unwrap_or(""),
+                            None => rest.split(['/', ':']).next().unwrap_or(""),
+                        };
+                        matches!(host, "localhost" | "127.0.0.1" | "::1")
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "staging" => Ok(Directory::Staging),
@@ -49,11 +72,10 @@ fn is_loopback_http(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
-    let host = rest
-        .split(['/', ':'])
-        .next()
-        .unwrap_or("")
-        .trim_matches(['[', ']']);
+    let host = match rest.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => rest.split(['/', ':']).next().unwrap_or(""),
+    };
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
@@ -167,6 +189,12 @@ pub struct AcmeConfig {
     /// Base domain, e.g. `example.com`. Certificate covers this + `*.example.com`.
     pub domain: String,
     pub directory: Directory,
+    /// Lab-only custom root CA (PEM) for a local test CA such as Pebble,
+    /// whose directory endpoint is not publicly trusted. Only honoured
+    /// with `Directory::Custom`; `validate()` refuses it for the
+    /// Let's Encrypt staging/production directories so a stray flag can
+    /// never substitute the trust anchor for a real CA.
+    pub directory_ca_file: Option<PathBuf>,
     /// Contact email for the ACME account (`mailto:` is added). Optional but
     /// recommended so the CA can warn about expiry/problems.
     pub contact_email: Option<String>,
@@ -198,6 +226,7 @@ impl AcmeConfig {
             challenge_name: format!("_acme-challenge.{domain}"),
             domain,
             directory: Directory::Staging,
+            directory_ca_file: None,
             contact_email: None,
             state_dir,
             renew_before_days: 30,
@@ -254,6 +283,12 @@ impl AcmeConfig {
                 "refusing production directory for reserved/example domain {}",
                 self.domain
             )));
+        }
+        if self.directory_ca_file.is_some() && !matches!(self.directory, Directory::Custom(_)) {
+            return Err(AcmeError::InvalidConfig(
+                "directory_ca_file is lab-only and requires a custom directory URL                  (e.g. a local Pebble); refusing it for staging/production"
+                    .into(),
+            ));
         }
         // Re-validate the directory URL in case it was built directly.
         Directory::parse(match &self.directory {

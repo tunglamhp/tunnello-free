@@ -35,8 +35,15 @@ impl BackoffPolicy {
     }
 
     pub fn delay_random(&self, attempt: u32) -> Duration {
-        use rand::Rng;
-        let fraction: f64 = rand::thread_rng().gen_range(0.0..1.0);
+        // CSPRNG sample from ring (workspace crypto provider). On the
+        // practically-impossible RNG failure, fall back to mid-jitter
+        // rather than panicking in the renewal path.
+        use ring::rand::SecureRandom;
+        let mut buf = [0u8; 8];
+        let fraction = match ring::rand::SystemRandom::new().fill(&mut buf) {
+            Ok(()) => (u64::from_le_bytes(buf) >> 11) as f64 / (1u64 << 53) as f64,
+            Err(_) => 0.5,
+        };
         self.delay(attempt, fraction)
     }
 }

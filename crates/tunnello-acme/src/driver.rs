@@ -63,8 +63,7 @@ impl InstantAcmeDriver {
                 .map_err(|e| {
                     AcmeError::Acme(format!("stored account credentials are corrupt: {e}"))
                 })?;
-            return instant_acme::Account::builder()
-                .map_err(map_instant_error)?
+            return account_builder(config)?
                 .from_credentials(credentials)
                 .await
                 .map_err(map_instant_error);
@@ -75,8 +74,7 @@ impl InstantAcmeDriver {
             .map(|email| format!("mailto:{email}"))
             .collect();
         let contact_refs: Vec<&str> = contacts.iter().map(String::as_str).collect();
-        let (account, credentials) = instant_acme::Account::builder()
-            .map_err(map_instant_error)?
+        let (account, credentials) = account_builder(config)?
             .create(
                 &instant_acme::NewAccount {
                     contact: &contact_refs,
@@ -92,6 +90,97 @@ impl InstantAcmeDriver {
             .map_err(|e| AcmeError::Acme(format!("cannot serialise account credentials: {e}")))?;
         self.store.save_account_credentials(&json)?;
         Ok(account)
+    }
+}
+
+/// webpki roots for real CAs; the lab CA file (Pebble) only when
+/// configured, which `AcmeConfig::validate` restricts to custom
+/// directory URLs. instant-acme's own hyper-rustls feature is off
+/// (it would pull platform-verifier/native-certs into this binary);
+/// we supply the same hyper stack the DNS transport uses.
+fn account_builder(config: &AcmeConfig) -> Result<instant_acme::AccountBuilder> {
+    let mut roots = rustls::RootCertStore::empty();
+    match &config.directory_ca_file {
+        Some(path) => {
+            use rustls::pki_types::pem::PemObject as _;
+            let der = rustls::pki_types::CertificateDer::from_pem_file(path).map_err(|e| {
+                AcmeError::InvalidConfig(format!(
+                    "cannot read directory CA file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            roots.add(der).map_err(|e| {
+                AcmeError::InvalidConfig(format!(
+                    "directory CA file {} is not a usable root: {e}",
+                    path.display()
+                ))
+            })?;
+        }
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AcmeError::Acme(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .build();
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build(connector);
+    Ok(instant_acme::Account::builder_with_http(Box::new(
+        AcmeHttpClient { client },
+    )))
+}
+
+struct AcmeHttpClient {
+    client: hyper_util::client::legacy::Client<
+        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+        http_body_util::Full<bytes::Bytes>,
+    >,
+}
+
+impl instant_acme::HttpClient for AcmeHttpClient {
+    fn request(
+        &self,
+        req: http::Request<instant_acme::BodyWrapper<bytes::Bytes>>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = std::result::Result<instant_acme::BytesResponse, instant_acme::Error>,
+                > + Send,
+        >,
+    > {
+        let client = self.client.clone();
+        Box::pin(async move {
+            use http_body_util::BodyExt as _;
+            let (parts, body) = req.into_parts();
+            let bytes = body
+                .collect()
+                .await
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?
+                .to_bytes();
+            let req = http::Request::from_parts(parts, http_body_util::Full::new(bytes));
+            let response = client
+                .request(req)
+                .await
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+            // Bound the CA response in memory (QC release-lab): a
+            // cert chain is a few KiB; 4 MiB is generous headroom.
+            // BytesResponse::from would collect unbounded.
+            let (parts, body) = response.into_parts();
+            Ok(instant_acme::BytesResponse::from(
+                http::Response::from_parts(
+                    parts,
+                    http_body_util::Limited::new(body, 4 * 1024 * 1024),
+                ),
+            ))
+        })
     }
 }
 

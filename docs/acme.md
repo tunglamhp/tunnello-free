@@ -211,11 +211,19 @@ tồn tại/SAN/cặp key/hạn (hết hạn = FAIL), key `0600`, reload-pending
 
 ## 7. Chưa chứng minh
 
-- Chưa chạy ACME production hay staging thật, chưa chạy Pebble (CA test local)
-  trong đợt này: bằng chứng hiện có là mock ACME/DNS + unit/integration test
-  trong crate. Trước phát hành phải chạy: Pebble local, rồi Let's Encrypt
-  staging trên domain thật của operator với token hẹp + uỷ quyền, rồi mới
-  production.
+- Pebble local **đã chạy PASS** (đợt phát hành lab, 2026-12-26):
+  `scripts/pebble-lab.sh` dựng Pebble + pebble-challtestsrv (podman, loopback,
+  CA lab tự sinh, domain lab `tunnello-lab.example.com`, không credential
+  thật) và `tunnello-acme ensure --provider challtestsrv
+  --directory https://localhost:14000/dir --directory-ca-file <lab-ca>`
+  cấp cert SAN `tunnello-lab.example.com` + `*.tunnello-lab.example.com`
+  qua DNS-01, chain verify với Pebble issuer root, `doctor` healthy.
+  Provider `challtestsrv` và `--directory-ca-file` bị khoá cứng lab:
+  chỉ custom directory loopback + management URL `http://` loopback,
+  từ chối với staging/production (exit 2). Cert Pebble không được tin
+  công khai. Chưa chạy ACME production hay staging thật: trước phát
+  hành vẫn phải chạy Let's Encrypt staging trên domain thật của
+  operator với token hẹp + uỷ quyền, rồi mới production.
 - Chưa kiểm chứng thực tế thời gian propagation của Cloudflare/Porkbun và
   custom-permissions granularity của Porkbun trên giao diện thật.
   `--propagation-secs` mặc định 30 là giá trị khởi điểm, không phải số đo.

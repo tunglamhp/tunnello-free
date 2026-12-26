@@ -11,9 +11,9 @@
 
 **Expose a service running on your own machine to the Internet through an encrypted tunnel, on a server you control.**
 
-Tunnello is a self-hosted tunnel broker: install the broker on your VPS, the client on your home/office machine dials out over a single encrypted WebSocket connection (WSS, port 443), and your local service gets a stable hostname (HTTPS once a certificate is configured; ACME is mock-verified only so far). No inbound router ports, no static IP on the client side.
+Tunnello is a self-hosted tunnel broker: install the broker on your VPS, the client on your home/office machine dials out over a single encrypted WebSocket connection (WSS, port 443), and your local service gets a stable hostname (HTTPS once a certificate is configured; ACME is mock- plus local-Pebble-lab-verified only so far, no real certificate yet). No inbound router ports, no static IP on the client side.
 
-> **Status: in development, not released yet.** The current build (Wave 6 two-broker HA + RBAC + SSO/MFA, QC gate-closed on 2026-12-26) passes internal verification (372 automated workspace tests passed three consecutive full runs, plus an independent 85-check staging pentest) but has no signed release (`signed=0`), has not run production ACME, and has not been verified over the real Internet. Custom domains are HTTP plus mock ACME only so far; QUIC was benchmarked as a prototype and the verdict is **NO-GO for integration**, with WSS remaining the only transport. Do not rely on it for important production traffic until a release is announced. Every claim on this page is tied to evidence in [docs/claim-register.md](docs/claim-register.md).
+> **Status: lab/preview, not an official release.** The current build (Wave 6 two-broker HA + RBAC + SSO/MFA, lab release round 2026-12-26) passes internal verification (379 automated workspace tests passed three consecutive full runs, an independent 85-check staging pentest at Wave 6 plus a quick parser/auth pentest in the lab round, packaging 13/13, SBOM shipped with the lab build, OSV scan of 177 external packages with 0 advisories at packaging time) but the package is **unsigned** (`signed=0`), has not run production ACME (wildcard issuance proven only against a local Pebble lab, not publicly trusted), and has not been verified over the real Internet. Custom domains are HTTP plus mock/lab ACME only so far; QUIC was benchmarked as a prototype and the verdict is **NO-GO for integration**, with WSS remaining the only transport. Do not rely on it for important production traffic until a release is announced. Every claim on this page is tied to evidence in [docs/claim-register.md](docs/claim-register.md).
 
 ## What works today (internally verified)
 
@@ -29,7 +29,7 @@ Tunnello is a self-hosted tunnel broker: install the broker on your VPS, the cli
 - **QUIC: measured, NO-GO for integration** ([docs/quic-benchmark.md](docs/quic-benchmark.md)): a QUIC/UDP prototype outside the workspace was measured against pre-registered criteria; it missed the head-of-line, relative-throughput, and simulated-RTT handshake thresholds, so it is **not integrated** and WSS/TCP 443 remains the only transport (and stays mandatory even if QUIC is reopened later). No Internet-speed claim is made from these loopback/simulated numbers.
 - **Observability** ([docs/observability.md](docs/observability.md)): metrics/health/readiness on the admin port with fixed labels that never contain slugs, tokens, IPs, or hostnames; redacted JSON logs; a `doctor` check for certificates, quota, store, clock, and disk (doctor self-test passes 12/12).
 - The client only connects to the fixed local target in its own config — the broker cannot make it dial arbitrary hosts/ports.
-- ACME DNS-01 module for wildcard certificates, privilege-separated from the broker: the broker never sees the DNS token. **Verified against mocks only**; no real certificate issued yet ([docs/acme.md](docs/acme.md)).
+- ACME DNS-01 module for wildcard certificates, privilege-separated from the broker: the broker never sees the DNS token. **Verified against mocks and a local Pebble lab only** (`scripts/pebble-lab.sh`); no real certificate issued yet ([docs/acme.md](docs/acme.md)).
 - One-command install (verified in a staging sandbox, not yet on a real VPS/Internet) with mandatory SHA-256 checksum verification before extraction; a bad checksum is refused. Includes a post-install `doctor` and one-command uninstall/rollback; packaging checks pass 13/13 ([docs/install.md](docs/install.md)).
 
 ## Measured numbers (with conditions)
@@ -41,7 +41,8 @@ run at load1 ~2.9–4.7 — **not Internet numbers**:
 - Throughput: 3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams).
 - 1,000 streams opened/closed in batches: no file-descriptor leak.
 - Reconnect after broker restart: 0.58 s median from restart to connected.
-- Stripped binaries: broker 4,362,616 B (6 MiB budget), client 1,962,640 B (3 MiB budget).
+- Stripped binaries (lab round): broker 4,374,744 B (6 MiB budget), client 1,959,872 B (3 MiB budget), acme 2,863,048 B.
+- Building from source needs Rust ≥ 1.89 (dependency-set MSRV, rusqlite 0.41).
 
 ## Security, plainly
 
@@ -52,7 +53,7 @@ run at load1 ~2.9–4.7 — **not Internet numbers**:
 ## Not done yet (open gates)
 
 - Not released; no billing or customer self-service portal (hosted accounts are operator-managed).
-- Real ACME has not run (mock only); the DNS token must live in a delegated challenge zone.
+- Real ACME has not run (mock + Pebble lab only); the DNS token must live in a delegated challenge zone.
 - Package signing is not in place; website/CMS copy is not updated to match this build.
 - Trademark clearance before commercial use is pending; legal/accounting review is pending.
 - The dashboard has no real TLS yet; the UI has not been accepted on real devices or by eye.

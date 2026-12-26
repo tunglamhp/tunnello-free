@@ -11,24 +11,45 @@ name = "tunnello-acme"
 path = "src/main.rs"
 
 [dependencies]
-tokio.workspace = true
+# Only the tokio features this crate uses (macros/rt for the binary,
+# time for propagation/backoff sleeps, process for the reload hook).
+# The workspace tokio is "full" for the broker/client; inheriting it
+# here pulled signal/fs/io-util into the ACME binary for nothing.
+# net/sync/rt arrive transitively via hyper-util/tokio-rustls.
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "time", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-rand.workspace = true
+# Jitter + temp-name suffixes from ring (already the workspace crypto
+# provider, already in the tree via rustls/instant-acme) instead of
+# the rand crate family.
+ring.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
+# 1.x to match hyper-rustls webpki-tokio (already in the tree);
+# the workspace 0.26 pin is for broker/client and would duplicate it.
+webpki-roots = "1"
 # ACME (RFC 8555) client. ring to match the workspace crypto provider;
 # rcgen feature lets instant-acme generate the CSR/keypair (no hand-rolled crypto).
-instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
-# DNS provider APIs (Cloudflare / Porkbun). No redirects: a redirect must never
-# carry the DNS token to another host.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
+# No hyper-rustls feature: that pulls rustls-platform-verifier +
+# rustls-native-certs + openssl-probe into this binary. The driver
+# supplies its own HttpClient over the hyper stack below with
+# webpki roots (or the lab CA file for a local Pebble).
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring", "rcgen"] }
+# DNS provider APIs (Cloudflare / Porkbun / lab challtestsrv) over the
+# same hyper + hyper-rustls stack instant-acme already brings in.
+# reqwest was dropped: it alone pulled url/idna/icu_*/tower (~30
+# packages) into this separate-privilege binary. hyper never follows
+# redirects, so a redirect can never carry the DNS token elsewhere.
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2", "tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
 # Read-only X.509 parsing for expiry/SAN checks (doctor + renewal decision).
 x509-parser = "0.18"
 
 [dev-dependencies]
 rcgen.workspace = true
 time = "0.3"
-tokio.workspace = true
 serde_json.workspace = true

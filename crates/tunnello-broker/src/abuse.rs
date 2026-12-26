@@ -644,7 +644,7 @@ impl AnomalyCounters {
     /// else `None`.
     pub fn note(&self, kind: AnomalyKind) -> Option<u64> {
         let total = self.counts[kind.index()].fetch_add(1, Ordering::Relaxed) + 1;
-        if total % ANOMALY_AUDIT_EVERY == 0 {
+        if total.is_multiple_of(ANOMALY_AUDIT_EVERY) {
             Some(total)
         } else {
             None
