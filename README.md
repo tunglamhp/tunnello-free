@@ -18,9 +18,9 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.5`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 439 test workspace đạt 3 lần chạy QC
-> độc lập liên tiếp (lab.5), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest nhanh
+> **Trạng thái: lab/preview `v0.1.0-lab.6`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 485 test workspace đạt 3 lần chạy QC
+> độc lập liên tiếp (lab.6), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest nhanh
 > parser/auth đợt lab, đóng gói 13/13, SBOM kèm bản lab, quét OSV
 > 177 package ngoài 0 advisory tại thời điểm đóng gói. Nhưng gói
 > **chưa ký số** (`signed=0`), ACME mới cấp wildcard qua Pebble lab
@@ -51,11 +51,14 @@ router, không cần IP tĩnh phía client.
   24h/ân hạn 72h/đóng băng định tuyến), **observability + doctor** —
   [docs/abuse.md](docs/abuse.md), [docs/custom-domain.md](docs/custom-domain.md),
   [docs/observability.md](docs/observability.md).
-- **Cổng khách hàng tự phục vụ staging** (lab.5, mặc định tắt,
-  `--portal`): khách tự đăng ký/đăng nhập, token/quota/tên miền/báo
-  cáo lạm dụng của riêng mình, tách quyền admin tuyệt đối, chống
-  enumeration/IDOR/CSRF; chưa thu tiền/xác minh email/đặt lại mật
-  khẩu — [docs/portal.md](docs/portal.md).
+- **Cổng khách hàng tự phục vụ staging** (lab.5–lab.6, mặc định
+  tắt, `--portal`): khách tự đăng ký/đăng nhập, token/quota/tên
+  miền/báo cáo lạm dụng của riêng mình, tách quyền admin tuyệt
+  đối, chống enumeration/IDOR/CSRF; lab.6 thêm xác minh email +
+  đặt lại mật khẩu qua **thư mock** (không SMTP thật, không gửi
+  thư ra ngoài) và MFA TOTP cho khách (mã khôi phục dùng một lần,
+  step-up cho thao tác nhạy cảm); chưa thu tiền/SMTP thật/điều
+  khoản — [docs/portal.md](docs/portal.md).
 - Client đích local cố định — broker không ép nối host/port tuỳ ý.
   ACME DNS-01 tách quyền, broker không thấy DNS token
   ([docs/acme.md](docs/acme.md)). QUIC đã đo prototype, kể cả đo lại
@@ -77,7 +80,7 @@ Loopback cùng máy, WebSocket không TLS, đóng cổng Wave 6 load1
 ~2,9–4,7: độ trễ thêm p95 trung vị 0,143 ms; throughput 3.024,7
 Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream); 1.000 stream theo
 đợt không rò fd; reconnect sau restart trung vị 0,58s. Binary
-stripped đợt lab: broker 4.374.744 B (trần 6 MiB), client
+stripped đợt lab: broker 4.676.568 B lab.6 (trần 6 MiB), client
 2.228.704 B (trần 3 MiB), acme 2.863.048 B. Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
@@ -102,7 +105,9 @@ nhà cung cấp VPS của bạn. **Không** mã hoá đầu-cuối, **không**
 Phát hành chính thức + ký số; ACME thật + TLS SNI tên miền riêng;
 dashboard TLS thật + nghiệm thu UI thiết bị thật; HA hai máy thật +
 WSS Internet; IdP thật; billing + mở cổng khách cho khách thật
-(email/mật khẩu/MFA/pháp lý); DNSSEC xác thực cục bộ/DoH/DoT;
+(SMTP thật/điều khoản/pháp lý); DNSSEC xác thực cục bộ/DoH/DoT
+(lab.6 mới diễn tập phân loại qua DoH tới resolver thật, binary
+chạy thật trên zone thật còn BLOCK);
 nhãn hiệu + pháp lý/kế toán; website/CMS cập nhật theo bản này.
 
 ## Logo và giấy phép

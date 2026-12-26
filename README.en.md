@@ -18,9 +18,9 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.5`, not an official release.**
-> Internal verification: 439 workspace tests passed three consecutive
-> independent-QC full runs (lab.5), an independent 85-check staging pentest (Wave 6), a lab.5 portal/DNSSEC pentest, plus a
+> **Status: lab/preview `v0.1.0-lab.6`, not an official release.**
+> Internal verification: 485 workspace tests passed three consecutive
+> independent-QC full runs (lab.6), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC and lab.6 email/MFA pentests, plus a
 > quick parser/auth pentest in the lab round, packaging 13/13, SBOM
 > shipped with the lab build, OSV scan of 177 external packages with
 > 0 advisories at packaging time. But packages are **unsigned**
@@ -55,12 +55,14 @@ is configured). No inbound router ports, no static IP client-side.
   doctor** — [docs/abuse.md](docs/abuse.md),
   [docs/custom-domain.md](docs/custom-domain.md),
   [docs/observability.md](docs/observability.md).
-- **Customer self-service portal, staging** (lab.5, off by default,
-  `--portal`): customers sign up/sign in and manage only their own
-  tokens/quota/domains/abuse reports, strictly separated from admin
-  rights, anti-enumeration/IDOR/CSRF; no payment, email
-  verification or password reset yet — [docs/portal.md](docs/portal.md)
-  (Vietnamese).
+- **Customer self-service portal, staging** (lab.5–lab.6, off by
+  default, `--portal`): customers sign up/sign in and manage only
+  their own tokens/quota/domains/abuse reports, strictly separated
+  from admin rights, anti-enumeration/IDOR/CSRF; lab.6 adds email
+  verification + password reset over **mock mail** (no real SMTP,
+  nothing is sent anywhere) and customer TOTP MFA (single-use
+  recovery codes, step-up for sensitive actions); no payment, real
+  SMTP or terms yet — [docs/portal.md](docs/portal.md) (Vietnamese).
 - Fixed local client target — the broker cannot make it dial
   arbitrary hosts/ports. Privilege-separated ACME DNS-01; the broker
   never sees the DNS token ([docs/acme.md](docs/acme.md)). QUIC was
@@ -83,7 +85,7 @@ Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
 load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
 3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
 streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab binaries: broker 4,374,744 B (6 MiB budget),
+median. Stripped lab binaries: broker 4,676,568 B in lab.6 (6 MiB budget),
 client 2,228,704 B (3 MiB budget), acme 2,863,048 B. Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
@@ -110,7 +112,7 @@ unsigned; checksums do not replace a signature. Full text:
 Official release + package signing; real ACME + custom-domain SNI
 TLS; real dashboard TLS + UI acceptance on real devices; HA across
 two real machines + WSS over the Internet; a real IdP;
-billing + opening the portal to real customers (email/password/MFA/legal); local DNSSEC validation/DoH/DoT; trademark + legal/accounting review;
+billing + opening the portal to real customers (real SMTP/terms/legal); local DNSSEC validation/DoH/DoT (lab.6 only rehearsed classification over DoH to real resolvers; the binary against a real zone is still BLOCKED); trademark + legal/accounting review;
 website/CMS copy matching this build.
 
 ## Logo and license

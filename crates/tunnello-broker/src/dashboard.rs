@@ -130,6 +130,24 @@ pub struct DashboardConfig {
     /// install. Needs the SQLite store; without it portal routes
     /// answer 503.
     pub portal_enabled: bool,
+    /// Operator key file (base64, 32 bytes, mode 600) sealing
+    /// portal customers' TOTP secrets at rest (lab.6,
+    /// `crate::portal_mfa`). `None` = portal MFA enrolment refused
+    /// and MFA-enabled customers cannot sign in (fail-closed,
+    /// never a silent single-factor downgrade). Create with
+    /// `admin portal-mfa-keygen`.
+    pub portal_mfa_key_file: Option<PathBuf>,
+    /// Lab.6 portal mail is MOCK-ONLY in this build: messages are
+    /// captured in memory and optionally mirrored to this local
+    /// outbox directory for the staging operator to read by hand.
+    /// There is no SMTP client or credential anywhere in the
+    /// broker, so nothing can be sent for real. `None` (default)
+    /// keeps capture in memory only.
+    pub portal_mail_outbox: Option<PathBuf>,
+    /// Pre-built mock transport (tests inject one to inspect the
+    /// captured mail). When set it wins over `portal_mail_outbox`.
+    /// Still mock-only — the type has no network capability.
+    pub portal_mock_mailer: Option<std::sync::Arc<crate::mail::MockSmtpTransport>>,
 }
 
 impl DashboardConfig {
@@ -146,6 +164,9 @@ impl DashboardConfig {
             oidc: None,
             totp: None,
             portal_enabled: false,
+            portal_mfa_key_file: None,
+            portal_mail_outbox: None,
+            portal_mock_mailer: None,
         }
     }
 
@@ -182,6 +203,9 @@ impl DashboardConfig {
             // Load now so a broken MFA setup fails startup instead
             // of silently downgrading to single-factor login.
             TotpGuard::load(totp)?;
+        }
+        if let Some(key_file) = &self.portal_mfa_key_file {
+            crate::portal_mfa::load_portal_mfa_key(key_file)?;
         }
         Ok(())
     }
@@ -424,6 +448,8 @@ pub(crate) struct DashboardState {
     /// Argon2 gate + cookie policy via the accessors below.
     pub(crate) portal: crate::portal::PortalState,
     portal_enabled: bool,
+    /// Loaded portal-MFA sealing key, if configured. Never logged.
+    portal_mfa_key: Option<[u8; 32]>,
 }
 
 impl DashboardState {
@@ -444,9 +470,25 @@ impl DashboardState {
                 Some(totp) => Some(Arc::new(TotpGuard::load(totp)?)),
                 None => None,
             },
-            portal: crate::portal::PortalState::new(config.login_policy),
+            portal: crate::portal::PortalState::new(
+                config.login_policy,
+                config.portal_mock_mailer.clone().unwrap_or_else(|| {
+                    std::sync::Arc::new(match &config.portal_mail_outbox {
+                        Some(dir) => crate::mail::MockSmtpTransport::with_outbox_dir(dir.clone()),
+                        None => crate::mail::MockSmtpTransport::in_memory(),
+                    })
+                }),
+            ),
             portal_enabled: config.portal_enabled,
+            portal_mfa_key: match &config.portal_mfa_key_file {
+                Some(path) => Some(crate::portal_mfa::load_portal_mfa_key(path)?),
+                None => None,
+            },
         })
+    }
+
+    pub(crate) fn portal_mfa_key(&self) -> Option<&[u8; 32]> {
+        self.portal_mfa_key.as_ref()
     }
 
     pub(crate) fn argon2_gate(&self) -> &Argon2Gate {

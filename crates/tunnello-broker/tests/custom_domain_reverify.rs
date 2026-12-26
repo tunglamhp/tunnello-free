@@ -492,10 +492,21 @@ fn migration_v6_to_v7_backfills_reverify_schedule() {
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("broker.db");
     {
-        // Minimal v6 shape: only the tables migration v7 touches.
+        // Minimal v6 shape: only the tables migrations v7/v8 touch
+        // (a real v6 database always has portal_customers).
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
-            "CREATE TABLE custom_domains (
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, label TEXT NOT NULL);
+            CREATE TABLE portal_customers (
+                username TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id),
+                disabled_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                session_generation INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE custom_domains (
                 domain TEXT PRIMARY KEY,
                 token_id TEXT NOT NULL,
                 status TEXT NOT NULL,

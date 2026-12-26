@@ -29,16 +29,41 @@
 //! - Every Argon2 operation goes through the dashboard's shared
 //!   bounded gate (lab.4 memory budget): portal load can never
 //!   allocate past the same cap, and a busy gate fails closed 429.
+//! - Optional TOTP MFA per customer (lab.6, `crate::portal_mfa`):
+//!   enrol (password) -> confirm (code) -> recovery codes shown
+//!   once; login then needs a code (half-authenticated pending
+//!   session reaches only the challenge), sensitive actions need a
+//!   fresh code (step-up), disable/regenerate need password+code.
+//!   Secrets are AES-256-GCM-sealed under an operator key file;
+//!   without it MFA fails closed, never silently off.
 //! - The portal is OFF unless the operator enables it
 //!   (`DashboardConfig::portal_enabled`, CLI `--portal`): staging
 //!   opt-in, never a surprise public signup on an existing install.
 //!   It also needs the SQLite store; without `--db` every portal
 //!   route answers 503 instead of pretending to work.
 //!
+//! Lab.6 adds email verification + password reset, still staging:
+//! registration requires an email, a single-use verify token
+//! (256-bit, SHA-256 at rest, 12 h) proves mailbox control, and a
+//! single-use reset token (30 min) is mailed only to a *verified*
+//! mailbox — an unverified claim on someone else's address can
+//! never reset the account. Mail is MOCK-ONLY (`crate::mail`): no
+//! SMTP client, no credential, nothing leaves the process except
+//! an optional operator-local outbox file. Forgot-password answers
+//! identically for unknown / unverified / disabled / rate-limited
+//! addresses and sends nothing in those cases; verify/reset links
+//! never consume on GET (mail-scanner prefetch safe) and require a
+//! CSRF-bound POST. A successful reset bumps the session
+//! generation, revoking every live portal session. Login is not
+//! gated on verification while mail is mock-only (that would lock
+//! staging customers out with no real mail to click); the portal
+//! banners the unverified state instead — gating is a commercial
+//! decision for when real SMTP exists.
+//!
 //! Staging caps are constants, not billing: a fixed account monthly
 //! cap, session cap and active-token cap. No payment, no plan
-//! selection, no email verification exists here — those are
-//! commercial-tier decisions, deliberately absent.
+//! selection — those are commercial-tier decisions, deliberately
+//! absent.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -52,9 +77,16 @@ use crate::dashboard::{
     ct_eq, esc, fmt_bytes, fmt_opt_bytes, fmt_time, hash_admin_password, page_head, page_shell,
     random_hex, verify_admin_password, Argon2Busy, DashboardState, LoginPolicy, Request, Response,
 };
+use crate::mail::OutboundMail;
+use crate::portal_mfa::{
+    portal_mfa_begin_enroll, portal_mfa_cancel_pending, portal_mfa_confirm_enroll,
+    portal_mfa_disable, portal_mfa_regenerate_recovery, portal_mfa_status, portal_mfa_verify,
+    PortalMfaError, PORTAL_MFA_ENROLL_MAX_PER_HOUR, PORTAL_MFA_ENROLL_TTL_SECS,
+    PORTAL_MFA_PENDING_TTL_SECS, PORTAL_MFA_STEP_UP_SECS,
+};
 use crate::quota::utc_period;
 use crate::rbac::valid_username;
-use crate::store::{NewToken, PortalCustomer};
+use crate::store::{normalize_portal_email, NewToken, PortalCustomer, PortalEmailTokenKind};
 use crate::{now_unix_secs, BrokerState, TokenRecord};
 
 /// Staging account caps minted at registration. Constants so the
@@ -77,6 +109,21 @@ pub const PORTAL_MAX_SESSIONS_PER_CUSTOMER: usize = 10;
 /// window): verify triggers a DNS lookup, so it must not double
 /// as a query amplifier (lab.5 pentest finding).
 pub const PORTAL_DOMAIN_VERIFY_MAX_PER_HOUR: usize = 20;
+/// Lab.6 email-token lifetimes: short, single-use, superseded by
+/// the next issue of the same kind.
+pub const PORTAL_EMAIL_VERIFY_TTL_SECS: i64 = 12 * 3600;
+pub const PORTAL_PASSWORD_RESET_TTL_SECS: i64 = 30 * 60;
+/// Mock-mail issuance bounds (sliding window, per hour):
+/// registration / forgot / resend / email-change share the
+/// per-mailbox cap so no flow can
+/// mail-bomb one address, and each flow is also capped per source
+/// address (forgot) or per customer (resend/change).
+pub const PORTAL_EMAIL_MAX_PER_HOUR: usize = 3;
+pub const PORTAL_EMAIL_RESEND_MAX_PER_HOUR: usize = 3;
+/// Verify/reset token submissions per source address per hour:
+/// bounds Argon2 work on the reset POST; tokens are 256-bit, so
+/// this is a resource bound, not the guessing defence.
+pub const PORTAL_EMAIL_TOKEN_SUBMIT_MAX_PER_HOUR: usize = 20;
 
 /// The full portal surface. The dispatcher refuses anything not
 /// listed (404/405) without running a handler; a unit test pins the
@@ -87,7 +134,15 @@ pub const PORTAL_ROUTES: &[(&str, &str)] = &[
     ("POST", "/portal/register"),
     ("GET", "/portal/login"),
     ("POST", "/portal/login"),
+    ("GET", "/portal/forgot"),
+    ("POST", "/portal/forgot"),
+    ("GET", "/portal/verify"),
+    ("POST", "/portal/verify"),
+    ("GET", "/portal/reset"),
+    ("POST", "/portal/reset"),
     ("POST", "/portal/logout"),
+    ("POST", "/portal/email"),
+    ("POST", "/portal/email/resend"),
     ("GET", "/portal/overview"),
     ("GET", "/portal/tokens"),
     ("POST", "/portal/tokens/create"),
@@ -99,10 +154,22 @@ pub const PORTAL_ROUTES: &[(&str, &str)] = &[
     ("GET", "/portal/quota"),
     ("GET", "/portal/abuse"),
     ("POST", "/portal/abuse/report"),
+    ("GET", "/portal/security"),
+    ("POST", "/portal/mfa/enroll"),
+    ("POST", "/portal/mfa/confirm"),
+    ("POST", "/portal/mfa/cancel"),
+    ("GET", "/portal/mfa/challenge"),
+    ("POST", "/portal/mfa/challenge"),
+    ("GET", "/portal/mfa/step-up"),
+    ("POST", "/portal/mfa/step-up"),
+    ("POST", "/portal/mfa/disable"),
+    ("POST", "/portal/mfa/recovery/regenerate"),
 ];
 
-/// Public portal routes (no session): signup + login only. Every
-/// other route needs a live portal session; every POST needs CSRF
+/// Public portal routes (no session): signup, login, and the
+/// lab.6 email flows (forgot / verify / reset — the mailed
+/// single-use token is the credential there). Every other route
+/// needs a live portal session; every POST needs CSRF
 /// (double-submit cookie for the public forms, session-bound token
 /// afterwards).
 fn is_public(method: &str, path: &str) -> bool {
@@ -112,6 +179,12 @@ fn is_public(method: &str, path: &str) -> bool {
             | ("POST", "/portal/register")
             | ("GET", "/portal/login")
             | ("POST", "/portal/login")
+            | ("GET", "/portal/forgot")
+            | ("POST", "/portal/forgot")
+            | ("GET", "/portal/verify")
+            | ("POST", "/portal/verify")
+            | ("GET", "/portal/reset")
+            | ("POST", "/portal/reset")
     )
 }
 
@@ -123,6 +196,13 @@ struct PortalSession {
     username: String,
     account_id: String,
     generation: i64,
+    /// True between password and MFA code at login (lab.6): such a
+    /// session reaches only the MFA challenge and logout.
+    mfa_pending: bool,
+    /// Last successful MFA proof (unix secs; 0 = none this
+    /// session). Sensitive actions require it to be fresh
+    /// (`PORTAL_MFA_STEP_UP_SECS`) when MFA is enabled.
+    mfa_verified_at: i64,
 }
 
 #[derive(Default)]
@@ -146,6 +226,19 @@ pub(crate) struct PortalState {
     register_guard: Mutex<HashMap<IpAddr, Vec<Instant>>>,
     abuse_guard: Mutex<HashMap<String, Vec<Instant>>>,
     verify_guard: Mutex<HashMap<String, Vec<Instant>>>,
+    /// Lab.6 mock-mail issuance guards. The mailbox guard is keyed
+    /// by SHA-256 of the normalized address, never the address
+    /// itself, and counts unknown addresses too so rate-limit
+    /// behaviour cannot enumerate accounts.
+    mail_guard_ip: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    mail_guard_email: Mutex<HashMap<String, Vec<Instant>>>,
+    resend_guard: Mutex<HashMap<String, Vec<Instant>>>,
+    token_submit_guard: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    /// Mock-only mail transport (lab.6): capture / local outbox,
+    /// no network capability exists in this build.
+    mailer: Arc<crate::mail::MockSmtpTransport>,
+    /// MFA enrolment starts per customer (sliding window).
+    mfa_enroll_guard: Mutex<HashMap<String, Vec<Instant>>>,
     /// Serializes the active-token count + create so concurrent
     /// creates cannot race past `PORTAL_MAX_ACTIVE_TOKENS`.
     token_create_lock: Mutex<()>,
@@ -157,7 +250,10 @@ pub(crate) struct PortalState {
 }
 
 impl PortalState {
-    pub(crate) fn new(login_policy: LoginPolicy) -> Self {
+    pub(crate) fn new(
+        login_policy: LoginPolicy,
+        mailer: Arc<crate::mail::MockSmtpTransport>,
+    ) -> Self {
         let dummy = hash_admin_password(&random_hex(24))
             .unwrap_or_else(|_| "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string());
         Self {
@@ -167,6 +263,12 @@ impl PortalState {
             register_guard: Mutex::new(HashMap::new()),
             abuse_guard: Mutex::new(HashMap::new()),
             verify_guard: Mutex::new(HashMap::new()),
+            mail_guard_ip: Mutex::new(HashMap::new()),
+            mail_guard_email: Mutex::new(HashMap::new()),
+            resend_guard: Mutex::new(HashMap::new()),
+            token_submit_guard: Mutex::new(HashMap::new()),
+            mailer,
+            mfa_enroll_guard: Mutex::new(HashMap::new()),
             token_create_lock: Mutex::new(()),
             next_seq: std::sync::atomic::AtomicU64::new(1),
             dummy_hash: dummy,
@@ -175,6 +277,16 @@ impl PortalState {
     }
 
     fn mint_session(&self, customer: &PortalCustomer, ttl_secs: i64) -> String {
+        self.mint_session_mfa(customer, ttl_secs, false, now_unix_secs())
+    }
+
+    fn mint_session_mfa(
+        &self,
+        customer: &PortalCustomer,
+        ttl_secs: i64,
+        mfa_pending: bool,
+        mfa_verified_at: i64,
+    ) -> String {
         let session_id = random_hex(32);
         let now = now_unix_secs();
         let mut sessions = self.sessions.lock().unwrap();
@@ -203,12 +315,15 @@ impl PortalState {
                 username: customer.username.clone(),
                 account_id: customer.account_id.clone(),
                 generation: customer.session_generation,
+                mfa_pending,
+                mfa_verified_at,
             },
         );
         session_id
     }
 
-    fn session(&self, session_id: &str) -> Option<(String, String, String, i64)> {
+    #[allow(clippy::type_complexity)]
+    fn session(&self, session_id: &str) -> Option<(String, String, String, i64, bool, i64)> {
         let key = crate::dashboard::sha256_hex(session_id);
         let mut sessions = self.sessions.lock().unwrap();
         match sessions.get(&key) {
@@ -217,6 +332,8 @@ impl PortalState {
                 s.username.clone(),
                 s.account_id.clone(),
                 s.generation,
+                s.mfa_pending,
+                s.mfa_verified_at,
             )),
             Some(_) => {
                 sessions.remove(&key);
@@ -325,12 +442,25 @@ struct Customer {
     account_id: String,
     csrf: String,
     suspended: bool,
+    /// MFA enabled for this customer (store, re-read per request).
+    mfa_enabled: bool,
+    /// Half-authenticated (password ok, MFA code outstanding).
+    mfa_pending: bool,
+    mfa_verified_at: i64,
+    /// Raw session id from the cookie, for rotation/drop. Never
+    /// rendered or logged.
+    session_id: String,
+    email: Option<String>,
+    email_verified: bool,
 }
 
 fn portal_cookie(dash: &DashboardState, session_id: &str) -> String {
+    portal_cookie_ttl(dash, session_id, dash.session_ttl_secs())
+}
+
+fn portal_cookie_ttl(dash: &DashboardState, session_id: &str, max_age: u64) -> String {
     let mut cookie = format!(
-        "tunnello_portal={session_id}; HttpOnly; SameSite=Strict; Path=/portal; Max-Age={}",
-        dash.session_ttl_secs()
+        "tunnello_portal={session_id}; HttpOnly; SameSite=Strict; Path=/portal; Max-Age={max_age}"
     );
     if dash.cookie_secure() {
         cookie.push_str("; Secure");
@@ -357,12 +487,13 @@ fn anon_csrf_cookie(dash: &DashboardState, value: &str) -> String {
     cookie
 }
 
-const PORTAL_NAV: [(&str, &str, &str, &str); 5] = [
+const PORTAL_NAV: [(&str, &str, &str, &str); 6] = [
     ("overview", "/portal/overview", "Tổng quan", "Chính"),
     ("tokens", "/portal/tokens", "Token", "Token"),
     ("domains", "/portal/domains", "Tên miền", "Miền"),
     ("quota", "/portal/quota", "Quota", "Quota"),
     ("abuse", "/portal/abuse", "Báo cáo lạm dụng", "Lạm"),
+    ("security", "/portal/security", "Bảo mật", "MFA"),
 ];
 
 fn layout(
@@ -398,6 +529,16 @@ fn layout(
     } else {
         ""
     };
+    let unverified = if customer.email_verified {
+        ""
+    } else {
+        "<p class=\"alert warn\" role=\"status\" \
+         style=\"background:var(--warn-bg);color:var(--warn)\">\
+         Email của bạn chưa được xác minh. \
+         Hãy mở link xác minh trong hộp thư (staging: thư mock do nhà vận hành \
+         chuyển) hoặc gửi lại từ trang Tổng quan. Đặt lại mật khẩu qua email \
+         chỉ hoạt động sau khi xác minh.</p>"
+    };
     let body = format!(
         "<div class=\"shell\">\
          <aside class=\"sidebar\">\
@@ -412,7 +553,7 @@ fn layout(
          <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
          <button class=\"btn\" type=\"submit\">Đăng xuất</button></form></div>\
          </aside>\
-         <main class=\"main\">{suspended}{content}</main></div>",
+         <main class=\"main\">{suspended}{unverified}{content}</main></div>",
         esc(&customer.username),
         customer.csrf
     );
@@ -450,7 +591,8 @@ fn auth_page(
             "Đăng ký cổng khách hàng",
             "Tạo tài khoản khách hàng",
             "Tài khoản riêng cho token, tên miền và quota của bạn. \
-             Đây là cổng staging: chưa thu tiền, chưa xác minh email.",
+             Đây là cổng staging: chưa thu tiền; email được xác minh \
+             bằng link gửi qua thư mock của nhà vận hành.",
             "/portal/register",
             "Đăng ký",
             "new-password",
@@ -466,7 +608,7 @@ fn auth_page(
             "current-password",
             "<p class=\"muted small\">Chưa có tài khoản? \
              <a href=\"/portal/register\">Đăng ký</a>. \
-             Quên mật khẩu: liên hệ nhà vận hành (staging chưa có đặt lại tự động).</p>",
+             <a href=\"/portal/forgot\">Quên mật khẩu?</a></p>",
         ),
     };
     let anon_csrf = random_hex(32);
@@ -474,6 +616,19 @@ fn auth_page(
         " <span class=\"badge demo\">DEMO</span>"
     } else {
         ""
+    };
+    // Registration collects the mailbox that verification and
+    // password reset will use; login never asks for it.
+    let email_field = match kind {
+        AuthKind::Register => {
+            "<label for=\"email\">Email</label>\
+             <input id=\"email\" name=\"email\" type=\"email\" \
+             autocomplete=\"email\" autocapitalize=\"none\" spellcheck=\"false\" \
+             maxlength=\"254\" required>\
+             <p class=\"help\">Dùng để xác minh tài khoản và đặt lại mật khẩu. \
+             Mỗi email chỉ gắn với một tài khoản.</p>"
+        }
+        AuthKind::Login => "",
     };
     let body = format!(
         "<main class=\"login-wrap\"><section class=\"card login-card\">\
@@ -486,6 +641,7 @@ fn auth_page(
          autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" \
          maxlength=\"32\" required autofocus>\
          <p class=\"help\">3–32 ký tự: chữ thường, số, dấu chấm, gạch dưới, gạch nối.</p>\
+         {email_field}\
          <label for=\"password\">Mật khẩu</label>\
          <input id=\"password\" name=\"password\" type=\"password\" \
          autocomplete=\"{autocomplete}\" required>\
@@ -538,7 +694,8 @@ fn current_customer(
     req: &Request,
 ) -> Option<Customer> {
     let session_id = req.cookie("tunnello_portal")?;
-    let (csrf, username, _account_id, generation) = dash.portal.session(&session_id)?;
+    let (csrf, username, _account_id, generation, mfa_pending, mfa_verified_at) =
+        dash.portal.session(&session_id)?;
     let store = state.store()?;
     let customer = store.get_portal_customer(&username).ok().flatten()?;
     if customer.disabled_at.is_some() || customer.session_generation != generation {
@@ -546,11 +703,33 @@ fn current_customer(
         return None;
     }
     let account = store.get_account(&customer.account_id).ok().flatten()?;
+    // MFA state is re-read every request and fails closed: a store
+    // error / tenant mismatch kills the session instead of
+    // downgrading to single-factor. A full session minted before
+    // MFA was enabled (no MFA proof) is refused; a pending session
+    // whose MFA was disabled meanwhile is refused too.
+    let mfa = match portal_mfa_status(store, &customer.username, &customer.account_id) {
+        Ok(status) => status,
+        Err(_) => {
+            dash.portal.drop_session(&session_id);
+            return None;
+        }
+    };
+    if (mfa.enabled && !mfa_pending && mfa_verified_at == 0) || (!mfa.enabled && mfa_pending) {
+        dash.portal.drop_session(&session_id);
+        return None;
+    }
     Some(Customer {
         username: customer.username,
         account_id: customer.account_id,
         csrf,
         suspended: account.status == AccountStatus::Suspended,
+        mfa_enabled: mfa.enabled,
+        mfa_pending,
+        mfa_verified_at,
+        session_id,
+        email_verified: customer.email_verified_at.is_some(),
+        email: customer.email,
     })
 }
 
@@ -582,25 +761,37 @@ pub(crate) async fn handle_portal(
     // Public set is exactly signup/login (see is_public); the
     // root redirect and everything else resolve a session first.
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/portal") => {
-            if current_customer(state, dash, &req).is_some() {
-                Response::redirect("/portal/overview")
-            } else {
-                Response::redirect("/portal/login")
-            }
-        }
+        ("GET", "/portal") => match current_customer(state, dash, &req) {
+            Some(c) if c.mfa_pending => Response::redirect("/portal/mfa/challenge"),
+            Some(_) => Response::redirect("/portal/overview"),
+            None => Response::redirect("/portal/login"),
+        },
         ("GET", "/portal/register") if is_public(&req.method, &req.path) => {
             register_page(dash, theme, None)
         }
         ("POST", "/portal/register") => register_post(state, dash, &req, theme).await,
-        ("GET", "/portal/login") => {
-            if current_customer(state, dash, &req).is_some() {
-                Response::redirect("/portal/overview")
-            } else {
-                login_page(dash, theme, None)
-            }
-        }
+        ("GET", "/portal/login") => match current_customer(state, dash, &req) {
+            Some(c) if c.mfa_pending => Response::redirect("/portal/mfa/challenge"),
+            Some(_) => Response::redirect("/portal/overview"),
+            None => login_page(dash, theme, None),
+        },
         ("POST", "/portal/login") => login_post(state, dash, &req, theme).await,
+        ("GET", "/portal/forgot") => forgot_page(dash, theme, None),
+        ("POST", "/portal/forgot") => forgot_post(state, dash, &req, theme),
+        ("GET", "/portal/verify") => verify_page(
+            dash,
+            theme,
+            req.query.get("token").map(|s| s.as_str()),
+            None,
+        ),
+        ("POST", "/portal/verify") => verify_post(state, dash, &req, theme),
+        ("GET", "/portal/reset") => reset_page(
+            dash,
+            theme,
+            req.query.get("token").map(|s| s.as_str()),
+            None,
+        ),
+        ("POST", "/portal/reset") => reset_post(state, dash, &req, theme).await,
         _ => {
             let Some(customer) = current_customer(state, dash, &req) else {
                 return Response::redirect("/portal/login");
@@ -624,6 +815,30 @@ pub(crate) async fn handle_portal(
                     );
                 }
             }
+            // Half-authenticated sessions reach only the MFA
+            // challenge (+ logout above the match would be too
+            // late: logout is a match arm, allowed explicitly).
+            if customer.mfa_pending
+                && !matches!(
+                    (req.method.as_str(), req.path.as_str()),
+                    ("GET", "/portal/mfa/challenge")
+                        | ("POST", "/portal/mfa/challenge")
+                        | ("POST", "/portal/logout")
+                )
+            {
+                return Response::redirect("/portal/mfa/challenge");
+            }
+            // Step-up: sensitive mutations need a fresh MFA proof
+            // when MFA is enabled. Disable/regenerate are exempt
+            // here because they themselves require password+code.
+            if step_up_required(&customer, &req.method, &req.path, now_unix_secs()) {
+                let next = if req.path.starts_with("/portal/domains") {
+                    "/portal/domains"
+                } else {
+                    "/portal/tokens"
+                };
+                return Response::redirect(&format!("/portal/mfa/step-up?next={next}"));
+            }
             let resp = match (req.method.as_str(), req.path.as_str()) {
                 ("POST", "/portal/logout") => {
                     if let Some(id) = req.cookie("tunnello_portal") {
@@ -634,6 +849,10 @@ pub(crate) async fn handle_portal(
                         .with_header("Set-Cookie", cleared_portal_cookie(dash))
                 }
                 ("GET", "/portal/overview") => overview_page(state, dash, theme, &customer, None),
+                ("POST", "/portal/email") => email_change(state, dash, &req, theme, &customer),
+                ("POST", "/portal/email/resend") => {
+                    email_resend(state, dash, &req, theme, &customer)
+                }
                 ("GET", "/portal/tokens") => tokens_page(state, dash, theme, &customer, None),
                 ("POST", "/portal/tokens/create") => {
                     token_create(state, dash, &req, theme, &customer)
@@ -655,6 +874,42 @@ pub(crate) async fn handle_portal(
                 ("GET", "/portal/abuse") => abuse_page(dash, theme, &customer, None),
                 ("POST", "/portal/abuse/report") => {
                     abuse_report(state, dash, &req, theme, &customer)
+                }
+                ("GET", "/portal/security") => {
+                    security_page(state, dash, theme, &customer, None, "")
+                }
+                ("POST", "/portal/mfa/enroll") => {
+                    mfa_enroll_post(state, dash, &req, theme, &customer).await
+                }
+                ("POST", "/portal/mfa/confirm") => {
+                    mfa_confirm_post(state, dash, &req, theme, &customer)
+                }
+                ("POST", "/portal/mfa/cancel") => mfa_cancel_post(state, dash, theme, &customer),
+                ("GET", "/portal/mfa/challenge") => {
+                    if customer.mfa_pending {
+                        mfa_challenge_page(dash, theme, &customer, None)
+                    } else {
+                        Response::redirect("/portal/overview")
+                    }
+                }
+                ("POST", "/portal/mfa/challenge") => {
+                    mfa_challenge_post(state, dash, &req, theme, &customer)
+                }
+                ("GET", "/portal/mfa/step-up") => mfa_step_up_page(
+                    dash,
+                    theme,
+                    &customer,
+                    step_up_next(req.query.get("next")),
+                    None,
+                ),
+                ("POST", "/portal/mfa/step-up") => {
+                    mfa_step_up_post(state, dash, &req, theme, &customer)
+                }
+                ("POST", "/portal/mfa/disable") => {
+                    mfa_disable_post(state, dash, &req, theme, &customer).await
+                }
+                ("POST", "/portal/mfa/recovery/regenerate") => {
+                    mfa_regenerate_post(state, dash, &req, theme, &customer).await
                 }
                 _ => Response::redirect("/portal/overview"),
             };
@@ -720,6 +975,21 @@ async fn register_post(
             )),
         );
     }
+    // Email format errors reveal nothing about existing accounts.
+    let Some(email) = req
+        .form
+        .get("email")
+        .and_then(|raw| normalize_portal_email(raw))
+    else {
+        return register_page(
+            dash,
+            theme,
+            Some((
+                400,
+                "Email chưa hợp lệ. Hãy kiểm tra lại địa chỉ email.".into(),
+            )),
+        );
+    };
     if password.chars().count() < PORTAL_MIN_PASSWORD_CHARS {
         return register_page(
             dash,
@@ -762,25 +1032,52 @@ async fn register_post(
     let Some(store) = state.store() else {
         return unavailable_page(dash, theme);
     };
-    match store.create_portal_customer(
+    match store.create_portal_customer_with_email(
         &username,
         &hash,
+        Some(&email),
         Some(PORTAL_ACCOUNT_MONTHLY_BYTES),
         Some(PORTAL_ACCOUNT_MAX_SESSIONS),
     ) {
-        // Fresh or duplicate: identical page, no auto-login. A
-        // duplicate keeps the original password; the legitimate
-        // owner simply signs in.
-        Ok(_) => login_page(
-            dash,
-            theme,
-            Some((
-                200,
-                "Nếu thông tin hợp lệ, tài khoản đã sẵn sàng. Hãy đăng nhập bằng \
-                 tên và mật khẩu bạn vừa chọn."
-                    .into(),
-            )),
-        ),
+        // Fresh or duplicate (username or email): identical page,
+        // no auto-login. Only a fresh account gets a verify mail —
+        // a duplicate must never mail the existing mailbox
+        // (enumeration + mail-bomb). The legitimate owner simply
+        // signs in.
+        Ok(created) => {
+            if created.is_some() {
+                // The registration mail counts toward the shared
+                // per-mailbox cap (lab.6 pentest: otherwise an
+                // attacker who registers a victim's address, logs
+                // in unverified and resends gets 4 mails/hour to
+                // that mailbox instead of the documented 3). A
+                // capped mailbox still gets the identical page;
+                // the owner can resend once the window slides.
+                let admitted = PortalState::admit(
+                    &dash.portal.mail_guard_email,
+                    crate::dashboard::sha256_hex(&email),
+                    PORTAL_EMAIL_MAX_PER_HOUR,
+                    Duration::from_secs(3600),
+                );
+                if admitted {
+                    issue_and_mail(state, dash, &username, &email, PortalEmailTokenKind::Verify);
+                }
+            } else {
+                // Same token-minting work shape as the fresh path.
+                let _ = crate::dashboard::sha256_hex(&random_hex(32));
+            }
+            login_page(
+                dash,
+                theme,
+                Some((
+                    200,
+                    "Nếu thông tin hợp lệ, tài khoản đã sẵn sàng. Hãy đăng nhập bằng \
+                 tên và mật khẩu bạn vừa chọn. Hãy xác minh email bằng \
+                 link trong hộp thư của bạn."
+                        .into(),
+                )),
+            )
+        }
         Err(_) => register_page(
             dash,
             theme,
@@ -860,17 +1157,678 @@ async fn login_post(
             )),
         );
     };
-    dash.portal.record_login_success(req.peer.ip(), &username);
+    // MFA (lab.6): password alone mints only a short-lived pending
+    // session that can reach the challenge. Missing operator key
+    // or a store error fails closed — never a silent downgrade.
+    let mfa_enabled = match state
+        .store()
+        .map(|store| portal_mfa_status(store, &customer.username, &customer.account_id))
+    {
+        Some(Ok(status)) => status.enabled,
+        _ => {
+            state.audit("portal_mfa_status_unavailable", None, "via=portal");
+            return login_page(
+                dash,
+                theme,
+                Some((
+                    503,
+                    "Đăng nhập tạm thời không dùng được. Hãy thử lại sau.".into(),
+                )),
+            );
+        }
+    };
+    if mfa_enabled && dash.portal_mfa_key().is_none() {
+        state.audit("portal_mfa_key_unavailable", None, "via=portal");
+        return login_page(
+            dash,
+            theme,
+            Some((
+                503,
+                "Xác thực hai lớp tạm thời không dùng được. Hãy liên hệ nhà vận hành.".into(),
+            )),
+        );
+    }
     // Fixation-proof: any pre-login portal session id dies here.
     if let Some(old) = req.cookie("tunnello_portal") {
         dash.portal.drop_session(&old);
     }
+    if mfa_enabled {
+        // Login guards clear only after the MFA proof (challenge
+        // handler), so password-only brute force stays throttled.
+        let session_id =
+            dash.portal
+                .mint_session_mfa(&customer, PORTAL_MFA_PENDING_TTL_SECS, true, 0);
+        state.audit("portal_login_mfa_pending", None, "via=portal");
+        return Response::redirect("/portal/mfa/challenge").with_header(
+            "Set-Cookie",
+            portal_cookie_ttl(dash, &session_id, PORTAL_MFA_PENDING_TTL_SECS as u64),
+        );
+    }
+    dash.portal.record_login_success(req.peer.ip(), &username);
     let session_id = dash
         .portal
         .mint_session(&customer, dash.session_ttl_secs() as i64);
     state.audit("portal_login", None, "via=portal");
     Response::redirect("/portal/overview")
         .with_header("Set-Cookie", portal_cookie(dash, &session_id))
+}
+
+// -- Lab.6 email verification + password reset (mock mail) --------
+//
+// Anti-enumeration contract: the forgot-password response is the
+// same page, status and notice for a known verified mailbox, an
+// unknown address, an unverified/disabled account, a malformed
+// address and a rate-limited request; mail is issued only in the
+// first case. Registration duplicates send no mail. Verify/reset
+// links never consume on GET (mail scanners prefetch links), the
+// POST is CSRF-bound, and every token failure — unknown, expired,
+// replayed, wrong kind — shows one generic message.
+
+/// Mint a 256-bit single-use token, store only its SHA-256, and
+/// hand the raw token to the mock mailer. Issuance eligibility
+/// (exists / enabled / verified-for-reset) is enforced in the
+/// store; `false` here means nothing was issued or mailed. The
+/// mail write runs detached so a slow local outbox cannot change
+/// the response timing shape, and a mock failure is audited
+/// without any identity.
+fn issue_and_mail(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    username: &str,
+    email: &str,
+    kind: PortalEmailTokenKind,
+) -> bool {
+    let token = random_hex(32);
+    let token_hash = crate::dashboard::sha256_hex(&token);
+    let ttl = match kind {
+        PortalEmailTokenKind::Verify => PORTAL_EMAIL_VERIFY_TTL_SECS,
+        PortalEmailTokenKind::Reset => PORTAL_PASSWORD_RESET_TTL_SECS,
+    };
+    let issued = state
+        .store()
+        .map(|store| {
+            store
+                .issue_portal_email_token(username, kind, &token_hash, ttl, now_unix_secs())
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !issued {
+        return false;
+    }
+    // Path-only link: never reflect the request Host header into
+    // mail (host-header injection), the staging operator/customer
+    // prefixes their own portal origin.
+    let mail = match kind {
+        PortalEmailTokenKind::Verify => OutboundMail {
+            to: email.to_string(),
+            subject: "Xác minh email Tunnello".to_string(),
+            body: format!(
+                "Xin chào,\n\n\
+                 Hãy xác minh email cho tài khoản cổng khách hàng Tunnello \
+                 bằng cách mở đường dẫn sau trên cổng khách hàng của bạn \
+                 và bấm xác nhận (link dùng một lần, hết hạn sau 12 giờ):\n\n\
+                 /portal/verify?token={token}\n\n\
+                 Nếu bạn không đăng ký tài khoản này, hãy bỏ qua thư này. \
+                 Đây là thư staging (mock) do nhà vận hành chuyển tay."
+            ),
+        },
+        PortalEmailTokenKind::Reset => OutboundMail {
+            to: email.to_string(),
+            subject: "Đặt lại mật khẩu Tunnello".to_string(),
+            body: format!(
+                "Xin chào,\n\n\
+                 Có yêu cầu đặt lại mật khẩu cho tài khoản cổng khách hàng \
+                 Tunnello gắn với email này. Mở đường dẫn sau trên cổng \
+                 khách hàng của bạn và chọn mật khẩu mới (link dùng một \
+                 lần, hết hạn sau 30 phút; mọi phiên đăng nhập hiện tại \
+                 sẽ bị đăng xuất):\n\n\
+                 /portal/reset?token={token}\n\n\
+                 Nếu bạn không yêu cầu, hãy bỏ qua thư này — mật khẩu \
+                 hiện tại vẫn nguyên. Đây là thư staging (mock) do nhà \
+                 vận hành chuyển tay."
+            ),
+        },
+    };
+    let mailer = dash.portal.mailer.clone();
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        if mailer.send(mail).is_err() {
+            state.audit("portal_mail_mock_failed", None, "via=portal");
+        }
+    });
+    true
+}
+
+/// Shared shell for the public email pages (forgot/verify/reset).
+fn email_page(
+    dash: &DashboardState,
+    theme: &str,
+    title: &str,
+    heading: &str,
+    intro: &str,
+    notice: Option<(u16, String)>,
+    form_html: &str,
+) -> Response {
+    let demo = if dash.demo_label() {
+        " <span class=\"badge demo\">DEMO</span>"
+    } else {
+        ""
+    };
+    let body = format!(
+        "<main class=\"login-wrap\"><section class=\"card login-card\">\
+         <p class=\"brand\">Tunnello{demo}</p>\
+         <h1>{heading}</h1><p class=\"muted\">{intro}</p>{}\
+         {form_html}\
+         <p class=\"muted small\"><a href=\"/portal/login\">Đăng nhập</a> · \
+         <a href=\"/portal/register\">Đăng ký</a></p>\
+         </section></main>",
+        notice_html(&notice)
+    );
+    Response::html(notice_status(&notice), page_shell(title, theme, &body))
+}
+
+fn forgot_page(dash: &DashboardState, theme: &str, notice: Option<(u16, String)>) -> Response {
+    let anon_csrf = random_hex(32);
+    let form = format!(
+        "<form method=\"post\" action=\"/portal/forgot\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{anon_csrf}\">\
+         <label for=\"email\">Email đã xác minh</label>\
+         <input id=\"email\" name=\"email\" type=\"email\" \
+         autocomplete=\"email\" autocapitalize=\"none\" spellcheck=\"false\" \
+         maxlength=\"254\" required autofocus>\
+         <p class=\"help\">Chúng tôi sẽ gửi link đặt lại mật khẩu tới email \
+         này nếu nó gắn với một tài khoản đã xác minh.</p>\
+         <button class=\"btn primary block\" type=\"submit\">Gửi link đặt lại</button>\
+         </form>"
+    );
+    email_page(
+        dash,
+        theme,
+        "Quên mật khẩu cổng khách hàng",
+        "Quên mật khẩu?",
+        "Nhập email bạn đã xác minh khi đăng ký.",
+        notice,
+        &form,
+    )
+    .with_header("Set-Cookie", anon_csrf_cookie(dash, &anon_csrf))
+}
+
+fn forgot_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+) -> Response {
+    if !check_anon_csrf(req) {
+        return forgot_page(
+            dash,
+            theme,
+            Some((403, "Phiên yêu cầu đã hết hạn. Hãy thử lại.".into())),
+        );
+    }
+    // One identical answer for every outcome below. The guards
+    // count unknown/malformed addresses exactly like known ones,
+    // keyed by address hash, so neither the response nor the
+    // rate-limit behaviour can enumerate accounts.
+    let raw = req.form.get("email").cloned().unwrap_or_default();
+    let normalized = normalize_portal_email(&raw);
+    let guard_source = normalized
+        .clone()
+        .unwrap_or_else(|| raw.trim().to_ascii_lowercase());
+    let guard_key = crate::dashboard::sha256_hex(&guard_source);
+    let admitted_ip = PortalState::admit(
+        &dash.portal.mail_guard_ip,
+        req.peer.ip(),
+        PORTAL_REGISTER_MAX_PER_HOUR,
+        Duration::from_secs(3600),
+    );
+    let admitted_email = PortalState::admit(
+        &dash.portal.mail_guard_email,
+        guard_key,
+        PORTAL_EMAIL_MAX_PER_HOUR,
+        Duration::from_secs(3600),
+    );
+    state.audit("portal_password_reset_requested", None, "via=portal");
+    if admitted_ip && admitted_email {
+        if let Some(email) = &normalized {
+            if let Some(customer) = state
+                .store()
+                .and_then(|store| store.get_portal_customer_by_email(email).ok().flatten())
+            {
+                // Store re-checks enabled + verified; an unverified
+                // or disabled account issues nothing.
+                issue_and_mail(
+                    state,
+                    dash,
+                    &customer.username,
+                    email,
+                    PortalEmailTokenKind::Reset,
+                );
+            } else {
+                let _ = crate::dashboard::sha256_hex(&random_hex(32));
+            }
+        }
+    }
+    forgot_page(
+        dash,
+        theme,
+        Some((
+            200,
+            "Nếu email này gắn với một tài khoản đã xác minh, link đặt lại \
+             mật khẩu đã được gửi. Hãy kiểm tra hộp thư của bạn."
+                .into(),
+        )),
+    )
+}
+
+fn verify_page(
+    dash: &DashboardState,
+    theme: &str,
+    token: Option<&str>,
+    notice: Option<(u16, String)>,
+) -> Response {
+    let anon_csrf = random_hex(32);
+    // GET never consumes or validates the token (prefetch-safe,
+    // no validity oracle): the customer confirms with a POST.
+    let form = format!(
+        "<form method=\"post\" action=\"/portal/verify\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{anon_csrf}\">\
+         <input type=\"hidden\" name=\"token\" value=\"{}\">\
+         <button class=\"btn primary block\" type=\"submit\">Xác minh email</button>\
+         </form>",
+        esc(token.unwrap_or_default())
+    );
+    email_page(
+        dash,
+        theme,
+        "Xác minh email cổng khách hàng",
+        "Xác minh email",
+        "Bấm nút dưới đây để xác nhận đây là hộp thư của bạn. \
+         Link dùng một lần và hết hạn sau 12 giờ.",
+        notice,
+        &form,
+    )
+    .with_header("Set-Cookie", anon_csrf_cookie(dash, &anon_csrf))
+}
+
+fn token_submit_admitted(dash: &DashboardState, req: &Request) -> bool {
+    PortalState::admit(
+        &dash.portal.token_submit_guard,
+        req.peer.ip(),
+        PORTAL_EMAIL_TOKEN_SUBMIT_MAX_PER_HOUR,
+        Duration::from_secs(3600),
+    )
+}
+
+/// A presented token is well-formed only as 64 lowercase hex
+/// (256-bit). Malformed shapes take the same generic failure as
+/// unknown/expired/replayed tokens.
+fn presented_token_hash(req: &Request) -> Option<String> {
+    let token = req.form.get("token")?.trim();
+    let ok = token.len() == 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    ok.then(|| crate::dashboard::sha256_hex(token))
+}
+
+fn verify_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+) -> Response {
+    if !check_anon_csrf(req) {
+        return verify_page(
+            dash,
+            theme,
+            req.form.get("token").map(|s| s.as_str()),
+            Some((
+                403,
+                "Phiên xác minh đã hết hạn. Hãy mở lại link trong thư.".into(),
+            )),
+        );
+    }
+    let consumed = token_submit_admitted(dash, req)
+        && presented_token_hash(req)
+            .and_then(|hash| {
+                state.store().map(|store| {
+                    store
+                        .consume_portal_email_verify(&hash, now_unix_secs())
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+    if consumed {
+        login_page(
+            dash,
+            theme,
+            Some((
+                200,
+                "Email đã được xác minh. Hãy đăng nhập để tiếp tục.".into(),
+            )),
+        )
+    } else {
+        state.audit("portal_email_verify_failed", None, "via=portal");
+        verify_page(
+            dash,
+            theme,
+            None,
+            Some((
+                400,
+                "Link xác minh không còn hiệu lực. Hãy đăng nhập và gửi lại \
+                 link mới từ trang Tổng quan."
+                    .into(),
+            )),
+        )
+    }
+}
+
+fn reset_page(
+    dash: &DashboardState,
+    theme: &str,
+    token: Option<&str>,
+    notice: Option<(u16, String)>,
+) -> Response {
+    let anon_csrf = random_hex(32);
+    let form = format!(
+        "<form method=\"post\" action=\"/portal/reset\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{anon_csrf}\">\
+         <input type=\"hidden\" name=\"token\" value=\"{}\">\
+         <label for=\"password\">Mật khẩu mới</label>\
+         <input id=\"password\" name=\"password\" type=\"password\" \
+         autocomplete=\"new-password\" required autofocus>\
+         <p class=\"help\">Ít nhất {PORTAL_MIN_PASSWORD_CHARS} ký tự. \
+         Đặt lại xong, mọi phiên đăng nhập hiện tại sẽ bị đăng xuất.</p>\
+         <button class=\"btn primary block\" type=\"submit\">Đặt mật khẩu mới</button>\
+         </form>",
+        esc(token.unwrap_or_default())
+    );
+    email_page(
+        dash,
+        theme,
+        "Đặt lại mật khẩu cổng khách hàng",
+        "Đặt lại mật khẩu",
+        "Chọn mật khẩu mới cho tài khoản của bạn. Link dùng một lần \
+         và hết hạn sau 30 phút.",
+        notice,
+        &form,
+    )
+    .with_header("Set-Cookie", anon_csrf_cookie(dash, &anon_csrf))
+}
+
+async fn reset_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+) -> Response {
+    if !check_anon_csrf(req) {
+        return reset_page(
+            dash,
+            theme,
+            req.form.get("token").map(|s| s.as_str()),
+            Some((
+                403,
+                "Phiên đặt lại đã hết hạn. Hãy mở lại link trong thư.".into(),
+            )),
+        );
+    }
+    let password = req.form.get("password").cloned().unwrap_or_default();
+    // Format first: a too-short password must not burn the token.
+    if password.chars().count() < PORTAL_MIN_PASSWORD_CHARS {
+        return reset_page(
+            dash,
+            theme,
+            req.form.get("token").map(|s| s.as_str()),
+            Some((
+                400,
+                format!("Mật khẩu cần ít nhất {PORTAL_MIN_PASSWORD_CHARS} ký tự."),
+            )),
+        );
+    }
+    if !token_submit_admitted(dash, req) {
+        state.audit("portal_password_reset_failed", None, "via=portal");
+        return reset_page(
+            dash,
+            theme,
+            None,
+            Some((
+                400,
+                "Link đặt lại không còn hiệu lực. Hãy yêu cầu link mới.".into(),
+            )),
+        );
+    }
+    // Hash before knowing whether the token is live, through the
+    // shared gate: live and dead links cost the same Argon2 work.
+    let hash = match dash
+        .argon2_gate()
+        .run(move || hash_admin_password(&password))
+        .await
+    {
+        Ok(Ok(hash)) => hash,
+        Ok(Err(_)) => {
+            return reset_page(
+                dash,
+                theme,
+                req.form.get("token").map(|s| s.as_str()),
+                Some((400, "Mật khẩu chưa hợp lệ. Hãy thử mật khẩu khác.".into())),
+            )
+        }
+        Err(Argon2Busy) => {
+            state.audit("portal_password_reset_argon2_busy", None, "via=portal");
+            return reset_page(
+                dash,
+                theme,
+                req.form.get("token").map(|s| s.as_str()),
+                Some((
+                    429,
+                    "Hệ thống đang bận. Hãy đợi vài giây rồi thử lại.".into(),
+                )),
+            )
+            .with_header("Retry-After", "2".to_string());
+        }
+    };
+    let consumed = presented_token_hash(req)
+        .and_then(|token_hash| {
+            state.store().map(|store| {
+                store
+                    .consume_portal_password_reset(&token_hash, &hash, now_unix_secs())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if consumed {
+        // The store bumped the session generation: every live
+        // portal session (including any on this browser) is dead.
+        login_page(
+            dash,
+            theme,
+            Some((
+                200,
+                "Mật khẩu đã được đặt lại. Hãy đăng nhập bằng mật khẩu mới.".into(),
+            )),
+        )
+        .with_header("Set-Cookie", cleared_portal_cookie(dash))
+    } else {
+        state.audit("portal_password_reset_failed", None, "via=portal");
+        reset_page(
+            dash,
+            theme,
+            None,
+            Some((
+                400,
+                "Link đặt lại không còn hiệu lực. Hãy yêu cầu link mới.".into(),
+            )),
+        )
+    }
+}
+
+/// Logged-in: set/change the mailbox. Changing resets
+/// verification and kills outstanding links (store-enforced);
+/// a fresh verify mail goes to the new address.
+fn email_change(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    let Some(email) = req
+        .form
+        .get("email")
+        .and_then(|raw| normalize_portal_email(raw))
+    else {
+        return overview_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some((
+                400,
+                "Email chưa hợp lệ. Hãy kiểm tra lại địa chỉ email.".into(),
+            )),
+        );
+    };
+    if customer.email.as_deref() == Some(email.as_str()) {
+        return overview_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some((200, "Email của bạn giữ nguyên như hiện tại.".into())),
+        );
+    }
+    let admitted_customer = PortalState::admit(
+        &dash.portal.resend_guard,
+        customer.username.clone(),
+        PORTAL_EMAIL_RESEND_MAX_PER_HOUR,
+        Duration::from_secs(3600),
+    );
+    let admitted_email = PortalState::admit(
+        &dash.portal.mail_guard_email,
+        crate::dashboard::sha256_hex(&email),
+        PORTAL_EMAIL_MAX_PER_HOUR,
+        Duration::from_secs(3600),
+    );
+    if !admitted_customer || !admitted_email {
+        return overview_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some((
+                429,
+                "Bạn đổi/gửi lại email quá nhiều lần. Hãy đợi một lúc rồi thử lại.".into(),
+            )),
+        )
+        .with_header("Retry-After", "3600".to_string());
+    }
+    let changed = state
+        .store()
+        .map(|store| {
+            store
+                .set_portal_customer_email(&customer.username, &email)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if !changed {
+        // Unknown customer and another customer's mailbox read
+        // the same to a logged-in prober.
+        return overview_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some((
+                400,
+                "Email này chưa dùng được. Hãy thử địa chỉ khác.".into(),
+            )),
+        );
+    }
+    issue_and_mail(
+        state,
+        dash,
+        &customer.username,
+        &email,
+        PortalEmailTokenKind::Verify,
+    );
+    // Re-read so the page shows the new unverified state.
+    let refreshed = Customer {
+        username: customer.username.clone(),
+        account_id: customer.account_id.clone(),
+        csrf: customer.csrf.clone(),
+        suspended: customer.suspended,
+        mfa_enabled: customer.mfa_enabled,
+        mfa_pending: customer.mfa_pending,
+        mfa_verified_at: customer.mfa_verified_at,
+        session_id: customer.session_id.clone(),
+        email: Some(email),
+        email_verified: false,
+    };
+    overview_page(
+        state,
+        dash,
+        theme,
+        &refreshed,
+        Some((
+            200,
+            "Đã cập nhật email. Hãy xác minh bằng link trong hộp thư mới.".into(),
+        )),
+    )
+}
+
+/// Logged-in: resend the verify link. The notice is generic; mail
+/// is issued only while the mailbox is still unverified.
+fn email_resend(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    let _ = req;
+    let admitted_customer = PortalState::admit(
+        &dash.portal.resend_guard,
+        customer.username.clone(),
+        PORTAL_EMAIL_RESEND_MAX_PER_HOUR,
+        Duration::from_secs(3600),
+    );
+    let admitted_email = customer
+        .email
+        .as_ref()
+        .map(|email| {
+            PortalState::admit(
+                &dash.portal.mail_guard_email,
+                crate::dashboard::sha256_hex(email),
+                PORTAL_EMAIL_MAX_PER_HOUR,
+                Duration::from_secs(3600),
+            )
+        })
+        .unwrap_or(false);
+    if admitted_customer && admitted_email && !customer.email_verified {
+        if let Some(email) = &customer.email {
+            issue_and_mail(
+                state,
+                dash,
+                &customer.username,
+                email,
+                PortalEmailTokenKind::Verify,
+            );
+        }
+    }
+    overview_page(
+        state,
+        dash,
+        theme,
+        customer,
+        Some((
+            200,
+            "Nếu email của bạn chưa xác minh, link xác minh mới đã được gửi. \
+             Link cũ không còn hiệu lực."
+                .into(),
+        )),
+    )
 }
 
 fn own_tokens(state: &Arc<BrokerState>, customer: &Customer) -> Vec<TokenRecord> {
@@ -939,6 +1897,42 @@ fn overview_page(
         .store()
         .and_then(|s| s.get_account(&customer.account_id).ok().flatten());
     let cap = account.as_ref().and_then(|a| a.monthly_bytes);
+    // Lab.6 email card: own mailbox + verification state, resend
+    // while unverified, and the change form (changing resets
+    // verification and kills outstanding links).
+    let email_status = match (&customer.email, customer.email_verified) {
+        (Some(email), true) => format!(
+            "<p><strong>{}</strong> <span class=\"badge ok\">Đã xác minh</span></p>\
+             <p class=\"muted\">Quên mật khẩu có thể đặt lại qua email này.</p>",
+            esc(email)
+        ),
+        (Some(email), false) => format!(
+            "<p><strong>{}</strong> <span class=\"badge warn\">Chưa xác minh</span></p>\
+             <p class=\"muted\">Hãy mở link xác minh trong hộp thư. Đặt lại mật \
+             khẩu qua email chỉ hoạt động sau khi xác minh.</p>\
+             <form method=\"post\" action=\"/portal/email/resend\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+             <button class=\"btn\" type=\"submit\">Gửi lại link xác minh</button></form>",
+            esc(email),
+            customer.csrf
+        ),
+        (None, _) => "<p class=\"muted\">Tài khoản chưa có email. Hãy thêm email \
+             để xác minh và dùng khi quên mật khẩu.</p>"
+            .to_string(),
+    };
+    let email_card = format!(
+        "<section class=\"card\"><h2>Email</h2>{email_status}\
+         <form method=\"post\" action=\"/portal/email\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <label for=\"portal-email\">Đổi email</label>\
+         <input id=\"portal-email\" name=\"email\" type=\"email\" \
+         autocomplete=\"email\" autocapitalize=\"none\" spellcheck=\"false\" \
+         maxlength=\"254\" required>\
+         <p class=\"help\">Đổi email sẽ cần xác minh lại; link đã gửi tới \
+         địa chỉ cũ không còn hiệu lực.</p>\
+         <button class=\"btn\" type=\"submit\">Cập nhật email</button></form></section>",
+        customer.csrf
+    );
     let content = format!(
         "{}{}\
          <div class=\"grid\">\
@@ -957,7 +1951,7 @@ fn overview_page(
          với token đó. Tên miền riêng gắn vào token HTTP và xác minh bằng DNS.</p>\
          <p><a class=\"btn primary\" href=\"/portal/tokens\">Tạo token</a> \
          <a class=\"btn\" href=\"/portal/domains\">Thêm tên miền</a> \
-         <a class=\"btn\" href=\"/portal/quota\">Xem quota</a></p></section>",
+         <a class=\"btn\" href=\"/portal/quota\">Xem quota</a></p></section>{email_card}",
         page_head(
             "Tổng quan",
             "Token, tên miền và quota của riêng tài khoản của bạn.",
@@ -1814,6 +2808,847 @@ fn abuse_report(
     }
 }
 
+/// Sensitive mutations needing a fresh MFA proof (step-up) when
+/// MFA is enabled. Disable/regenerate are exempt: they themselves
+/// require password + a fresh code.
+fn step_up_required(customer: &Customer, method: &str, path: &str, now: i64) -> bool {
+    customer.mfa_enabled
+        && matches!(
+            (method, path),
+            ("POST", "/portal/tokens/create")
+                | ("POST", "/portal/tokens/revoke")
+                | ("POST", "/portal/email")
+                | ("POST", "/portal/domains/create")
+                | ("POST", "/portal/domains/revoke")
+        )
+        && now - customer.mfa_verified_at > PORTAL_MFA_STEP_UP_SECS
+}
+
+// ---------------------------------------------------------------------------
+// Portal MFA (lab.6): enrol/confirm/disable, login challenge, step-up.
+// Core state machine + persistence live in `crate::portal_mfa`; these
+// handlers own only HTTP shape, password re-verification (shared
+// Argon2 gate) and session rotation. Every handler acts on the
+// session-derived customer — form fields never name an account.
+// ---------------------------------------------------------------------------
+
+fn mfa_status_of(
+    state: &Arc<BrokerState>,
+    customer: &Customer,
+) -> Option<crate::portal_mfa::PortalMfaStatus> {
+    state
+        .store()
+        .and_then(|s| portal_mfa_status(s, &customer.username, &customer.account_id).ok())
+}
+
+/// Generic, secret-free MFA failure page (security page context).
+fn mfa_error_notice(err: &PortalMfaError) -> (u16, String) {
+    match err {
+        PortalMfaError::BadCode => (
+            401,
+            "Mã xác thực chưa đúng hoặc đã được dùng. Hãy thử mã mới.".into(),
+        ),
+        PortalMfaError::Locked { retry_after_secs } => (
+            429,
+            format!("Sai mã quá nhiều lần. Hãy đợi khoảng {retry_after_secs} giây rồi thử lại."),
+        ),
+        PortalMfaError::KeyUnavailable => (
+            503,
+            "Xác thực hai lớp tạm thời không dùng được. Hãy liên hệ nhà vận hành.".into(),
+        ),
+        PortalMfaError::AlreadyEnabled => (
+            409,
+            "Xác thực hai lớp đã được bật cho tài khoản này.".into(),
+        ),
+        PortalMfaError::NotEnabled | PortalMfaError::NoPending => (
+            409,
+            "Chưa có yêu cầu bật xác thực hai lớp đang chờ. Hãy bắt đầu lại.".into(),
+        ),
+        PortalMfaError::PendingExpired => (
+            409,
+            "Yêu cầu bật xác thực hai lớp đã hết hạn. Hãy bắt đầu lại.".into(),
+        ),
+        PortalMfaError::TenantMismatch | PortalMfaError::Store(_) => (
+            503,
+            "Xác thực hai lớp tạm thời không dùng được. Hãy thử lại sau.".into(),
+        ),
+    }
+}
+
+/// Re-verify the account password through the shared Argon2 gate.
+/// `Err(response)` is a ready-to-return busy page (429, fail-closed,
+/// never counted as a wrong password).
+async fn verify_customer_password(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    theme: &str,
+    customer: &Customer,
+    password: String,
+) -> Result<bool, Response> {
+    let phc = state
+        .store()
+        .and_then(|s| s.get_portal_customer(&customer.username).ok().flatten())
+        .map(|c| c.password_hash)
+        .unwrap_or_else(|| dash.portal.dummy_hash.clone());
+    match dash
+        .argon2_gate()
+        .run(move || verify_admin_password(&phc, &password))
+        .await
+    {
+        Ok(ok) => Ok(ok),
+        Err(Argon2Busy) => Err(security_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some((
+                429,
+                "Hệ thống đang bận xác thực. Hãy đợi vài giây rồi thử lại.".into(),
+            )),
+            "",
+        )
+        .with_header("Retry-After", "2".to_string())),
+    }
+}
+
+/// Rotate the acting session after an MFA state change (confirm /
+/// disable / regenerate bumped the store generation, killing every
+/// other session): drop the old id, mint a fresh full session.
+fn rotate_after_mfa_change(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    customer: &Customer,
+) -> Option<String> {
+    dash.portal.drop_session(&customer.session_id);
+    let fresh = state
+        .store()?
+        .get_portal_customer(&customer.username)
+        .ok()
+        .flatten()?;
+    let session_id = dash.portal.mint_session_mfa(
+        &fresh,
+        dash.session_ttl_secs() as i64,
+        false,
+        now_unix_secs(),
+    );
+    Some(portal_cookie(dash, &session_id))
+}
+
+fn recovery_codes_html(codes: &[String]) -> String {
+    let items: String = codes
+        .iter()
+        .map(|c| format!("<li><code>{}</code></li>", esc(c)))
+        .collect();
+    format!(
+        "<section class=\"card narrow\"><h2>Mã khôi phục — chỉ hiện một lần</h2>\
+         <p class=\"alert danger\" role=\"alert\">Hãy lưu các mã này ở nơi an toàn \
+         ngay bây giờ. Mỗi mã dùng được đúng một lần khi mất ứng dụng xác thực; \
+         máy chủ chỉ lưu bản băm nên không thể hiện lại.</p>\
+         <ol>{items}</ol></section>"
+    )
+}
+
+fn security_page(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    theme: &str,
+    customer: &Customer,
+    notice: Option<(u16, String)>,
+    extra_html: &str,
+) -> Response {
+    let status = mfa_status_of(state, customer);
+    let key_ready = dash.portal_mfa_key().is_some();
+    let csrf = &customer.csrf;
+    let body = match status {
+        Some(s) if s.enabled => format!(
+            "<section class=\"card narrow\"><h2>Xác thực hai lớp: đang bật</h2>\
+             <p class=\"muted\">Đăng nhập cần thêm mã 6 số từ ứng dụng xác thực \
+             (hoặc một mã khôi phục). Còn <strong>{}</strong> mã khôi phục chưa dùng. \
+             Thao tác nhạy cảm (tạo/thu hồi token, tên miền) cần mã mới nếu lần \
+             xác thực gần nhất đã quá {} phút.</p></section>\
+             <section class=\"card narrow\"><h2>Tạo lại mã khôi phục</h2>\
+             <p class=\"muted\">Cần mật khẩu và mã xác thực hiện tại. Mọi mã khôi \
+             phục cũ sẽ hết hiệu lực ngay.</p>\
+             <form method=\"post\" action=\"/portal/mfa/recovery/regenerate\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <label for=\"regen_password\">Mật khẩu</label>\
+             <input id=\"regen_password\" name=\"password\" type=\"password\" \
+             autocomplete=\"current-password\" required>\
+             <label for=\"regen_code\">Mã xác thực</label>\
+             <input id=\"regen_code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
+             autocomplete=\"one-time-code\" required>\
+             <button class=\"btn\" type=\"submit\">Tạo mã khôi phục mới</button>\
+             </form></section>\
+             <section class=\"card narrow\"><h2>Tắt xác thực hai lớp</h2>\
+             <p class=\"muted\">Cần mật khẩu và mã xác thực (hoặc mã khôi phục). \
+             Tắt xong, mọi phiên đăng nhập khác sẽ bị đăng xuất.</p>\
+             <form method=\"post\" action=\"/portal/mfa/disable\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <label for=\"disable_password\">Mật khẩu</label>\
+             <input id=\"disable_password\" name=\"password\" type=\"password\" \
+             autocomplete=\"current-password\" required>\
+             <label for=\"disable_code\">Mã xác thực hoặc mã khôi phục</label>\
+             <input id=\"disable_code\" name=\"code\" type=\"text\" \
+             autocomplete=\"one-time-code\" required>\
+             <button class=\"btn danger\" type=\"submit\">Tắt xác thực hai lớp</button>\
+             </form></section>",
+            s.recovery_remaining,
+            PORTAL_MFA_STEP_UP_SECS / 60,
+        ),
+        Some(s) if s.pending => format!(
+            "<section class=\"card narrow\"><h2>Hoàn tất bật xác thực hai lớp</h2>\
+             <p class=\"muted\">Nhập mã 6 số từ ứng dụng xác thực để xác nhận. \
+             Yêu cầu đang chờ hết hạn sau {} phút kể từ lúc bắt đầu; mã bí mật \
+             không hiện lại ở trang này — mất mã thì huỷ và bắt đầu lại.</p>\
+             <form method=\"post\" action=\"/portal/mfa/confirm\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <label for=\"confirm_code\">Mã xác thực</label>\
+             <input id=\"confirm_code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
+             autocomplete=\"one-time-code\" required autofocus>\
+             <button class=\"btn primary\" type=\"submit\">Xác nhận bật</button></form>\
+             <form method=\"post\" action=\"/portal/mfa/cancel\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <button class=\"btn\" type=\"submit\">Huỷ yêu cầu đang chờ</button>\
+             </form></section>",
+            PORTAL_MFA_ENROLL_TTL_SECS / 60,
+        ),
+        _ if !key_ready => "<section class=\"card narrow\">\
+             <h2>Xác thực hai lớp: chưa sẵn sàng</h2>\
+             <p class=\"muted\">Nhà vận hành chưa cấu hình khoá mã hoá cho xác thực \
+             hai lớp của cổng khách hàng nên chưa bật được. Hãy liên hệ nhà vận hành.</p>\
+             </section>"
+            .to_string(),
+        _ => format!(
+            "<section class=\"card narrow\"><h2>Xác thực hai lớp: đang tắt</h2>\
+             <p class=\"muted\">Bật để đăng nhập cần thêm mã 6 số từ ứng dụng xác \
+             thực (Google Authenticator, 1Password…) kèm mã khôi phục dùng một lần. \
+             Cần nhập lại mật khẩu để bắt đầu.</p>\
+             <form method=\"post\" action=\"/portal/mfa/enroll\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <label for=\"enroll_password\">Mật khẩu</label>\
+             <input id=\"enroll_password\" name=\"password\" type=\"password\" \
+             autocomplete=\"current-password\" required>\
+             <button class=\"btn primary\" type=\"submit\">Bắt đầu bật xác thực hai lớp</button>\
+             </form></section>"
+        ),
+    };
+    let content = format!(
+        "{}{}{extra_html}{body}",
+        page_head(
+            "Bảo mật tài khoản",
+            "Xác thực hai lớp (TOTP) cho riêng tài khoản cổng khách hàng của bạn.",
+            ""
+        ),
+        notice_html(&notice),
+    );
+    Response::html(
+        notice_status(&notice),
+        layout(
+            dash,
+            "Bảo mật tài khoản",
+            "security",
+            theme,
+            customer,
+            &content,
+        ),
+    )
+}
+
+async fn mfa_enroll_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    let Some(key) = dash.portal_mfa_key() else {
+        return security_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some(mfa_error_notice(&PortalMfaError::KeyUnavailable)),
+            "",
+        );
+    };
+    if !PortalState::admit(
+        &dash.portal.mfa_enroll_guard,
+        customer.username.clone(),
+        PORTAL_MFA_ENROLL_MAX_PER_HOUR,
+        Duration::from_secs(3600),
+    ) {
+        state.audit("portal_mfa_enroll_rate_limited", None, "via=portal");
+        return security_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some((
+                429,
+                "Bắt đầu bật xác thực hai lớp quá nhiều lần. Hãy đợi một lúc rồi thử lại.".into(),
+            )),
+            "",
+        )
+        .with_header("Retry-After", "3600".to_string());
+    }
+    let password = req.form.get("password").cloned().unwrap_or_default();
+    match verify_customer_password(state, dash, theme, customer, password).await {
+        Ok(true) => {}
+        Ok(false) => {
+            dash.portal
+                .record_login_failure(req.peer.ip(), &customer.username);
+            state.audit("portal_mfa_enroll_bad_password", None, "via=portal");
+            return security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some((401, "Mật khẩu chưa đúng. Hãy thử lại.".into())),
+                "",
+            );
+        }
+        Err(resp) => return resp,
+    }
+    let Some(store) = state.store() else {
+        return unavailable_page(dash, theme);
+    };
+    match portal_mfa_begin_enroll(
+        store,
+        key,
+        &customer.username,
+        &customer.account_id,
+        now_unix_secs(),
+    ) {
+        Ok(enroll) => {
+            state.audit("portal_mfa_enroll_start", None, "via=portal");
+            let extra = format!(
+                "<section class=\"card narrow\"><h2>Thêm vào ứng dụng xác thực</h2>\
+                 <p class=\"muted\">Nhập mã bí mật này vào ứng dụng xác thực \
+                 (chỉ hiện một lần, hết hạn sau {} phút), rồi nhập mã 6 số để xác nhận:</p>\
+                 <p><code>{}</code></p>\
+                 <p class=\"muted small\">Liên kết otpauth:</p>\
+                 <p><code>{}</code></p></section>",
+                PORTAL_MFA_ENROLL_TTL_SECS / 60,
+                esc(&enroll.secret_base32),
+                esc(&enroll.otpauth_uri),
+            );
+            security_page(state, dash, theme, customer, None, &extra)
+        }
+        Err(err) => {
+            state.audit(
+                "portal_mfa_enroll_refused",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some(mfa_error_notice(&err)),
+                "",
+            )
+        }
+    }
+}
+
+fn mfa_confirm_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    let Some(key) = dash.portal_mfa_key() else {
+        return security_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some(mfa_error_notice(&PortalMfaError::KeyUnavailable)),
+            "",
+        );
+    };
+    let Some(store) = state.store() else {
+        return unavailable_page(dash, theme);
+    };
+    let code = req.form.get("code").cloned().unwrap_or_default();
+    match portal_mfa_confirm_enroll(
+        store,
+        key,
+        &customer.username,
+        &customer.account_id,
+        &code,
+        now_unix_secs(),
+    ) {
+        Ok(codes) => {
+            state.audit("portal_mfa_enroll_confirm", None, "via=portal");
+            let extra = recovery_codes_html(&codes);
+            let resp = security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some((
+                    200,
+                    "Đã bật xác thực hai lớp. Các phiên đăng nhập khác đã bị đăng xuất.".into(),
+                )),
+                &extra,
+            );
+            match rotate_after_mfa_change(state, dash, customer) {
+                Some(cookie) => resp.with_header("Set-Cookie", cookie),
+                None => Response::redirect("/portal/login"),
+            }
+        }
+        Err(err) => {
+            state.audit(
+                "portal_mfa_enroll_confirm_failed",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            let resp = security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some(mfa_error_notice(&err)),
+                "",
+            );
+            if let PortalMfaError::Locked { retry_after_secs } = err {
+                resp.with_header("Retry-After", retry_after_secs.to_string())
+            } else {
+                resp
+            }
+        }
+    }
+}
+
+fn mfa_cancel_post(
+    state: &Arc<BrokerState>,
+    _dash: &Arc<DashboardState>,
+    _theme: &str,
+    customer: &Customer,
+) -> Response {
+    if let Some(store) = state.store() {
+        let _ = portal_mfa_cancel_pending(
+            store,
+            &customer.username,
+            &customer.account_id,
+            now_unix_secs(),
+        );
+    }
+    state.audit("portal_mfa_enroll_cancel", None, "via=portal");
+    Response::redirect("/portal/security")
+}
+
+async fn mfa_disable_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    let Some(key) = dash.portal_mfa_key() else {
+        return security_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some(mfa_error_notice(&PortalMfaError::KeyUnavailable)),
+            "",
+        );
+    };
+    let password = req.form.get("password").cloned().unwrap_or_default();
+    match verify_customer_password(state, dash, theme, customer, password).await {
+        Ok(true) => {}
+        Ok(false) => {
+            dash.portal
+                .record_login_failure(req.peer.ip(), &customer.username);
+            state.audit("portal_mfa_disable_bad_password", None, "via=portal");
+            return security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some((
+                    401,
+                    "Mật khẩu chưa đúng. Xác thực hai lớp vẫn đang bật.".into(),
+                )),
+                "",
+            );
+        }
+        Err(resp) => return resp,
+    }
+    let Some(store) = state.store() else {
+        return unavailable_page(dash, theme);
+    };
+    let code = req.form.get("code").cloned().unwrap_or_default();
+    match portal_mfa_disable(
+        store,
+        key,
+        &customer.username,
+        &customer.account_id,
+        &code,
+        now_unix_secs(),
+    ) {
+        Ok(proof) => {
+            state.audit(
+                "portal_mfa_disable",
+                None,
+                &format!("via=portal proof={}", proof.audit_tag()),
+            );
+            let resp = security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some((
+                    200,
+                    "Đã tắt xác thực hai lớp. Các phiên đăng nhập khác đã bị đăng xuất.".into(),
+                )),
+                "",
+            );
+            match rotate_after_mfa_change(state, dash, customer) {
+                Some(cookie) => resp.with_header("Set-Cookie", cookie),
+                None => Response::redirect("/portal/login"),
+            }
+        }
+        Err(err) => {
+            state.audit(
+                "portal_mfa_disable_failed",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some(mfa_error_notice(&err)),
+                "",
+            )
+        }
+    }
+}
+
+async fn mfa_regenerate_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    let Some(key) = dash.portal_mfa_key() else {
+        return security_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some(mfa_error_notice(&PortalMfaError::KeyUnavailable)),
+            "",
+        );
+    };
+    let password = req.form.get("password").cloned().unwrap_or_default();
+    match verify_customer_password(state, dash, theme, customer, password).await {
+        Ok(true) => {}
+        Ok(false) => {
+            dash.portal
+                .record_login_failure(req.peer.ip(), &customer.username);
+            state.audit("portal_mfa_recovery_regen_bad_password", None, "via=portal");
+            return security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some((
+                    401,
+                    "Mật khẩu chưa đúng. Mã khôi phục cũ vẫn còn hiệu lực.".into(),
+                )),
+                "",
+            );
+        }
+        Err(resp) => return resp,
+    }
+    let Some(store) = state.store() else {
+        return unavailable_page(dash, theme);
+    };
+    let code = req.form.get("code").cloned().unwrap_or_default();
+    // Fresh MFA proof first (consumed), then replace the code set.
+    match portal_mfa_verify(
+        store,
+        key,
+        &customer.username,
+        &customer.account_id,
+        &code,
+        now_unix_secs(),
+    ) {
+        Ok(proof) => {
+            match portal_mfa_regenerate_recovery(
+                store,
+                &customer.username,
+                &customer.account_id,
+                now_unix_secs(),
+            ) {
+                Ok(codes) => {
+                    state.audit(
+                        "portal_mfa_recovery_regenerate",
+                        None,
+                        &format!("via=portal proof={}", proof.audit_tag()),
+                    );
+                    let extra = recovery_codes_html(&codes);
+                    let resp = security_page(
+                        state,
+                        dash,
+                        theme,
+                        customer,
+                        Some((
+                            200,
+                            "Đã tạo mã khôi phục mới; mọi mã cũ đã hết hiệu lực.".into(),
+                        )),
+                        &extra,
+                    );
+                    match rotate_after_mfa_change(state, dash, customer) {
+                        Some(cookie) => resp.with_header("Set-Cookie", cookie),
+                        None => Response::redirect("/portal/login"),
+                    }
+                }
+                Err(err) => security_page(
+                    state,
+                    dash,
+                    theme,
+                    customer,
+                    Some(mfa_error_notice(&err)),
+                    "",
+                ),
+            }
+        }
+        Err(err) => {
+            state.audit(
+                "portal_mfa_recovery_regen_failed",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            security_page(
+                state,
+                dash,
+                theme,
+                customer,
+                Some(mfa_error_notice(&err)),
+                "",
+            )
+        }
+    }
+}
+
+fn mfa_challenge_page(
+    dash: &DashboardState,
+    theme: &str,
+    customer: &Customer,
+    notice: Option<(u16, String)>,
+) -> Response {
+    let demo = if dash.demo_label() {
+        " <span class=\"badge demo\">DEMO</span>"
+    } else {
+        ""
+    };
+    let body = format!(
+        "<main class=\"login-wrap\"><section class=\"card login-card\">\
+         <p class=\"brand\">Tunnello{demo}</p>\
+         <h1>Xác thực hai lớp</h1>\
+         <p class=\"muted\">Tài khoản <strong>{}</strong> đã bật xác thực hai lớp. \
+         Nhập mã 6 số từ ứng dụng xác thực, hoặc một mã khôi phục.</p>{}\
+         <form method=\"post\" action=\"/portal/mfa/challenge\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <label for=\"code\">Mã xác thực</label>\
+         <input id=\"code\" name=\"code\" type=\"text\" autocomplete=\"one-time-code\" \
+         required autofocus>\
+         <button class=\"btn primary block\" type=\"submit\">Tiếp tục</button></form>\
+         <form method=\"post\" action=\"/portal/logout\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <button class=\"btn block\" type=\"submit\">Đăng xuất</button></form>\
+         </section></main>",
+        esc(&customer.username),
+        notice_html(&notice),
+        customer.csrf,
+        customer.csrf,
+    );
+    Response::html(
+        notice_status(&notice),
+        page_shell("Xác thực hai lớp", theme, &body),
+    )
+}
+
+fn mfa_challenge_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    let Some(key) = dash.portal_mfa_key() else {
+        state.audit("portal_mfa_key_unavailable", None, "via=portal");
+        return mfa_challenge_page(
+            dash,
+            theme,
+            customer,
+            Some(mfa_error_notice(&PortalMfaError::KeyUnavailable)),
+        );
+    };
+    let Some(store) = state.store() else {
+        return unavailable_page(dash, theme);
+    };
+    let code = req.form.get("code").cloned().unwrap_or_default();
+    match portal_mfa_verify(
+        store,
+        key,
+        &customer.username,
+        &customer.account_id,
+        &code,
+        now_unix_secs(),
+    ) {
+        Ok(proof) => {
+            dash.portal
+                .record_login_success(req.peer.ip(), &customer.username);
+            state.audit(
+                "portal_login_mfa",
+                None,
+                &format!("via=portal proof={}", proof.audit_tag()),
+            );
+            match rotate_after_mfa_change(state, dash, customer) {
+                Some(cookie) => {
+                    Response::redirect("/portal/overview").with_header("Set-Cookie", cookie)
+                }
+                None => Response::redirect("/portal/login"),
+            }
+        }
+        Err(err) => {
+            dash.portal
+                .record_login_failure(req.peer.ip(), &customer.username);
+            state.audit(
+                "portal_login_mfa_failed",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            let resp = mfa_challenge_page(dash, theme, customer, Some(mfa_error_notice(&err)));
+            if let PortalMfaError::Locked { retry_after_secs } = err {
+                resp.with_header("Retry-After", retry_after_secs.to_string())
+            } else {
+                resp
+            }
+        }
+    }
+}
+
+/// Step-up return targets: a fixed allowlist, never an open redirect.
+fn step_up_next(raw: Option<&String>) -> &'static str {
+    match raw.map(|s| s.as_str()) {
+        Some("/portal/tokens") => "/portal/tokens",
+        Some("/portal/domains") => "/portal/domains",
+        Some("/portal/security") => "/portal/security",
+        Some("/portal/quota") => "/portal/quota",
+        _ => "/portal/overview",
+    }
+}
+
+fn mfa_step_up_page(
+    dash: &DashboardState,
+    theme: &str,
+    customer: &Customer,
+    next: &str,
+    notice: Option<(u16, String)>,
+) -> Response {
+    let content = format!(
+        "{}{}<section class=\"card narrow\"><h2>Xác nhận lại bằng mã xác thực</h2>\
+         <p class=\"muted\">Thao tác nhạy cảm cần mã xác thực mới (trong {} phút \
+         gần nhất). Nhập mã 6 số hoặc một mã khôi phục.</p>\
+         <form method=\"post\" action=\"/portal/mfa/step-up\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
+         <input type=\"hidden\" name=\"next\" value=\"{}\">\
+         <label for=\"code\">Mã xác thực</label>\
+         <input id=\"code\" name=\"code\" type=\"text\" autocomplete=\"one-time-code\" \
+         required autofocus>\
+         <button class=\"btn primary\" type=\"submit\">Xác nhận</button></form></section>",
+        page_head(
+            "Xác nhận bảo mật",
+            "Bước xác thực bổ sung cho thao tác nhạy cảm.",
+            ""
+        ),
+        notice_html(&notice),
+        PORTAL_MFA_STEP_UP_SECS / 60,
+        customer.csrf,
+        esc(next),
+    );
+    Response::html(
+        notice_status(&notice),
+        layout(
+            dash,
+            "Xác nhận bảo mật",
+            "security",
+            theme,
+            customer,
+            &content,
+        ),
+    )
+}
+
+fn mfa_step_up_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    customer: &Customer,
+) -> Response {
+    let next = step_up_next(req.form.get("next"));
+    let Some(key) = dash.portal_mfa_key() else {
+        return mfa_step_up_page(
+            dash,
+            theme,
+            customer,
+            next,
+            Some(mfa_error_notice(&PortalMfaError::KeyUnavailable)),
+        );
+    };
+    let Some(store) = state.store() else {
+        return unavailable_page(dash, theme);
+    };
+    let code = req.form.get("code").cloned().unwrap_or_default();
+    match portal_mfa_verify(
+        store,
+        key,
+        &customer.username,
+        &customer.account_id,
+        &code,
+        now_unix_secs(),
+    ) {
+        Ok(proof) => {
+            state.audit(
+                "portal_mfa_step_up",
+                None,
+                &format!("via=portal proof={}", proof.audit_tag()),
+            );
+            match rotate_after_mfa_change(state, dash, customer) {
+                Some(cookie) => Response::redirect(next).with_header("Set-Cookie", cookie),
+                None => Response::redirect("/portal/login"),
+            }
+        }
+        Err(err) => {
+            dash.portal
+                .record_login_failure(req.peer.ip(), &customer.username);
+            state.audit(
+                "portal_mfa_step_up_failed",
+                None,
+                &format!("via=portal reason={}", err.code()),
+            );
+            let resp = mfa_step_up_page(dash, theme, customer, next, Some(mfa_error_notice(&err)));
+            if let PortalMfaError::Locked { retry_after_secs } = err {
+                resp.with_header("Retry-After", retry_after_secs.to_string())
+            } else {
+                resp
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1825,21 +3660,34 @@ mod tests {
             assert!(seen.insert((method, path)), "dup {method} {path}");
             assert!(path.starts_with("/portal"), "{path}");
         }
-        assert_eq!(PORTAL_ROUTES.len(), 17);
-        // Only signup/login are public; everything else needs a
-        // session, and no portal route is an admin route.
+        assert_eq!(PORTAL_ROUTES.len(), 35);
+        // Only signup/login and the lab.6 email flows are public;
+        // everything else needs a session, and no portal route is
+        // an admin route.
         for (method, path) in PORTAL_ROUTES {
             if is_public(method, path) {
-                assert!(matches!(*path, "/portal/register" | "/portal/login"));
+                assert!(matches!(
+                    *path,
+                    "/portal/register"
+                        | "/portal/login"
+                        | "/portal/forgot"
+                        | "/portal/verify"
+                        | "/portal/reset"
+                ));
             }
         }
         assert!(!is_public("GET", "/portal/overview"));
         assert!(!is_public("POST", "/portal/tokens/create"));
+        assert!(!is_public("POST", "/portal/email"));
+        assert!(!is_public("POST", "/portal/email/resend"));
     }
 
     #[test]
     fn login_lockout_applies_per_username_across_addresses() {
-        let portal = PortalState::new(LoginPolicy::default());
+        let portal = PortalState::new(
+            LoginPolicy::default(),
+            Arc::new(crate::mail::MockSmtpTransport::in_memory()),
+        );
         let ip_a: IpAddr = "192.0.2.1".parse().unwrap();
         let ip_b: IpAddr = "192.0.2.2".parse().unwrap();
         for _ in 0..5 {
@@ -1852,6 +3700,47 @@ mod tests {
         // Success clears both guards.
         portal.record_login_success(ip_a, "khach-a");
         assert!(!portal.login_locked(ip_a, "khach-a"));
+    }
+
+    #[test]
+    fn step_up_gate_only_for_sensitive_posts_when_stale() {
+        let mut c = Customer {
+            username: "alice".into(),
+            account_id: "acct-1".into(),
+            csrf: "x".into(),
+            suspended: false,
+            mfa_enabled: true,
+            mfa_pending: false,
+            mfa_verified_at: 1_000,
+            session_id: "s".into(),
+            email: None,
+            email_verified: false,
+        };
+        let fresh = 1_000 + PORTAL_MFA_STEP_UP_SECS;
+        let stale = fresh + 1;
+        assert!(!step_up_required(
+            &c,
+            "POST",
+            "/portal/tokens/create",
+            fresh
+        ));
+        assert!(step_up_required(&c, "POST", "/portal/tokens/create", stale));
+        assert!(step_up_required(
+            &c,
+            "POST",
+            "/portal/domains/revoke",
+            stale
+        ));
+        assert!(!step_up_required(&c, "GET", "/portal/tokens", stale));
+        assert!(!step_up_required(&c, "POST", "/portal/mfa/disable", stale));
+        assert!(!step_up_required(&c, "POST", "/portal/abuse/report", stale));
+        c.mfa_enabled = false;
+        assert!(!step_up_required(
+            &c,
+            "POST",
+            "/portal/tokens/create",
+            stale
+        ));
     }
 
     #[test]
