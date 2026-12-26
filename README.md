@@ -57,8 +57,8 @@ router, không cần IP tĩnh phía client.
   transport duy nhất ([docs/quic-benchmark.md](docs/quic-benchmark.md)).
 - Build cross ARM64 musl static đã xanh + test dưới qemu emulation
   (chưa phần cứng ARM64 thật); lab.4 đóng gói thành
-  `scripts/ci-arm64.sh` + workflow CI (script đã kiểm chứng local
-  344/344 test qemu một lượt sạch, workflow chưa chạy trên GitHub)
+  `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
+  lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
   gỡ/rollback một lệnh (staging sandbox; chưa VPS/Internet thật) —

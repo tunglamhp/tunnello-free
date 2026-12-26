@@ -86,11 +86,12 @@ scripts/ci-arm64.sh --test --require-qemu --out-dir dist/arm64
   hai thứ này). `--help` của script liệt kê mọi tuỳ chọn/biến môi
   trường (`ZIG`, `QEMU_AARCH64`, `--provision-only`, …).
 
-**Workflow chưa chạy thật trên GitHub** tại thời điểm viết (lab.4):
-nó được kiểm chứng bằng cách chạy chính script ở local trên x86_64
-(build + test + đường tải zig verify checksum). Lượt chạy GitHub đầu
-tiên vẫn cần xác nhận binfmt đăng ký được trên runner và cache hoạt
-động như kỳ vọng.
+**Workflow đã chạy thật trên GitHub** (lab.4, PR #12,
+2026-12-26): lượt push và lượt pull_request đều xanh — binfmt
+`qemu-aarch64` đăng ký được trên runner `ubuntu-24.04`, zig tải +
+verify SHA-256, **348/348 test qemu** (344 của lượt local + 4 test
+cổng Argon2 lane A), artifact `tunnello-arm64-musl` upload thành
+công (4.964.198 B). Vẫn là emulation, không phải phần cứng thật.
 
 ## Cách build cross thủ công (đã kiểm chứng trên x86_64)
 
@@ -145,7 +146,7 @@ qemu-aarch64-static target/aarch64-unknown-linux-musl/debug/<test-binary>
 - Phần cứng ARM64 thật (CPU, kernel/distro, systemd unit trên ARM64).
 - Target glibc `aarch64-unknown-linux-gnu`.
 - Hiệu năng ARM64; crate obs/echo/bench/quic-proto trên ARM64.
-- Workflow CI chạy thật trên GitHub (mới kiểm chứng script ở local;
-  xem mục CI ở trên).
+- (Đã đóng lab.4: workflow CI chạy thật trên GitHub xanh cả lượt
+  push lẫn pull_request, 348/348 test qemu — xem mục CI ở trên.)
 - Tái lập từng byte (hash broker đã thay đổi giữa hai lượt lab.4 khi
   cây có sửa song song; chưa điều tra tính tái lập trên cây đóng băng).

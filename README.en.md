@@ -61,9 +61,9 @@ is configured). No inbound router ports, no static IP client-side.
   the only transport ([docs/quic-benchmark.md](docs/quic-benchmark.md)).
 - ARM64 musl static cross-build passes and tests run under qemu
   emulation (no real ARM64 hardware yet); lab.4 packages this as
-  `scripts/ci-arm64.sh` plus a CI workflow (script verified locally,
-  344/344 qemu tests in one clean run; the workflow has not run on
-  GitHub yet) — [docs/arm64.md](docs/arm64.md).
+  `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
+  tests in one clean run; the workflow has run green on GitHub,
+  348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
 - One-command install, mandatory SHA-256 verification before
   extraction, doctor, one-command uninstall/rollback (staging
   sandbox; real VPS/Internet unproven) — [docs/install.md](docs/install.md).
