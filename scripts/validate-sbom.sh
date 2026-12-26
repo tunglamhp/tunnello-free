@@ -3,9 +3,13 @@
 #   * CycloneDX: cyclonedx-cli from the CycloneDX project
 #     (github.com/CycloneDX/cyclonedx-cli), pinned version + SHA-256.
 #   * SPDX: spdx-tools (pyspdxtools) from the SPDX project
-#     (github.com/spdx/tools-python, PyPI spdx-tools), pinned version,
-#     installed into a local venv. Transitive pip deps are not pinned;
-#     the validator itself is.
+#     (github.com/spdx/tools-python, PyPI spdx-tools), installed into
+#     a local venv from scripts/spdx-tools-requirements.txt: every
+#     transitive pip dependency exact-version pinned with SHA-256
+#     hashes, installed with --require-hashes, and the resulting
+#     freeze verified against the pins (lab.9; lab.8 pinned only
+#     spdx-tools itself). pip itself comes from the host Python's
+#     ensurepip and remains unpinned -- stated, not hidden.
 #
 # This gate exists because the lab.7 SPDX SBOM was never run through
 # an official validator and was in fact invalid (no DESCRIBES
@@ -27,6 +31,7 @@ CYCLONEDX_CLI_VERSION="0.33.1"
 # (downloaded and hashed in lab.8, 2026-12-26). Bump together.
 CYCLONEDX_CLI_SHA256="bfc8b2538da86fe239bc53658bbb63c1c8c510a293c1e6891aa5bea5d3c58746"
 SPDX_TOOLS_VERSION="0.8.5"
+SPDX_REQUIREMENTS="$ROOT/scripts/spdx-tools-requirements.txt"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -74,14 +79,48 @@ if [ ! -x "$CDX_BIN" ]; then
 fi
 log "cyclonedx-cli: $("$CDX_BIN" --version)"
 
-# --- SPDX tools (pinned, local venv) --------------------------------
-VENV="$TOOLS_DIR/venv-spdx-$SPDX_TOOLS_VERSION"
+# --- SPDX tools (pinned + hashed transitive deps, local venv) -------
+[ -f "$SPDX_REQUIREMENTS" ] || die "missing $SPDX_REQUIREMENTS"
+# Venv is keyed by the requirements hash: changing a pin can never
+# silently reuse a venv built from the old pins.
+REQ_HASH="$(sha256sum "$SPDX_REQUIREMENTS" | cut -c1-12)"
+VENV="$TOOLS_DIR/venv-spdx-$SPDX_TOOLS_VERSION-$REQ_HASH"
 if [ ! -x "$VENV/bin/pyspdxtools" ]; then
   command -v python3 >/dev/null || die "python3 not found (needed for spdx-tools)"
-  log "installing spdx-tools==$SPDX_TOOLS_VERSION into $VENV"
+  log "installing spdx-tools==$SPDX_TOOLS_VERSION (pinned transitive deps, --require-hashes) into $VENV"
   python3 -m venv "$VENV" || die "python3 -m venv failed"
   "$VENV/bin/pip" install -q --disable-pip-version-check \
-    "spdx-tools==$SPDX_TOOLS_VERSION" || die "pip install spdx-tools failed"
+    --require-hashes -r "$SPDX_REQUIREMENTS" \
+    || die "pip install --require-hashes failed (pin/hash mismatch?)"
+fi
+# Verify the venv really is the pinned set (guards a poisoned or
+# stale cache dir): freeze must equal the requirements pins exactly.
+if ! "$VENV/bin/python" - "$SPDX_REQUIREMENTS" <<'PYEOF'
+import importlib.metadata
+import re
+import sys
+
+pins = {}
+for line in open(sys.argv[1]):
+    m = re.match(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)", line)
+    if m:
+        pins[re.sub(r"[-_.]+", "-", m.group(1)).lower()] = m.group(2)
+installed = {}
+for dist in importlib.metadata.distributions():
+    name = re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
+    if name in ("pip", "setuptools", "wheel"):
+        continue  # ensurepip bootstrap, not part of the pinned set
+    installed[name] = dist.version
+if installed != pins:
+    print(f"validate-sbom: venv package set != pins: "
+          f"installed={sorted(installed.items())} "
+          f"pins={sorted(pins.items())}", file=sys.stderr)
+    sys.exit(1)
+print(f"validate-sbom: spdx-tools venv matches {len(pins)} pinned "
+      f"packages exactly")
+PYEOF
+then
+  die "spdx-tools venv does not match pinned requirements; delete $VENV and re-run"
 fi
 log "spdx-tools: $("$VENV/bin/pip" show spdx-tools | sed -n 's/^Version: //p')"
 

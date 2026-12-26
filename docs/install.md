@@ -34,7 +34,12 @@
    Ed25519 `RW…`/chữ ký `R[UW]…`, SLH-DSA `U0…`) nên hoán đổi hai chân
    bị từ chối trước khi verify. Trình cài cũ (trước lab.8) và minisign
    cũ (≤ 0.12) vẫn verify được chân Ed25519 của gói ký đôi — đó là lý
-   do Ed25519 là chân bắt buộc.
+   do Ed25519 là chân bắt buộc; lab.9 đã chứng minh bằng minisign
+   0.11 thật (`scripts/minisign-lab.sh`): verify chân Ed của gói ký
+   đôi khoá TEST, tamper bị từ chối, chân SLH-DSA không verify được
+   bằng công cụ cũ (đúng kỳ vọng), trình cài hiện tại chỉ ghim pubkey
+   Ed thì từ chối gói ký đôi, và gói bỏ `.minisig2` (hình dạng trước
+   lab.8) cài được qua minisign cũ với `--require-signature`.
    **Chưa có khoá ký production**: khoá phải do operator tạo **offline**
    (máy không nối mạng), pubkey ghim vào tài liệu/phát hành. Trình cài và
    trình đóng gói không bao giờ tự sinh khoá. Cho tới lúc đó, checksum chỉ
@@ -339,7 +344,7 @@ Chưa chứng minh / BLOCK:
    sandbox trong test + `systemd-analyze verify` tư vấn. Chưa chứng minh
    enable/start/restart, `LoadCredential`, capability bind 443, hay
    `StateDirectory` trên hệ thống đích.
-3. **Mới có GitHub prerelease lab `v0.1.0-lab.7`** (`signed=0`,
+3. **Mới có GitHub prerelease lab `v0.1.0-lab.9`** (`signed=0 signed2=0`,
    tarball/hash ở trang release): chưa có bản phát hành chính thức/ký
    số; cài từ release lab trên VPS/Internet thật chưa được kiểm chứng
    đầu-cuối.

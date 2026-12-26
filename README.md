@@ -18,13 +18,17 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.8`, chưa phát hành chính
+> **Trạng thái: lab/preview `v0.1.0-lab.9`, chưa phát hành chính
 > thức.** Kiểm chứng nội bộ: 504 test workspace đạt 3 lần chạy QC
-> độc lập liên tiếp (lab.8), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
+> độc lập liên tiếp (lab.8; lab.9 không đổi mã Rust), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
 > parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 336
-> package registry, Cargo.lock 343 mục. Quét OSV 177 package ngoài
-> 0 advisory là số cũ đợt lab.1, chưa quét lại toàn bộ tập hiện tại.
-> Nhưng gói
+> package registry, Cargo.lock 343 mục, licence thật cho cả 343
+> mục (không còn NOASSERTION). Quét OSV 336 package registry ngày
+> 2026-12-27 (`scripts/osv-scan.py`): 1 advisory thông tin
+> RUSTSEC-2026-0543 (chrono 0.4.46 hết bảo trì, vào lock qua
+> phụ thuộc tuỳ chọn của serde_with, tính năng chrono tắt nên
+> không biên dịch vào broker — chi tiết ở claim register). Số
+> 177 package 0 advisory là số cũ đợt lab.1. Nhưng gói
 > **chưa ký số** (`signed=0 signed2=0`), ACME mới cấp wildcard qua Pebble lab
 > local (chứng chỉ không được tin công khai, chưa cấp thật), chưa
 > kiểm chứng WSS qua Internet thật. Đừng dùng cho production quan
@@ -76,16 +80,21 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8)**:
-  số package trong README tính lại từ `Cargo.lock`, claim cấm,
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.9)**:
+  số package trong README tính lại từ `Cargo.lock`, claim cấm
+  (lab.9: phủ định phải cùng mệnh đề, cách claim ≤200 ký tự —
+  đoạn dài không còn "rửa" claim bằng phủ định không liên quan),
   guard thương mại và ngân sách size binary bị máy chặn trong CI;
-  SBOM CycloneDX/SPDX qua validator chính thức của CycloneDX/SPDX —
-  [docs/deterministic-checks.md](docs/deterministic-checks.md).
+  SBOM CycloneDX/SPDX licence thật từ metadata crate qua validator
+  chính thức của CycloneDX/SPDX, phụ thuộc bắc cầu của spdx-tools
+  ghim phiên bản + hash — [docs/deterministic-checks.md](docs/deterministic-checks.md).
 - **Ký đôi gói cài (lab.8, khoá TEST)**: chân Ed25519 `.minisig`
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
-  chối); gói lab.8 vẫn chưa ký (`signed=0 signed2=0`, chưa khoá
-  thật) — [docs/install.md](docs/install.md).
+  chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.9 vẫn chưa ký
+  (`signed=0 signed2=0`, chưa khoá thật) —
+  [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
   gỡ/rollback một lệnh (staging sandbox; chưa VPS/Internet thật) —
   [docs/install.md](docs/install.md).
@@ -96,7 +105,7 @@ Loopback cùng máy, WebSocket không TLS, đóng cổng Wave 6 load1
 ~2,9–4,7: độ trễ thêm p95 trung vị 0,143 ms; throughput 3.024,7
 Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream); 1.000 stream theo
 đợt không rò fd; reconnect sau restart trung vị 0,58s. Binary
-stripped đợt lab: broker 5.584.344 B lab.8 (trần 6 MiB; lab.7 là
+stripped đợt lab: broker 5.584.344 B lab.9 (trần 6 MiB; lab.8 cũng 5.584.344 B, lab.7 là
 5.584.472 B, lab.6 là 4.676.568 B, passkey/webauthn-rs cộng ~908 KB), client 2.228.528 B
 (trần 3 MiB), acme 2.863.752 B. Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,

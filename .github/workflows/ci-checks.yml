@@ -1,4 +1,6 @@
-# Deterministic checks + SBOM official validation (lab.8 Lane B).
+# Deterministic checks + SBOM official validation (lab.8 Lane B,
+# lab.9: real SBOM licences, pinned validator deps, clause-scoped
+# claim negation, OSV scan script self-test).
 #
 # All real work lives in scripts/ so the same commands run locally:
 #   scripts/check-deterministic.py --self-test   (planted-mistake proof)
@@ -51,6 +53,9 @@ jobs:
       - name: Deterministic checks self-test (planted mistakes must be caught)
         run: python3 scripts/check-deterministic.py --self-test
 
+      - name: OSV scan script self-test (verdict logic, offline)
+        run: python3 scripts/osv-scan.py --self-test
+
       - name: Generate SBOMs from Cargo.lock
         run: |
           python3 scripts/generate-sbom.py \
@@ -63,7 +68,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/sbom-tools
-          key: sbom-tools-${{ hashFiles('scripts/validate-sbom.sh') }}
+          key: sbom-tools-${{ hashFiles('scripts/validate-sbom.sh', 'scripts/spdx-tools-requirements.txt') }}
 
       - name: Validate SBOMs with official CycloneDX + SPDX validators
         run: scripts/validate-sbom.sh dist/sbom
