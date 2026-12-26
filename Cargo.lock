@@ -1868,8 +1868,10 @@ dependencies = [
  "futures-util",
  "rand 0.8.8",
  "rcgen 0.13.2",
+ "ring",
  "rusqlite",
  "rustls",
+ "rustls-native-certs",
  "rustls-pemfile",
  "serde",
  "serde_json",
@@ -1878,6 +1880,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "tunnello-client",
  "tunnello-obs",
  "tunnello-proto",
 ]

@@ -16,8 +16,11 @@ pub mod abuse;
 mod bandwidth;
 pub mod dashboard;
 pub mod domain;
+pub mod ha;
 pub mod quota;
+pub mod rbac;
 mod session;
+pub mod sso;
 pub mod store;
 
 use std::collections::HashMap;
@@ -57,14 +60,18 @@ pub use domain::{
     CustomDomain, DnsError, DnsResolver, DomainStatus, StaticResolver, SystemDnsResolver,
     VerificationMethod, DOMAIN_REVOKE_FREEZE_SECS, MAX_DOMAINS_PER_TOKEN, PENDING_CLAIM_TTL_SECS,
 };
+pub use ha::{restore_snapshot, BrokerHeartbeat, HaConfig, LeaseRefusal, RestoreReport, SlugLease};
 pub use quota::{
     presented_hash_prefix, utc_period, AuthGuard, AuthPolicy, ChargeOutcome, Direction,
     QuotaRefusal, QuotaRegistry, TokenQuotaSnapshot, TokenRuntime, MAX_AUTH_GUARD_ENTRIES,
 };
+pub use rbac::{can_manage_user, can_modify_token, required_role, Actor, Role, ROUTE_POLICY};
 use session::{run_session, InboundEvent, Outbound, SessionHandle, StreamConn, OUTBOUND_QUEUE};
+pub use sso::{enroll_totp, pkce_challenge, totp_code, OidcConfig, SsoError, TotpConfig};
 pub use store::{
-    redact_audit_detail, validate_token_record, AuditEntry, ImportReport, NewToken, QuotaUpdate,
-    TokenStore, Usage, DEFAULT_AUDIT_RETENTION_DAYS, MAX_AUDIT_RETENTION_DAYS, SCHEMA_VERSION,
+    redact_audit_detail, validate_token_record, AuditEntry, DashboardUser, ImportReport, NewToken,
+    QuotaUpdate, TokenStore, Usage, DEFAULT_AUDIT_RETENTION_DAYS, MAX_AUDIT_RETENTION_DAYS,
+    SCHEMA_VERSION,
 };
 pub use tunnello_obs::{HealthBody, MetricsSnapshot};
 use tunnello_proto::{
@@ -305,6 +312,17 @@ pub struct BrokerConfig {
     /// `--allowed-slug-file`; exact-match only, never overrides a
     /// reserved name or an extra-blocked entry.
     pub allowed_slugs: Vec<String>,
+    /// Wave 6 HA: stable identity of this broker process in the
+    /// shared store's lease/heartbeat tables. `None` generates
+    /// `broker-<random>-<pid>` at startup. Operators running a pair
+    /// should set distinct ids (e.g. `broker-a` / `broker-b`) so
+    /// `ha status` is readable; uniqueness is what matters — two
+    /// live brokers sharing one id would fence each other.
+    pub broker_id: Option<String>,
+    /// Wave 6 HA lease/heartbeat timing (see `ha.rs`). Only takes
+    /// effect when `store` is set; without a store the broker is
+    /// single-process exactly as before.
+    pub ha: HaConfig,
 }
 
 impl std::fmt::Debug for BrokerConfig {
@@ -349,6 +367,8 @@ impl Default for BrokerConfig {
             abuse_policy: AbusePolicy::default(),
             extra_blocked_slugs: Vec::new(),
             allowed_slugs: Vec::new(),
+            broker_id: None,
+            ha: HaConfig::default(),
         }
     }
 }
@@ -660,6 +680,21 @@ impl SlugRegistry {
     /// Release a slug held by `session_owner`: it enters the freeze table
     /// (unless the freeze is disabled) so a different token cannot claim it
     /// until the freeze expires. Release by a non-owner does nothing.
+    /// Remove a claim without entering the freeze table. Used to roll
+    /// back a local claim when the shared-store lease (Wave 6 HA)
+    /// refuses it: the slug was never served by this broker, so
+    /// freezing it would punish the legitimate holder.
+    pub fn release_no_freeze(&mut self, slug: &str, session_owner: u64) {
+        let is_owner = self
+            .owners
+            .get(slug)
+            .map(|o| o.session_owner == session_owner)
+            .unwrap_or(false);
+        if is_owner {
+            self.owners.remove(slug);
+        }
+    }
+
     pub fn release(&mut self, slug: &str, session_owner: u64) {
         self.release_at(slug, session_owner, now_unix_secs());
     }
@@ -940,6 +975,10 @@ pub(crate) struct BrokerState {
     auth_guard: Mutex<AuthGuard>,
     quota: Arc<QuotaRegistry>,
     store: Option<TokenStore>,
+    /// Wave 6 HA identity + timing (lease owner id in the store).
+    broker_id: String,
+    ha: HaConfig,
+    started_at: i64,
     /// Aggregate-only observability (no tenant identity in labels).
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) health: Health,
@@ -992,11 +1031,27 @@ impl BrokerState {
     }
 
     pub(crate) fn audit(&self, event: &str, token_id: Option<&str>, detail: &str) {
+        self.audit_actor(event, token_id, detail, None);
+    }
+
+    /// Audit attributed to a dashboard user (RBAC actor + role).
+    pub(crate) fn audit_actor(
+        &self,
+        event: &str,
+        token_id: Option<&str>,
+        detail: &str,
+        actor: Option<&Actor>,
+    ) {
         if let Some(store) = &self.store {
-            if let Err(e) = store.audit(event, token_id, detail) {
+            let who = actor.map(|a| (a.username.as_str(), a.role.as_str()));
+            if let Err(e) = store.audit_as(event, token_id, detail, who) {
                 eprintln!("tunnello-broker: WARNING cannot write audit entry {event}: {e}");
             }
         }
+    }
+
+    pub(crate) fn store(&self) -> Option<&TokenStore> {
+        self.store.as_ref()
     }
 
     /// Count an abuse-relevant event; at audit thresholds write one
@@ -1243,7 +1298,7 @@ impl BrokerState {
             }
         }
         if let Some(store) = &self.store {
-            if let Err(e) = store.replace_frozen_slugs(&entries) {
+            if let Err(e) = store.merge_frozen_slugs(&entries) {
                 eprintln!("tunnello-broker: WARNING cannot persist slug freezes to store: {e}");
             }
         }
@@ -1395,9 +1450,14 @@ impl BrokerState {
     }
 
     pub(crate) fn revoke_token_by_id(&self, id_or_hash: &str) -> bool {
+        // A token created via the CLI may not be in this broker's
+        // in-memory set yet (0.5s store poll); the store result
+        // counts, so the caller does not report 404 for a revoke
+        // that actually happened (Wave 6 QC F-REVOKE-404).
+        let mut store_revoked = false;
         if let Some(store) = &self.store {
             match store.revoke_token(id_or_hash) {
-                Ok(_) => {}
+                Ok(revoked) => store_revoked = revoked,
                 Err(e) => {
                     eprintln!("tunnello-broker: WARNING cannot revoke token in store: {e}");
                 }
@@ -1419,7 +1479,7 @@ impl BrokerState {
                 }
             }
         }
-        removed || closed
+        removed || closed || store_revoked
     }
 
     pub(crate) fn rotate_token_by_id(
@@ -1704,6 +1764,9 @@ pub struct BrokerHandle {
     http_addr: SocketAddr,
     admin_addr: Option<SocketAddr>,
     state: Arc<BrokerState>,
+    /// Dashboard auth state, when the dashboard is enabled. Held so
+    /// a role/permission change can revoke every admin session.
+    dashboard: Option<Arc<dashboard::DashboardState>>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     shut_down: AtomicBool,
@@ -1718,9 +1781,26 @@ impl BrokerHandle {
         self.http_addr
     }
 
+    /// Wave 6 HA identity of this broker in the shared store.
+    pub fn broker_id(&self) -> &str {
+        &self.state.broker_id
+    }
+
     /// Dashboard/metrics listener address, when configured.
     pub fn admin_addr(&self) -> Option<SocketAddr> {
         self.admin_addr
+    }
+
+    /// Revoke every dashboard admin session at once (full and
+    /// MFA-pending) and return how many were dropped. Call this
+    /// whenever the operator's role/permissions change outside the
+    /// dashboard's own user management, so a session minted under
+    /// the old role cannot outlive it. No-op (0) without a dashboard.
+    pub fn revoke_all_admin_sessions(&self) -> usize {
+        self.dashboard
+            .as_ref()
+            .map(|dash| dash.revoke_all_sessions())
+            .unwrap_or(0)
     }
 
     /// Live tunnel sessions (dashboard Tunnel screen data).
@@ -2043,6 +2123,18 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
             "allowed_slugs exceeds 10000 entries".to_string(),
         ));
     }
+    config.ha.validate()?;
+    if let Some(id) = &config.broker_id {
+        let ok = (1..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+        if !ok {
+            return Err(BrokerError::Config(format!(
+                "invalid broker_id {id:?} (1-64 chars of [A-Za-z0-9._-])"
+            )));
+        }
+    }
     if !(1..=MAX_AUDIT_RETENTION_DAYS).contains(&config.audit_retention_days) {
         return Err(BrokerError::Config(format!(
             "audit_retention_days must be within 1..={MAX_AUDIT_RETENTION_DAYS}, got {}",
@@ -2259,6 +2351,12 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         quota: Arc::new(QuotaRegistry::new(config.store.clone())),
         tls_configured: config.tls.is_some(),
         store: config.store.clone(),
+        broker_id: config
+            .broker_id
+            .clone()
+            .unwrap_or_else(|| format!("broker-{}-{}", generate_slug(), std::process::id())),
+        ha: config.ha,
+        started_at: now_unix_secs(),
         metrics,
         health,
         custom_domains: RwLock::new(HashMap::new()),
@@ -2337,8 +2435,72 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
             }
         }));
     }
+    if let Some(store) = &config.store {
+        // Wave 6 HA heartbeat + fencing loop: renew this broker's
+        // row and every live session's slug lease. A lease that is
+        // no longer ours means a peer took the slug over after our
+        // heartbeat went stale — fence by closing that session so
+        // two brokers never serve one slug. Store errors only warn:
+        // if the store is unreachable our leases go stale and a peer
+        // may take over; the first successful renewal afterwards
+        // fences us. Initial heartbeat failure refuses startup
+        // (fail-closed: never serve slugs we cannot lease).
+        store.broker_heartbeat(&state.broker_id, state.started_at, now_unix_secs())?;
+        let store = store.clone();
+        let state_hb = state.clone();
+        let mut shutdown = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(state_hb.ha.heartbeat) => {}
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+                let now = now_unix_secs();
+                if let Err(e) =
+                    store.broker_heartbeat(&state_hb.broker_id, state_hb.started_at, now)
+                {
+                    eprintln!("tunnello-broker: WARNING ha heartbeat failed: {e}");
+                    continue;
+                }
+                let live: Vec<Arc<SessionHandle>> = state_hb
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .cloned()
+                    .collect();
+                for session in live {
+                    match store.renew_slug_lease(
+                        &session.slug,
+                        &state_hb.broker_id,
+                        session.owner,
+                        &state_hb.ha,
+                        now,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            // No slug/session identity in logs
+                            // (metadata minimisation).
+                            eprintln!(
+                                "tunnello-broker: ha lease lost to peer broker; fencing session"
+                            );
+                            session.request_close();
+                        }
+                        Err(e) => {
+                            eprintln!("tunnello-broker: WARNING ha lease renewal failed: {e}");
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    let mut dashboard_state = None;
     if let (Some(listener), Some(dashboard)) = (admin_listener, &config.dashboard) {
-        let dash = Arc::new(dashboard::DashboardState::from_config(dashboard));
+        let dash = Arc::new(dashboard::DashboardState::from_config(dashboard)?);
+        dashboard_state = Some(dash.clone());
         tasks.push(tokio::spawn(dashboard::run_admin_listener(
             listener,
             state.clone(),
@@ -2356,6 +2518,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         http_addr,
         admin_addr,
         state,
+        dashboard: dashboard_state,
         shutdown_tx,
         tasks: Mutex::new(tasks),
         shut_down: AtomicBool::new(false),
@@ -2758,16 +2921,101 @@ async fn handle_ws_conn<S>(
     // cleanup_session (which releases exactly once via the handle).
 
     // --- Slug allocation (atomic) -------------------------------------------
+    // Local registry claim first, then (with a store) the shared HA
+    // lease: the lease is what stops the *peer* broker serving the
+    // same slug, and its transaction also enforces the per-token
+    // session cap across both brokers. A lease refusal rolls the
+    // local claim back without freezing the slug. Store errors are
+    // fail-closed: a broker that cannot lease must not serve.
     let owner = state.next_owner.fetch_add(1, Ordering::SeqCst);
-    let slug = {
-        let mut registry = state.registry.lock().unwrap();
-        match &record.slug {
-            Some(fixed) => registry
-                .claim_fixed(fixed, owner, &record.token_hash)
-                .map(|_| fixed.clone()),
-            None => registry.claim_random(owner, &record.token_hash),
+    let slug: Result<String, BrokerError> = (|| {
+        // Store-side freeze check (SEC-10 across brokers): the peer
+        // may have frozen this fixed slug after we started.
+        if let (Some(store), Some(fixed)) = (&state.store, &record.slug) {
+            if let Some(until) =
+                store.frozen_until_for(fixed, &record.token_hash, now_unix_secs())?
+            {
+                return Err(BrokerError::SlugUnavailable(format!(
+                    "slug {fixed:?} is frozen until unix {until} after release (SEC-10)"
+                )));
+            }
         }
-    };
+        let attempts = if record.slug.is_some() { 1 } else { 8 };
+        let mut last_err: Option<BrokerError> = None;
+        for _ in 0..attempts {
+            let candidate = {
+                let mut registry = state.registry.lock().unwrap();
+                match &record.slug {
+                    Some(fixed) => registry
+                        .claim_fixed(fixed, owner, &record.token_hash)
+                        .map(|_| fixed.clone()),
+                    None => registry.claim_random(owner, &record.token_hash),
+                }
+            }?;
+            let Some(store) = &state.store else {
+                return Ok(candidate);
+            };
+            // Random candidates must also respect peer freezes.
+            match store.frozen_until_for(&candidate, &record.token_hash, now_unix_secs()) {
+                Ok(Some(_)) => {
+                    state
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .release_no_freeze(&candidate, owner);
+                    last_err = Some(BrokerError::SlugUnavailable(
+                        "slug is frozen after release (SEC-10)".to_string(),
+                    ));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    state
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .release_no_freeze(&candidate, owner);
+                    return Err(e);
+                }
+            }
+            match store.claim_slug_lease(
+                &candidate,
+                &record.token_hash,
+                &state.broker_id,
+                owner,
+                record.max_sessions,
+                &state.ha,
+                now_unix_secs(),
+            ) {
+                Ok(Ok(_lease)) => return Ok(candidate),
+                Ok(Err(refusal)) => {
+                    state
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .release_no_freeze(&candidate, owner);
+                    last_err = Some(BrokerError::SlugUnavailable(format!(
+                        "slug {candidate:?} unavailable: {refusal}"
+                    )));
+                    // Fixed slug: no other candidate to try.
+                    if record.slug.is_some() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    state
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .release_no_freeze(&candidate, owner);
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            BrokerError::SlugUnavailable("could not allocate a slug".to_string())
+        }))
+    })();
     if slug.is_ok() {
         // A claim may have consumed a freeze entry; keep the file in sync.
         state.persist_slug_freeze();
@@ -2905,6 +3153,14 @@ fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>) {
             .unwrap_or(false)
         {
             sessions.remove(&session.slug);
+        }
+    }
+    // Wave 6 HA: drop our slug lease first (only if still ours — a
+    // fenced session must not delete the new owner's row), then the
+    // local release freezes the slug for other tokens (SEC-10).
+    if let Some(store) = &state.store {
+        if let Err(e) = store.release_slug_lease(&session.slug, &state.broker_id, session.owner) {
+            eprintln!("tunnello-broker: WARNING cannot release ha slug lease: {e}");
         }
     }
     state

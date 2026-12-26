@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tunnello_broker::{
-    create_token_record_with_policy, expires_at_from_ttl, hash_admin_password, hash_token,
-    load_slug_freeze_file, load_token_store, load_token_store_or_empty, now_unix_secs,
-    parse_blocklist_file, save_slug_freeze_file, save_token_store, slug_freeze_path_for_store,
-    start_broker, upsert_frozen_slug, utc_period, validate_fixed_slug_policy, AccountStatus,
-    BrokerConfig, DashboardConfig, Limits, NewToken, QuotaUpdate, ReportStatus, ReportTargetKind,
-    TlsConfig, TokenRecord, TokenStore, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS,
+    create_token_record_with_policy, enroll_totp, expires_at_from_ttl, hash_admin_password,
+    hash_token, load_slug_freeze_file, load_token_store, load_token_store_or_empty, now_unix_secs,
+    parse_blocklist_file, restore_snapshot, save_slug_freeze_file, save_token_store,
+    slug_freeze_path_for_store, start_broker, upsert_frozen_slug, utc_period,
+    validate_fixed_slug_policy, AccountStatus, BrokerConfig, DashboardConfig, HaConfig, Limits,
+    NewToken, OidcConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig,
+    TokenRecord, TokenStore, TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS,
     DEFAULT_SLUG_FREEZE,
 };
 
@@ -40,6 +41,8 @@ fn usage() -> &'static str {
      \x20 tunnello-broker store import-legacy --db <sqlite> --from <json>\n\
      \x20 tunnello-broker store info --db <sqlite>\n\
      \x20 tunnello-broker store backup --db <sqlite> --to <file>\n\
+     \x20 tunnello-broker store restore --from <snapshot> --db <sqlite> [--force]\n\
+     \x20 tunnello-broker ha status --db <sqlite> [--json]\n\
      \x20 tunnello-broker domain add --db <sqlite> --token <id> <domain> [--method txt|cname]\n\
      \x20     [--base-domain <domain>]\n\
      \x20 tunnello-broker domain list --db <sqlite> [--token <id>] [--include-revoked] [--json]\n\
@@ -62,6 +65,14 @@ fn usage() -> &'static str {
      \x20     --target <ref> [--reason <code>] [--report <id>] [--json]\n\
      \x20 tunnello-broker abuse dismiss --db <sqlite> <report-id>\n\
      \x20 tunnello-broker admin set-password --admin-password-file <file>\n\
+     \x20 tunnello-broker admin totp-enroll --admin-totp-file <file>\n\
+     \x20     [--admin-totp-key-file <file>] [--force]\n\
+     \x20 tunnello-broker admin user-add --db <sqlite> <username> --role viewer|operator|admin|owner\n\
+     \x20 tunnello-broker admin user-list --db <sqlite> [--json]\n\
+     \x20 tunnello-broker admin user-role --db <sqlite> <username> --role viewer|operator|admin|owner\n\
+     \x20 tunnello-broker admin user-disable --db <sqlite> <username>\n\
+     \x20 tunnello-broker admin user-enable --db <sqlite> <username>\n\
+     \x20 tunnello-broker admin user-password --db <sqlite> <username>\n\
      \x20 tunnello-broker serve (--db <sqlite> | --store <json>) [--ws-bind <addr>]\n\
      \x20     [--http-bind <addr>] [--tcp-bind-ip <ip>] [--base-domain <domain>]\n\
      \x20     [--tls-cert <cert.pem> --tls-key <key.pem>] [--allow-plain-dev]\n\
@@ -70,7 +81,12 @@ fn usage() -> &'static str {
      \x20     [--admin-bind <addr> --admin-password-file <file>]\n\
      \x20     [--admin-tls-cert <cert.pem> --admin-tls-key <key.pem>]\n\
      \x20     [--admin-secure-cookie] [--admin-demo-label] [--blocked-slug-file <file>]\n\
-     \x20     [--allowed-slug-file <file>]\n\
+     \x20     [--allowed-slug-file <file>] [--broker-id <id>]\n\
+     \x20     [--ha-heartbeat-secs <n>] [--ha-stale-secs <n>] [--ha-lease-ttl-secs <n>]\n\
+     \x20     [--admin-totp-file <file> [--admin-totp-key-file <file>]]\n\
+     \x20     [--admin-oidc-issuer <url> --admin-oidc-client-id <id>\n\
+     \x20      --admin-oidc-redirect-uri <url> --admin-oidc-allowed-subject <sub>\n\
+     \x20      [--admin-oidc-client-secret-file <file>] [--admin-oidc-ca-file <pem>]]\n\
      \n\
      --db is the SQLite token/quota/audit store (schema-migrated with a\n\
      pre-migration backup); --store is the legacy JSON token file, kept\n\
@@ -96,6 +112,17 @@ fn usage() -> &'static str {
      /metrics /healthz /readyz on that listener; a plain-HTTP dashboard\n\
      may only bind loopback, a non-loopback bind needs --admin-tls-*.\n\
      \n\
+     Dashboard SSO/MFA (basic core tier, docs/sso.md): --admin-oidc-*\n\
+     enables one OpenID Provider (authorization-code + PKCE, maps to\n\
+     the bootstrap owner); repeat --admin-oidc-allowed-subject for\n\
+     each IdP subject allowed in (at least one is required). The\n\
+     client secret is read from --admin-oidc-client-secret-file,\n\
+     never argv. `admin totp-enroll` creates the encrypted TOTP\n\
+     secret + key files (mode 600) and prints the otpauth:// URI\n\
+     once; serve with --admin-totp-file then requires a TOTP code\n\
+     after owner password or SSO login. SAML/SCIM/multi-IdP and\n\
+     per-user MFA are not in this core.\n\
+     \n\
      Accounts group tokens under one aggregate monthly/session cap;\n\
      suspending an account (or an abuse takedown) stops its tokens\n\
      authenticating and closes live sessions on the next store reload\n\
@@ -109,6 +136,16 @@ fn usage() -> &'static str {
      would otherwise refuse; it never unblocks a reserved or\n\
      blocked-slug-file name. Pass the same files to token create\n\
      and serve.\n\
+     \n\
+     HA pair (Wave 6): run two `serve` processes with the same --db\n\
+     file on shared POSIX-locking storage (NOT NFS/SMB), distinct\n\
+     --broker-id values and distinct binds; clients list both with\n\
+     --server/--fallback-server. Slug leases + heartbeats in the\n\
+     store stop both brokers serving one slug; a killed broker's\n\
+     slugs fail over after --ha-stale-secs (default 12). `ha status`\n\
+     shows broker heartbeats and live leases. Separate hosts without\n\
+     shared storage: `store backup` on the primary, copy, `store\n\
+     restore` on the standby (manual promotion, RPO = backup age).\n\
      \n\
      Custom domains route only after DNS ownership proof (TXT or CNAME\n\
      at _tunnello-verify.<domain>) and only to the owning token's HTTP\n\
@@ -143,6 +180,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                     | "admin-secure-cookie"
                     | "admin-demo-label"
                     | "open"
+                    | "force"
                     | "mock"
             ) {
                 flags.push((flag.to_string(), None));
@@ -171,6 +209,14 @@ impl Args {
     }
     fn has(&self, name: &str) -> bool {
         self.flags.iter().any(|(n, _)| n == name)
+    }
+    /// Every value of a repeatable flag, in argv order.
+    fn get_all(&self, name: &str) -> Vec<String> {
+        self.flags
+            .iter()
+            .filter(|(n, _)| n == name)
+            .filter_map(|(_, v)| v.clone())
+            .collect()
     }
     /// Exactly one of --db / --store, fail-closed on both or neither.
     fn backend(&self) -> Result<Backend, String> {
@@ -440,6 +486,7 @@ fn token_create(args: &Args) -> Result<(), String> {
                     max_sessions: params.max_sessions,
                     expires_at: params.expires_at,
                     account_id,
+                    created_by: None,
                 })
                 .map_err(|e| e.to_string())?;
             report_created(&record);
@@ -826,10 +873,11 @@ fn audit_list(args: &Args) -> Result<(), String> {
     } else {
         for entry in &entries {
             println!(
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}",
                 entry.id,
                 entry.ts,
                 entry.event,
+                entry.actor.as_deref().unwrap_or("-"),
                 entry.token_id.as_deref().unwrap_or("-"),
                 entry.detail
             );
@@ -900,9 +948,83 @@ fn store_cmd(sub: &str, args: &Args) -> Result<(), String> {
             eprintln!("tunnello-broker: backup written to {to} (mode 600)");
             Ok(())
         }
+        "restore" => {
+            // Standby promotion: --db is the *target* path here and
+            // must not be opened as a live store first.
+            let from = args
+                .get("from")
+                .ok_or_else(|| "--from <snapshot> is required".to_string())?;
+            let to = args
+                .get("db")
+                .ok_or_else(|| "--db <sqlite> target is required".to_string())?;
+            let report =
+                restore_snapshot(&PathBuf::from(from), &PathBuf::from(to), args.has("force"))
+                    .map_err(|e| e.to_string())?;
+            eprintln!(
+                "tunnello-broker: restored snapshot to {to} (schema v{}, {} token(s), mode 600)",
+                report.schema_version, report.token_count
+            );
+            Ok(())
+        }
         other => Err(format!(
-            "unknown store subcommand {other:?} (expected import-legacy|info|backup)"
+            "unknown store subcommand {other:?} (expected import-legacy|info|backup|restore)"
         )),
+    }
+}
+
+/// `ha status`: broker heartbeats + slug leases from the shared
+/// store, with heartbeat ages so a dead peer is obvious. Slug and
+/// broker id are operator metadata already in the store; token
+/// hashes are truncated to a prefix.
+fn ha_cmd(sub: &str, args: &Args) -> Result<(), String> {
+    match sub {
+        "status" => {
+            let store = args.db()?;
+            let now = now_unix_secs();
+            let brokers = store.list_broker_heartbeats().map_err(|e| e.to_string())?;
+            let leases = store.list_slug_leases().map_err(|e| e.to_string())?;
+            if args.has("json") {
+                let value = serde_json::json!({
+                    "now_unix": now,
+                    "brokers": brokers.iter().map(|b| serde_json::json!({
+                        "broker_id": b.broker_id,
+                        "started_at": b.started_at,
+                        "heartbeat_at": b.heartbeat_at,
+                        "heartbeat_age_secs": now - b.heartbeat_at,
+                    })).collect::<Vec<_>>(),
+                    "leases": leases.iter().map(|l| serde_json::json!({
+                        "slug": l.slug,
+                        "broker_id": l.broker_id,
+                        "heartbeat_age_secs": now - l.heartbeat_at,
+                        "expires_at": l.expires_at,
+                    })).collect::<Vec<_>>(),
+                });
+                println!("{value}");
+            } else {
+                for b in &brokers {
+                    println!(
+                        "broker {} started_at={} heartbeat_age={}s",
+                        b.broker_id,
+                        b.started_at,
+                        now - b.heartbeat_at
+                    );
+                }
+                for l in &leases {
+                    println!(
+                        "lease slug={} broker={} heartbeat_age={}s expires_at={}",
+                        l.slug,
+                        l.broker_id,
+                        now - l.heartbeat_at,
+                        l.expires_at
+                    );
+                }
+                if brokers.is_empty() && leases.is_empty() {
+                    println!("no ha brokers or leases recorded");
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown ha subcommand {other:?} (expected status)")),
     }
 }
 
@@ -1360,6 +1482,202 @@ fn admin_set_password(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn read_password_stdin() -> Result<String, String> {
+    use std::io::Read as _;
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("cannot read password from stdin: {e}"))?;
+    Ok(raw.trim_end_matches(['\n', '\r']).to_string())
+}
+
+/// Dashboard RBAC user management from the host shell. The shell is
+/// already the highest trust boundary (it can rewrite the owner
+/// password file), so these commands are not role-bounded; every
+/// change is audited with actor `cli`. Passwords come from stdin,
+/// never argv. The bootstrap owner is not a database user.
+fn admin_user_cmd(sub: &str, args: &Args) -> Result<(), String> {
+    let store = args.db()?;
+    let username = || {
+        args.positional
+            .first()
+            .map(|s| s.as_str())
+            .ok_or_else(|| format!("admin {sub} needs a <username>"))
+    };
+    let role = || {
+        args.get("role")
+            .and_then(Role::parse)
+            .ok_or_else(|| "--role viewer|operator|admin|owner is required".to_string())
+    };
+    match sub {
+        "user-add" => {
+            let password = read_password_stdin()?;
+            let hash = hash_admin_password(&password).map_err(|e| e.to_string())?;
+            let user = store
+                .create_dashboard_user(username()?, &hash, role()?, Some("cli"))
+                .map_err(|e| e.to_string())?;
+            println!("{} role={}", user.username, user.role.as_str());
+        }
+        "user-list" => {
+            let users = store.list_dashboard_users().map_err(|e| e.to_string())?;
+            if args.has("json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&users).map_err(|e| e.to_string())?
+                );
+            } else {
+                for user in &users {
+                    println!(
+                        "{} role={} status={}",
+                        user.username,
+                        user.role.as_str(),
+                        if user.disabled_at.is_some() {
+                            "disabled"
+                        } else {
+                            "active"
+                        }
+                    );
+                }
+            }
+        }
+        "user-role" => {
+            if !store
+                .set_dashboard_user_role(username()?, role()?, Some(("cli", "owner")))
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("dashboard user {:?} does not exist", username()?));
+            }
+            println!("{} role={}", username()?, role()?.as_str());
+        }
+        "user-disable" | "user-enable" => {
+            let disabled = sub == "user-disable";
+            if !store
+                .set_dashboard_user_disabled(username()?, disabled, Some(("cli", "owner")))
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("dashboard user {:?} does not exist", username()?));
+            }
+            println!(
+                "{} status={}",
+                username()?,
+                if disabled { "disabled" } else { "active" }
+            );
+        }
+        "user-password" => {
+            let password = read_password_stdin()?;
+            let hash = hash_admin_password(&password).map_err(|e| e.to_string())?;
+            if !store
+                .set_dashboard_user_password(username()?, &hash, Some(("cli", "owner")))
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("dashboard user {:?} does not exist", username()?));
+            }
+            println!("{} password updated", username()?);
+        }
+        other => return Err(format!("unknown admin subcommand {other:?}")),
+    }
+    Ok(())
+}
+
+/// Default TOTP key path: `<totp-file>.key` next to the secret file.
+fn totp_config_from_args(args: &Args) -> Option<TotpConfig> {
+    let secret_file = PathBuf::from(args.get("admin-totp-file")?);
+    let key_file = match args.get("admin-totp-key-file") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let mut name = secret_file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "admin-totp".to_string());
+            name.push_str(".key");
+            secret_file.with_file_name(name)
+        }
+    };
+    Some(TotpConfig {
+        secret_file,
+        key_file,
+    })
+}
+
+/// Assemble the optional OIDC config from serve flags. All of
+/// issuer/client-id/redirect-uri/allowed-subject are required
+/// together; a partial set is a startup error, never a silent
+/// half-enabled SSO. The client secret comes from a file.
+fn oidc_config_from_args(args: &Args) -> Result<Option<OidcConfig>, String> {
+    let issuer = args.get("admin-oidc-issuer");
+    let client_id = args.get("admin-oidc-client-id");
+    let redirect_uri = args.get("admin-oidc-redirect-uri");
+    let allowed_subjects = args.get_all("admin-oidc-allowed-subject");
+    let secret_file = args.get("admin-oidc-client-secret-file");
+    let ca_file = args.get("admin-oidc-ca-file");
+    if issuer.is_none()
+        && client_id.is_none()
+        && redirect_uri.is_none()
+        && allowed_subjects.is_empty()
+        && secret_file.is_none()
+        && ca_file.is_none()
+    {
+        return Ok(None);
+    }
+    let (Some(issuer), Some(client_id), Some(redirect_uri)) = (issuer, client_id, redirect_uri)
+    else {
+        return Err("--admin-oidc-issuer, --admin-oidc-client-id and \
+             --admin-oidc-redirect-uri must be given together"
+            .to_string());
+    };
+    if allowed_subjects.is_empty() {
+        return Err(
+            "at least one --admin-oidc-allowed-subject <sub> is required \
+             (SSO must never admit any account at the IdP)"
+                .to_string(),
+        );
+    }
+    let client_secret = match secret_file {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read OIDC client secret file: {e}"))?
+                .trim()
+                .to_string(),
+        ),
+        None => None,
+    };
+    if client_secret.as_deref() == Some("") {
+        return Err("OIDC client secret file is empty".to_string());
+    }
+    Ok(Some(OidcConfig {
+        issuer: issuer.to_string(),
+        client_id: client_id.to_string(),
+        client_secret,
+        redirect_uri: redirect_uri.to_string(),
+        allowed_subjects,
+        ca_pem: ca_file.map(PathBuf::from),
+        // Plain-http loopback issuers are a test/dev facility of
+        // the library; the CLI never enables them.
+        allow_insecure_loopback: false,
+    }))
+}
+
+/// Enrol TOTP MFA: writes the encrypted secret + key files (mode
+/// 600) and prints the otpauth:// URI exactly once for the
+/// operator's authenticator app. The URI contains the secret —
+/// treat the terminal scrollback accordingly.
+fn admin_totp_enroll(args: &Args) -> Result<(), String> {
+    let config = totp_config_from_args(args)
+        .ok_or_else(|| "--admin-totp-file <file> is required".to_string())?;
+    let uri =
+        enroll_totp(&config, "Tunnello", "admin", args.has("force")).map_err(|e| e.to_string())?;
+    println!("{uri}");
+    eprintln!(
+        "tunnello-broker: TOTP secret written to {} and key to {} (mode 600). \
+         Add the URI above to your authenticator app now; it is shown once. \
+         Then serve with --admin-totp-file {} to require MFA.",
+        config.secret_file.display(),
+        config.key_file.display(),
+        config.secret_file.display()
+    );
+    Ok(())
+}
+
 async fn serve(args: &Args) -> Result<(), String> {
     let backend = args.backend()?;
     let (tokens, store, freeze_base) = match &backend {
@@ -1418,6 +1736,32 @@ async fn serve(args: &Args) -> Result<(), String> {
         _ => return Err("--tls-cert and --tls-key must be given together".to_string()),
     }
     config.allow_plain_dev = args.has("allow-plain-dev");
+    if let Some(v) = args.get("broker-id") {
+        config.broker_id = Some(v.to_string());
+    }
+    {
+        let mut ha = HaConfig::default();
+        let secs = |name: &str| -> Result<Option<std::time::Duration>, String> {
+            match args.get(name) {
+                Some(v) => v
+                    .parse::<u64>()
+                    .map(|n| Some(std::time::Duration::from_secs(n)))
+                    .map_err(|_| format!("invalid --{name} {v:?} (expected seconds)")),
+                None => Ok(None),
+            }
+        };
+        if let Some(d) = secs("ha-heartbeat-secs")? {
+            ha.heartbeat = d;
+        }
+        if let Some(d) = secs("ha-stale-secs")? {
+            ha.stale_after = d;
+        }
+        if let Some(d) = secs("ha-lease-ttl-secs")? {
+            ha.lease_ttl = d;
+        }
+        ha.validate().map_err(|e| e.to_string())?;
+        config.ha = ha;
+    }
     config.extra_blocked_slugs = load_blocklist(args)?;
     if !config.extra_blocked_slugs.is_empty() {
         eprintln!(
@@ -1470,6 +1814,11 @@ async fn serve(args: &Args) -> Result<(), String> {
             dashboard.password_file = Some(PathBuf::from(password_file));
             dashboard.secure_cookie = args.has("admin-secure-cookie");
             dashboard.demo_label = args.has("admin-demo-label");
+            dashboard.totp = totp_config_from_args(args);
+            if args.get("admin-totp-key-file").is_some() && dashboard.totp.is_none() {
+                return Err("--admin-totp-key-file needs --admin-totp-file".to_string());
+            }
+            dashboard.oidc = oidc_config_from_args(args)?;
             match (args.get("admin-tls-cert"), args.get("admin-tls-key")) {
                 (Some(cert), Some(key)) => {
                     dashboard.tls = Some(TlsConfig {
@@ -1486,7 +1835,16 @@ async fn serve(args: &Args) -> Result<(), String> {
             }
             config.dashboard = Some(dashboard);
         }
-        (None, None) => {}
+        (None, None) => {
+            // SSO/MFA flags without a dashboard would be silently
+            // inert; refuse instead of pretending they protect
+            // something.
+            if args.get("admin-totp-file").is_some() || args.get("admin-oidc-issuer").is_some() {
+                return Err("--admin-totp-file/--admin-oidc-* need the dashboard \
+                     (--admin-bind + --admin-password-file)"
+                    .to_string());
+            }
+        }
         _ => {
             return Err("--admin-bind and --admin-password-file must be given together".to_string())
         }
@@ -1627,10 +1985,20 @@ fn main() -> ExitCode {
         }
         "store" => {
             if raw.len() < 2 {
-                Err("store subcommand required: import-legacy|info|backup".to_string())
+                Err("store subcommand required: import-legacy|info|backup|restore".to_string())
             } else {
                 match parse_args(&raw[2..]) {
                     Ok(args) => store_cmd(&raw[1], &args),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "ha" => {
+            if raw.len() < 2 {
+                Err("ha subcommand required: status".to_string())
+            } else {
+                match parse_args(&raw[2..]) {
+                    Ok(args) => ha_cmd(&raw[1], &args),
                     Err(e) => Err(e),
                 }
             }
@@ -1673,11 +2041,14 @@ fn main() -> ExitCode {
         }
         "admin" => {
             if raw.len() < 2 {
-                Err("admin subcommand required: set-password".to_string())
+                Err("admin subcommand required: set-password|totp-enroll|user-add|user-list|user-role|user-disable|user-enable|user-password".to_string())
             } else {
                 match parse_args(&raw[2..]) {
                     Ok(args) => match raw[1].as_str() {
                         "set-password" => admin_set_password(&args),
+                        "totp-enroll" => admin_totp_enroll(&args),
+                        sub @ ("user-add" | "user-list" | "user-role" | "user-disable"
+                        | "user-enable" | "user-password") => admin_user_cmd(sub, &args),
                         other => Err(format!("unknown admin subcommand {other:?}")),
                     },
                     Err(e) => Err(e),

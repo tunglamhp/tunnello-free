@@ -21,6 +21,15 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Background helpers must not inherit caller fds: when this script
+# runs under `flock <lockfile>`, a leaked server holding the lock fd
+# would keep the cargo lock after the script exits (Wave 6 QC).
+# Call only inside a subshell, before exec.
+close_inherited_fds() {
+  local n
+  for n in $(seq 3 64); do eval "exec ${n}>&-" 2>/dev/null || true; done
+}
+
 KEEP_WORK=0
 SKIP_PACKAGE_BUILD=0
 while [ $# -gt 0 ]; do
@@ -205,8 +214,8 @@ check4() {
 check5() {
   local port
   port="$(free_port)"
-  (cd "$DIST" && python3 -m http.server "$port" --bind 127.0.0.1 \
-     >"$WORK/http-server.log" 2>&1) &
+  (close_inherited_fds; cd "$DIST" && exec python3 -m http.server "$port" \
+     --bind 127.0.0.1 >"$WORK/http-server.log" 2>&1) &
   PIDS+=($!)
   local i
   for i in $(seq 1 50); do port_open "$port" && break; sleep 0.2; done
@@ -401,13 +410,13 @@ drive_tunnel() { # label
       || { log "drive($label): token create failed"; return 1; }
     chmod 600 "$WORK/token.txt"
   fi
-  "$bin/tunnello-echo" --http "127.0.0.1:$echo_http" --tcp "127.0.0.1:$echo_tcp" \
-    >"$WORK/echo-$label.log" 2>&1 &
+  (close_inherited_fds; exec "$bin/tunnello-echo" --http "127.0.0.1:$echo_http" \
+     --tcp "127.0.0.1:$echo_tcp" >"$WORK/echo-$label.log" 2>&1) &
   PIDS+=($!)
-  "$bin/tunnello-broker" serve --store "$WORK/store.json" \
-    --ws-bind "127.0.0.1:$ws_port" --http-bind "127.0.0.1:$http_port" \
-    --base-domain localhost --tls-cert "$cert" --tls-key "$key" \
-    >"$WORK/broker-$label.log" 2>&1 &
+  (close_inherited_fds; exec "$bin/tunnello-broker" serve --store "$WORK/store.json" \
+     --ws-bind "127.0.0.1:$ws_port" --http-bind "127.0.0.1:$http_port" \
+     --base-domain localhost --tls-cert "$cert" --tls-key "$key" \
+     >"$WORK/broker-$label.log" 2>&1) &
   PIDS+=($!)
   local i
   for i in $(seq 1 50); do
@@ -415,10 +424,10 @@ drive_tunnel() { # label
     sleep 0.2
   done
   port_open "$ws_port" || { log "drive($label): broker WSS port did not open"; return 1; }
-  "$bin/tunnello-client" --server "wss://localhost:$ws_port" \
-    --ca-file "$ca" \
-    --http-target "127.0.0.1:$echo_http" --tcp-target "127.0.0.1:$echo_tcp" \
-    --token-file "$WORK/token.txt" >"$WORK/client-$label.log" 2>&1 &
+  (close_inherited_fds; exec "$bin/tunnello-client" --server "wss://localhost:$ws_port" \
+     --ca-file "$ca" \
+     --http-target "127.0.0.1:$echo_http" --tcp-target "127.0.0.1:$echo_tcp" \
+     --token-file "$WORK/token.txt" >"$WORK/client-$label.log" 2>&1) &
   PIDS+=($!)
   for i in $(seq 1 50); do
     grep -q "connected slug=$SLUG " "$WORK/client-$label.log" 2>/dev/null && break
@@ -596,7 +605,9 @@ check13() {
        -out "$tlsdir/cert.pem" -days 1 -nodes -subj /CN=127.0.0.1 \
        -addext subjectAltName=IP:127.0.0.1 >>"$LOG" 2>&1; then
     python3 - "$https_port" "$http_port" "$tlsdir/cert.pem" "$tlsdir/key.pem" <<'PY' &
-import http.server, ssl, sys, threading, time
+import http.server, os, ssl, sys, threading, time
+try: os.closerange(3, 4096)
+except OSError: pass
 https_port, http_port, cert, key = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -661,7 +672,9 @@ PY
   # SL-5: with the build lock held, package.sh must fail within its
   # bounded wait with a clear lock error, not hang.
   python3 - "$WORK/lock-ready" <<'PY' &
-import fcntl, sys, time
+import fcntl, os, sys, time
+try: os.closerange(3, 4096)
+except OSError: pass
 f = open('/tmp/tunnello-build.lock', 'a')
 fcntl.flock(f, fcntl.LOCK_EX)
 open(sys.argv[1], 'w').write('ready')

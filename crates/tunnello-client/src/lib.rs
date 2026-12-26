@@ -138,6 +138,14 @@ impl Default for CancellationToken {
 pub struct ClientConfig {
     /// `wss://host[:port][/path]` (plain `ws://` only for loopback dev).
     pub server_url: String,
+    /// Wave 6 HA: standby broker URLs, tried in order when the
+    /// current broker is unreachable or drops the session. The same
+    /// token is presented to each (a broker pair shares one store,
+    /// so slug/quota are identical). Fatal errors (bad token, bad
+    /// cert) do NOT rotate: they would fail identically everywhere
+    /// and rotating would only multiply auth attempts. Empty (the
+    /// default) keeps single-broker behaviour exactly.
+    pub fallback_server_urls: Vec<String>,
     pub token: Token,
     pub http_target: Option<SocketAddr>,
     pub tcp_target: Option<SocketAddr>,
@@ -159,6 +167,7 @@ impl ClientConfig {
     pub fn new(server_url: impl Into<String>, token: Token) -> Self {
         Self {
             server_url: server_url.into(),
+            fallback_server_urls: Vec::new(),
             token,
             http_target: None,
             tcp_target: None,
@@ -185,6 +194,7 @@ impl fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientConfig")
             .field("server_url", &self.server_url)
+            .field("fallback_server_urls", &self.fallback_server_urls)
             .field("token", &"***")
             .field("http_target", &self.http_target)
             .field("tcp_target", &self.tcp_target)
@@ -199,6 +209,9 @@ impl fmt::Debug for ClientConfig {
 /// Information about an established session, from `HelloAck`.
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
+    /// Broker endpoint this session is connected to (Wave 6 HA:
+    /// tells primary from standby after a failover).
+    pub server_url: String,
     pub version: u16,
     pub session_id: String,
     pub slug: String,
@@ -337,6 +350,30 @@ pub fn validate_config(config: &ClientConfig) -> Result<ParsedServer> {
 
 fn validate_config_inner(config: &ClientConfig, warn: bool) -> Result<ParsedServer> {
     let server = parse_server_url(&config.server_url)?;
+    // Every fallback must pass the same URL/TLS rules as the primary;
+    // a standby must never be a plaintext downgrade path.
+    if config.fallback_server_urls.len() > 8 {
+        return Err(ClientError::Config("at most 8 fallback broker URLs".into()));
+    }
+    for fallback in &config.fallback_server_urls {
+        let parsed = parse_server_url(fallback)?;
+        if parsed.scheme == "ws" && !parsed.host_is_loopback {
+            return Err(ClientError::Config(
+                "plain ws:// fallback is only allowed to a loopback broker (dev); use wss://"
+                    .into(),
+            ));
+        }
+        if config.insecure_dev && !parsed.host_is_loopback {
+            return Err(ClientError::Config(
+                "--insecure-dev is only allowed with loopback brokers".into(),
+            ));
+        }
+        if fallback == &config.server_url {
+            return Err(ClientError::Config(
+                "fallback broker URL duplicates the primary".into(),
+            ));
+        }
+    }
     if config.http_target.is_none() && config.tcp_target.is_none() {
         return Err(ClientError::Config(
             "no tunnel target configured (set http_target and/or tcp_target)".into(),
@@ -497,6 +534,8 @@ USAGE:
 
 OPTIONS:
   --server <wss://host[:port]>   Broker URL (plain ws:// only for loopback dev)
+  --fallback-server <url>        Standby broker URL for HA failover
+                                 (repeatable, max 8; same token)
   --http-target <ip:port>        Local HTTP service to expose (fixed destination)
   --tcp-target <ip:port>         Local TCP service to expose (fixed destination)
   --allow-private-target         Allow a non-loopback target (exposes that
@@ -522,6 +561,7 @@ NOTE:
 #[derive(Debug, Clone)]
 pub struct Cli {
     pub server_url: String,
+    pub fallback_server_urls: Vec<String>,
     pub http_target: Option<SocketAddr>,
     pub tcp_target: Option<SocketAddr>,
     pub allow_private_target: bool,
@@ -538,6 +578,7 @@ pub enum CliAction {
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction> {
     let mut server_url: Option<String> = None;
+    let mut fallback_server_urls: Vec<String> = Vec::new();
     let mut http_target: Option<SocketAddr> = None;
     let mut tcp_target: Option<SocketAddr> = None;
     let mut allow_private_target = false;
@@ -570,6 +611,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction> 
         match flag.as_str() {
             "--help" | "-h" => return Ok(CliAction::Help),
             "--server" => server_url = Some(take_value(&mut iter)?),
+            "--fallback-server" => fallback_server_urls.push(take_value(&mut iter)?),
             "--http-target" => {
                 http_target = Some(parse_target_arg("--http-target", &take_value(&mut iter)?)?)
             }
@@ -600,6 +642,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction> 
     }
     Ok(CliAction::Run(Box::new(Cli {
         server_url,
+        fallback_server_urls,
         http_target,
         tcp_target,
         allow_private_target,
@@ -621,6 +664,7 @@ fn parse_target_arg(flag: &str, value: &str) -> Result<SocketAddr> {
 impl Cli {
     pub fn into_config(self, token: Token) -> ClientConfig {
         let mut config = ClientConfig::new(self.server_url, token);
+        config.fallback_server_urls = self.fallback_server_urls;
         config.http_target = self.http_target;
         config.tcp_target = self.tcp_target;
         config.allow_private_target = self.allow_private_target;
@@ -1146,6 +1190,7 @@ async fn connect_once_inner(
                                 ClientError::Protocol(format!("broker sent invalid limits: {e}"))
                             })?;
                             break SessionInfo {
+                                server_url: config.server_url.clone(),
                                 version: ack.version,
                                 session_id: ack.session_id,
                                 slug: ack.slug,
@@ -1568,10 +1613,93 @@ fn note_anomaly(anomalies: &mut u32) -> Result<()> {
 
 // -------------------------------------------------------------- reconnect
 
+/// Endpoint rotation for HA failover (Wave 6). Pure state machine so
+/// the policy is unit-testable without sockets:
+///
+/// - endpoints are tried in order starting from the last one that
+///   produced a session (stickiness: no failback flap to a primary
+///   that just died and came back);
+/// - a transient failure moves to the next untried endpoint in the
+///   same cycle with only a short pause — that is the failover path;
+/// - backoff applies once per full cycle (every endpoint failed),
+///   exactly as single-broker reconnect behaved before.
+#[derive(Debug, Clone)]
+pub struct EndpointRotation {
+    endpoints: Vec<String>,
+    /// Index of the endpoint to try next.
+    next: usize,
+    /// Endpoints already tried since the last session/cycle reset.
+    tried_in_cycle: usize,
+}
+
+impl EndpointRotation {
+    /// Short pause before trying the next endpoint in a cycle:
+    /// long enough to avoid a hot spin against a refusing peer,
+    /// short enough that failover is dominated by lease staleness
+    /// on the broker side, not by client sleep.
+    pub const FAILOVER_PAUSE: Duration = Duration::from_millis(100);
+
+    pub fn new(primary: &str, fallbacks: &[String]) -> Self {
+        let mut endpoints = vec![primary.to_string()];
+        endpoints.extend(fallbacks.iter().cloned());
+        Self {
+            endpoints,
+            next: 0,
+            tried_in_cycle: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.endpoints.is_empty()
+    }
+
+    /// Endpoint for the next attempt.
+    pub fn current(&self) -> &str {
+        &self.endpoints[self.next]
+    }
+
+    /// Record that the current endpoint produced a session: it
+    /// becomes the sticky starting point and the cycle resets.
+    pub fn on_session(&mut self) {
+        self.tried_in_cycle = 0;
+    }
+
+    /// Record a transient failure / clean close of the current
+    /// endpoint. Returns `true` when another untried endpoint
+    /// remains in this cycle (fail over now, short pause), `false`
+    /// when the cycle is exhausted (caller applies backoff, then
+    /// the cycle restarts from the sticky endpoint).
+    pub fn on_failure(&mut self) -> bool {
+        self.tried_in_cycle += 1;
+        if self.tried_in_cycle < self.endpoints.len() {
+            self.next = (self.next + 1) % self.endpoints.len();
+            true
+        } else {
+            // Cycle exhausted: next cycle starts at the endpoint
+            // after the last tried one only if we never had a
+            // session there... simpler and flap-free: restart from
+            // the current (last tried) endpoint is wrong after a
+            // full outage, so rotate back to the cycle start.
+            self.next = (self.next + 1) % self.endpoints.len();
+            self.tried_in_cycle = 0;
+            false
+        }
+    }
+}
+
 /// Reconnecting client loop. Returns `Ok(())` on graceful shutdown, and a
 /// fatal [`ClientError`] (auth/config/cert) without hot-retrying. Transient
 /// failures retry with [`BackoffPolicy`] (250ms -> 5s, jitter, flap
 /// damping), so a broker restart is normally picked up within ~10s.
+///
+/// Wave 6 HA: with `fallback_server_urls` set, a transient failure
+/// first fails over to the next broker endpoint (100ms pause); the
+/// exponential backoff applies only after every endpoint in the
+/// cycle has failed. Fatal errors never rotate.
 pub async fn run_client(config: ClientConfig, shutdown: CancellationToken) -> Result<()> {
     run_client_with_events(config, shutdown, None).await
 }
@@ -1583,14 +1711,44 @@ pub async fn run_client_with_events(
 ) -> Result<()> {
     validate_config(&config)?;
     let mut backoff = BackoffPolicy::new();
+    let mut rotation = EndpointRotation::new(&config.server_url, &config.fallback_server_urls);
     loop {
         if shutdown.is_cancelled() {
             return Ok(());
         }
+        let mut attempt_config = config.clone();
+        attempt_config.server_url = rotation.current().to_string();
+        // The rotation owns the endpoint list; a single attempt must
+        // not carry fallbacks (the standby would duplicate itself
+        // as "primary" and fail validation as a fatal config error).
+        attempt_config.fallback_server_urls.clear();
         let started = Instant::now();
-        match connect_once_inner(&config, shutdown.clone(), events.clone(), false).await {
+        let outcome =
+            connect_once_inner(&attempt_config, shutdown.clone(), events.clone(), false).await;
+        match outcome {
             Ok(_) => {
-                // Broker closed cleanly: still reconnect (broker restart).
+                // Broker closed cleanly: still reconnect (broker
+                // restart). A clean close after a real session is
+                // not a failover trigger by itself — stick to this
+                // endpoint first, backoff as before. But if the
+                // session was very short (broker dying), rotate.
+                if started.elapsed() < BackoffPolicy::STABLE_SESSION
+                    && rotation.len() > 1
+                    && rotation.on_failure()
+                {
+                    emit(
+                        &events,
+                        ClientEvent::Reconnecting {
+                            attempt: backoff.attempt(),
+                            delay: EndpointRotation::FAILOVER_PAUSE,
+                        },
+                    );
+                    if sleep_or_shutdown(EndpointRotation::FAILOVER_PAUSE, &shutdown).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                rotation.on_session();
                 let delay = backoff.next_delay(started.elapsed());
                 emit(
                     &events,
@@ -1606,7 +1764,39 @@ pub async fn run_client_with_events(
             Err(ClientError::Shutdown) => return Ok(()),
             Err(e) if e.is_fatal() => return Err(e),
             Err(e) => {
-                let delay = backoff.next_delay(started.elapsed());
+                // A session that lived long enough proves this
+                // endpoint was good: reset the cycle so its death
+                // fails over immediately instead of counting stale
+                // attempts from before the session.
+                if started.elapsed() >= BackoffPolicy::STABLE_SESSION {
+                    rotation.on_session();
+                }
+                if rotation.len() > 1 && rotation.on_failure() {
+                    eprintln!("tunnello-client: {e}; failing over to next broker endpoint");
+                    emit(
+                        &events,
+                        ClientEvent::Reconnecting {
+                            attempt: backoff.attempt(),
+                            delay: EndpointRotation::FAILOVER_PAUSE,
+                        },
+                    );
+                    if sleep_or_shutdown(EndpointRotation::FAILOVER_PAUSE, &shutdown).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                // HA mode caps the cycle backoff at 1s: failover is
+                // gated by lease staleness on the broker side, and a
+                // 5s client sleep would add pure overshoot after the
+                // standby becomes claimable. One attempt/second per
+                // client against the operator's own brokers is cheap.
+                let delay = if rotation.len() > 1 {
+                    backoff
+                        .next_delay(started.elapsed())
+                        .min(Duration::from_secs(1))
+                } else {
+                    backoff.next_delay(started.elapsed())
+                };
                 eprintln!(
                     "tunnello-client: {e}; reconnecting in {:?} (attempt {})",
                     delay,
@@ -1734,6 +1924,73 @@ mod tests {
 
         let from_reader = token_from_reader(token.as_str().as_bytes()).unwrap();
         assert_eq!(from_reader.as_str(), token.as_str());
+    }
+
+    #[test]
+    fn endpoint_rotation_fails_over_then_backs_off_per_cycle() {
+        let mut r = EndpointRotation::new(
+            "wss://a.example",
+            &["wss://b.example".to_string(), "wss://c.example".to_string()],
+        );
+        assert_eq!(r.current(), "wss://a.example");
+        assert!(r.on_failure());
+        assert_eq!(r.current(), "wss://b.example");
+        assert!(r.on_failure());
+        assert_eq!(r.current(), "wss://c.example");
+        // Cycle exhausted: caller backs off, next cycle restarts at a.
+        assert!(!r.on_failure());
+        assert_eq!(r.current(), "wss://a.example");
+    }
+
+    #[test]
+    fn endpoint_rotation_sticks_to_last_good_endpoint() {
+        let mut r = EndpointRotation::new("wss://a.example", &["wss://b.example".to_string()]);
+        assert!(r.on_failure()); // a down -> fail over to b
+        assert_eq!(r.current(), "wss://b.example");
+        r.on_session(); // b served a session: sticky
+        assert!(r.on_failure()); // b dies later -> try a again
+        assert_eq!(r.current(), "wss://a.example");
+        assert!(!r.on_failure()); // both tried: backoff cycle
+        assert_eq!(r.current(), "wss://b.example");
+    }
+
+    #[test]
+    fn endpoint_rotation_single_broker_never_rotates() {
+        let mut r = EndpointRotation::new("wss://a.example", &[]);
+        assert_eq!(r.len(), 1);
+        assert!(!r.on_failure());
+        assert_eq!(r.current(), "wss://a.example");
+    }
+
+    #[test]
+    fn fallback_urls_validated_like_primary() {
+        let mut config = test_config();
+        config.fallback_server_urls = vec!["ws://broker.example:9000".to_string()];
+        assert!(
+            validate_config(&config).is_err(),
+            "plain ws fallback refused"
+        );
+        config.fallback_server_urls = vec![config.server_url.clone()];
+        assert!(
+            validate_config(&config).is_err(),
+            "duplicate fallback refused"
+        );
+        config.fallback_server_urls = vec!["wss://standby.example:443".to_string()];
+        assert!(validate_config(&config).is_ok());
+        let cli = parse_args([
+            "--server".to_string(),
+            "wss://a.example".to_string(),
+            "--fallback-server".to_string(),
+            "wss://b.example".to_string(),
+            "--fallback-server=wss://c.example".to_string(),
+            "--http-target".to_string(),
+            "127.0.0.1:8080".to_string(),
+        ])
+        .unwrap();
+        match cli {
+            CliAction::Run(cli) => assert_eq!(cli.fallback_server_urls.len(), 2),
+            CliAction::Help => panic!("expected Run"),
+        }
     }
 
     #[test]

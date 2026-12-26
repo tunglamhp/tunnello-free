@@ -1,9 +1,10 @@
 # Claim register — mỗi tuyên bố gắn bằng chứng
 
-Cập nhật theo Wave 5 (2026-12-26): 313 test tự động của workspace đạt
-3 lần chạy liên tiếp (QC xác nhận độc lập sau vá guard/leet/redact/
-allowlist/nav phone), đóng gói 13/13, doctor tự kiểm tra 12/12.
-Wave 4 trước đó: 281 test đạt 3 lần chạy liên tiếp. Tài liệu này là nơi đối chiếu cho README tiếng
+Cập nhật theo Wave 6 (2026-12-26): 372 test tự động của workspace đạt
+3 lần chạy liên tiếp, pentest staging độc lập 85 kiểm tra (RBAC/IDOR,
+SSO RS256 mock HTTPS, TOTP replay, HA split-brain/failover), đóng gói
+13/13, doctor tự kiểm tra 12/12. Wave 5 trước đó: 313 test đạt 3 lần
+chạy liên tiếp. Tài liệu này là nơi đối chiếu cho README tiếng
 Việt/tiếng Anh; tuyên bố nào không có dòng ở đây thì không được đưa
 vào nội dung công khai.
 
@@ -12,8 +13,8 @@ vào nội dung công khai.
 | HTTP+TCP thô qua WSS 443, mux credit flow-control, giới hạn cứng | Wave 1/2/3/4 test (281/0 ×3 ở Wave 4) | Đã chứng minh nội bộ; WSS Internet thật chưa chạy |
 | Slug ~80 bit, reserved bị chặn, freeze 30 ngày | Wave 1/2 test | Đã chứng minh; lưu bền freeze best-effort, chưa fsync |
 | Token chỉ lưu hash SHA-256, thu hồi đóng phiên ngay, có thời hạn | Wave 1/2/3 test | Đã chứng minh |
-| Quota gộp theo token: bucket băng thông chung mọi phiên, đếm phiên/stream, meter tháng UTC fail-closed, scope theo kind, chống dò token, audit redact retention mặc định 90 ngày, kho SQLite migration có backup/rollback | Wave 3 Track A (+39 test), QC độc lập + pentest staging | Đã chứng minh nội bộ; nhiều broker xuyên tiến trình chưa gộp đầy đủ |
-| Dashboard 7 màn (thêm Tên miền Wave 4, Chống lạm dụng Wave 5 Track A) server-rendered không JavaScript, Argon2id, session server-side, CSRF mọi POST, token hiện một lần, plain HTTP chỉ loopback | Wave 3 Track B (+28 test), Wave 4 màn Tên miền, screenshot staging DEMO | Đã chứng minh staging; TLS thật/MFA chưa có, chưa nghiệm thu thiết bị thật/mắt người dùng cho màn Tên miền |
+| Quota gộp theo token: bucket băng thông chung mọi phiên, đếm phiên/stream, meter tháng UTC fail-closed, scope theo kind, chống dò token, audit redact retention mặc định 90 ngày, kho SQLite migration có backup/rollback | Wave 3 Track A (+39 test), QC độc lập + pentest staging | Đã chứng minh nội bộ; quota tháng + trần phiên theo token chính xác chéo hai broker dùng chung kho (Wave 6), bucket băng thông vẫn theo tiến trình |
+| Dashboard 7 màn (thêm Tên miền Wave 4, Chống lạm dụng Wave 5 Track A) server-rendered không JavaScript, Argon2id, session server-side, CSRF mọi POST, token hiện một lần, plain HTTP chỉ loopback | Wave 3 Track B (+28 test), Wave 4 màn Tên miền, screenshot staging DEMO | Đã chứng minh staging; TLS thật cho dashboard chưa có, chưa nghiệm thu thiết bị thật/mắt người dùng |
 | Observability: metrics/health/readiness nhãn cố định không slug/token/IP/hostname, log JSON redact, doctor cert/quota/store/clock/disk | Wave 3 Track C (+36 test), doctor self-test 12/12 | Đã chứng minh nội bộ; một số probe doctor còn là cảnh báo trung thực, chưa probe thật |
 | Client đích local cố định, broker không ép host/port tuỳ ý | Wave 1 invariant + test | Đã chứng minh |
 | ACME wildcard DNS-01 tách quyền, broker không thấy DNS token | 41 test mock | Mock only — không tuyên bố cấp chứng chỉ thật; token DNS chỉ ở zone challenge uỷ quyền |
@@ -23,13 +24,17 @@ vào nội dung công khai.
 | Gói cài đóng docs custom-domain + quic-benchmark cùng docs Wave 3, MANIFEST hash từng file | package.sh + test-packaging check 1 assert tarball/MANIFEST (13/13) | Đã chứng minh; gói vẫn `signed=0` |
 | Chống lạm dụng hosted: tài khoản gom token dưới hạn mức tháng/phiên tổng fail-closed, rate-limit IP/token/tài khoản/công khai trần bộ nhớ cứng + evict, chặn slug giả mạo gạch nối/leet + blocklist riêng của người vận hành, báo cáo/gỡ bỏ đóng phiên, cảnh báo bất thường không danh tính, schema v4 migration backup/rollback | Wave 5 (+32 test so Wave 4: abuse integration 15, unit limiter/blocklist/anomaly/quota tài khoản/allowlist), workspace 313/0 ×3 QC xác nhận độc lập, pentest staging DEMO, screenshot màn Chống lạm dụng desktop/phone sáng/tối (Chrome headless, nav phone 7 mục một dòng) | Đã chứng minh nội bộ/staging DEMO; chưa cổng tự phục vụ/tiếp nhận báo cáo công khai, chưa gộp xuyên tiến trình, chưa nghiệm thu mắt người dùng/thiết bị thật |
 | Chặn mã thương mại lọt snapshot/gói công khai: dấu hiệu mạnh (path/module/định danh ghép/khoá cấu hình giá/hiển thị giá theo kỳ) bị chặn, từ đơn chung trong văn xuôi trung thực không bị chặn | scripts/check-public-snapshot.sh --self-test (17 biến thể định danh/hiển thị + 3 biến thể khoá cấu hình JSON/TOML/YAML bị chặn, fixture sạch qua) + quét cây thật clean + package.sh quét cây đóng gói | Đã chứng minh bằng self-test và probe biến thể độc lập; guard là heuristic, review diff thủ công vẫn là cổng chính trước snapshot công khai |
-| Bench p95 0,146ms; throughput 2.663,1 / 4.281,5 Mbit/s; 1.000 stream theo đợt fd delta 0; reconnect trung vị 0,39s | QC Wave 4 chạy lại bench loopback plain WS không TLS, load1 ~4,5 | Ghi kèm điều kiện loopback/load, không phải số đo Internet |
+| Bench đóng cổng Wave 6 (profile fat LTO + opt-level s): p95 thêm trung vị 0,143ms; throughput 3.024,7 / 4.091,2 Mbit/s; 1.000 stream theo đợt fd delta 0; reconnect trung vị 0,58s. Trước profile (thin LTO/opt 3, cùng máy): 0,147ms; 3.198,4 / 4.560,9 Mbit/s; reconnect 0,42s | Bench loopback plain WS không TLS chạy trước/sau khi áp profile, load1 ~4,7 trước / ~2,9 sau, mọi ngưỡng bench PASS cả hai | Ghi kèm điều kiện loopback/load, không phải số đo Internet; throughput 100 stream giảm ~10% sau profile, vẫn gấp ~8 lần ngưỡng 500 Mbit/s |
 | Chưa phát hành, gói chưa ký số (`signed=0`) | Wave 2/3 BLOCK | Ghi rõ mọi nơi |
 | Không mã hoá đầu-cuối, không "không log", broker chấm dứt TLS, plaintext tại broker trên VPS của người dùng, có metadata vận hành | Kiến trúc | Tuyên bố trung thực bắt buộc |
 | Hostname HTTPS | ACME mock + WSS Internet chưa chạy | Chỉ nói kèm điều kiện chứng chỉ đã cấu hình |
 | Token không qua dòng lệnh (env/file 600/stdin) | Wave 1/2/3 test + docs | Đã chứng minh nội bộ |
 | Lõi MIT | LICENSE trong cây | Đã có |
-| Billing, cổng tự phục vụ khách, tiếp nhận báo cáo công khai, CMS website, nhãn hiệu, pháp lý/kế toán, dashboard TLS thật/MFA, nghiệm thu UI thiết bị thật, chứng chỉ/TLS SNI tên miền riêng, resolver DNSSEC, re-verify tự động, cổng tự phục vụ, tích hợp QUIC | Wave 3/4 BLOCK | Chưa xong — không tuyên bố đã có |
+| RBAC 4 vai viewer/operator/admin/owner kiểm phía máy chủ mọi route, operator chỉ sửa token mình tạo (IDOR 403 đồng nhất), audit actor+vai, schema v5 migration backup/rollback, đổi vai/khoá/đặt lại mật khẩu qua dashboard hoặc CLI thu hồi phiên ở yêu cầu kế tiếp | Wave 6 Track B (ma trận route×vai + leo thang/IDOR test) + QC pentest 85 kiểm tra + test hồi quy CLI-demote đóng cổng | Đã chứng minh nội bộ/staging; biểu mẫu vẫn hiện cho vai thấp (máy chủ chặn 403), chưa nghiệm thu mắt người dùng/thiết bị thật |
+| SSO OIDC authorization-code+PKCE một IdP, allowlist sub bắt buộc, chỉ RS256/ES256, chống alg=none/HS256-confusion/state-nonce replay; MFA TOTP owner chống replay bền qua restart; đăng xuất mọi phiên | Wave 6 Track C (mock IdP ES256) + QC pentest mock HTTPS RS256 thật | Đã chứng minh với mock đúng chuẩn; **chưa thử IdP thật**, SSO chỉ ánh xạ owner, MFA chỉ owner, không recovery code |
+| HA hai broker chung kho SQLite: slug lease fencing chống split-brain, quota tháng/trần phiên token chính xác chéo broker, client fallback endpoint, failover loopback ~2,6–3,8s timing nhanh / ~9–10s mặc định, store restore từ snapshot | Wave 6 Track A chaos test SIGKILL + QC pentest hai broker thật | Đã chứng minh loopback cùng máy; không consensus, chưa hai máy thật/WSS Internet/shared storage/phân vùng kho, bucket băng thông theo tiến trình |
+| Ngân sách binary: broker stripped 4.362.616 B ≤ 6 MiB, client 1.962.640 B ≤ 3 MiB (profile release fat LTO + opt-level s) | Đo đóng cổng Wave 6 trên host, strip bản sao | Đã chứng minh; hiệu năng kèm số bench loopback trước/sau profile trong báo cáo Wave 6 |
+| Billing, cổng tự phục vụ khách, tiếp nhận báo cáo công khai, CMS website, nhãn hiệu, pháp lý/kế toán, dashboard TLS thật, nghiệm thu UI thiết bị thật, chứng chỉ/TLS SNI tên miền riêng, resolver DNSSEC, re-verify tự động, cổng tự phục vụ, tích hợp QUIC, IdP thật, HA hai máy thật | Wave 3/4/5/6 BLOCK | Chưa xong — không tuyên bố đã có |
 | Cấm dùng: tuyên bố băng thông vô hạn, miễn phí vĩnh viễn, tốc độ Internet, sẵn sàng cho production, nhắc tên hãng/nguồn khác để so sánh | — | Không dùng trong nội dung công khai |
 
 ## Quy định dùng logo

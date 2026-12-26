@@ -222,11 +222,28 @@ impl AccountRuntime {
         if self.ensure_month(&period).is_err() {
             return true;
         }
-        let total = {
+        let mut total = {
             let mut month = self.month.lock().unwrap();
             month.total = month.total.saturating_add(bytes);
             month.total
         };
+        // Wave 6 HA: with a cap and a shared store, the authoritative
+        // aggregate includes charges flushed by the peer broker. The
+        // caller flushes this charge to the store before calling us,
+        // so the store total already includes `bytes`; take the max
+        // so a stale local base can never under-count the cap. A
+        // store read failure is fail-closed (looks exhausted).
+        if cap.is_some() {
+            if let Some(store) = &self.store {
+                match store.account_usage(&self.account_id, &period) {
+                    Ok(usage) => {
+                        total = total.max(usage.total());
+                        self.month.lock().unwrap().total = total;
+                    }
+                    Err(_) => return true,
+                }
+            }
+        }
         cap.map(|c| total > c).unwrap_or(false)
     }
 
@@ -348,24 +365,32 @@ impl TokenRuntime {
         Ok(())
     }
 
-    fn flush_pending(&self) -> Result<(), ()> {
+    /// Flush pending bytes; on success returns the authoritative
+    /// store totals (Wave 6 HA: includes the peer broker's flushed
+    /// charges) and syncs the local meter up to them — never down,
+    /// so unflushed local bytes are never un-counted.
+    fn flush_pending(&self) -> Result<Option<Usage>, ()> {
         let mut month = self.month.lock().unwrap();
         if month.pending_in == 0 && month.pending_out == 0 {
-            return Ok(());
+            return Ok(None);
         }
+        let mut authoritative = None;
         if let Some(store) = &self.store {
-            store
-                .record_usage(
+            let usage = store
+                .record_usage_total(
                     &self.token_id,
                     &month.period.clone(),
                     month.pending_in,
                     month.pending_out,
                 )
                 .map_err(|_| ())?;
+            month.bytes_in = month.bytes_in.max(usage.bytes_in);
+            month.bytes_out = month.bytes_out.max(usage.bytes_out);
+            authoritative = Some(usage);
         }
         month.pending_in = 0;
         month.pending_out = 0;
-        Ok(())
+        Ok(authoritative)
     }
 
     /// Current UTC-month total (loading persisted usage if needed).
@@ -435,19 +460,27 @@ impl TokenRuntime {
             )
         };
         let account = self.account.lock().unwrap().clone();
-        let account_exceeded = account
-            .as_ref()
-            .map(|a| a.charge_at(bytes, now_unix))
-            .unwrap_or(false);
         let account_capped = account
             .as_ref()
             .map(|a| a.monthly_cap.lock().unwrap().is_some())
             .unwrap_or(false);
+        // Flush first (Wave 6 HA): the account check and the cap test
+        // below then read authoritative shared-store totals that
+        // include the peer broker's charges, not a stale local base.
         let mut persist_failed = false;
+        let mut total = total;
         if self.store.is_some() && (cap.is_some() || account_capped || pending >= USAGE_FLUSH_BYTES)
         {
-            persist_failed = self.flush_pending().is_err();
+            match self.flush_pending() {
+                Ok(Some(usage)) => total = total.max(usage.total()),
+                Ok(None) => {}
+                Err(()) => persist_failed = true,
+            }
         }
+        let account_exceeded = account
+            .as_ref()
+            .map(|a| a.charge_at(bytes, now_unix))
+            .unwrap_or(false);
         ChargeOutcome {
             month_total: total,
             exceeded: persist_failed || account_exceeded || cap.map(|c| total > c).unwrap_or(false),
@@ -1140,6 +1173,77 @@ mod tests {
             registry.acquire_session(&rec, rec.limits).err(),
             Some(QuotaRefusal::MonthlyExhausted)
         );
+    }
+
+    #[test]
+    fn monthly_cap_is_exact_across_two_brokers_sharing_store() {
+        // Wave 6 HA: two broker processes (two registries, two store
+        // connections, one file) charging the same capped token must
+        // see the combined total, not each other's stale base.
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-quota-ha-{}-{}",
+            std::process::id(),
+            crate::now_unix_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        let store_a = TokenStore::open(&path).unwrap();
+        let (rec, _) = store_a
+            .create_token(crate::NewToken {
+                limits: Limits {
+                    monthly_bytes: Some(1000),
+                    ..crate::NewToken::default().limits
+                },
+                ..crate::NewToken::default()
+            })
+            .unwrap();
+        let store_b = TokenStore::open(&path).unwrap();
+        let reg_a = QuotaRegistry::new(Some(store_a.clone()));
+        let reg_b = QuotaRegistry::new(Some(store_b.clone()));
+        let ra = reg_a.acquire_session(&rec, rec.limits).unwrap();
+        let rb = reg_b.acquire_session(&rec, rec.limits).unwrap();
+        // Both runtimes loaded a 0 base. A charges 600 (write-through).
+        let out = ra.charge(Direction::Out, 600);
+        assert!(!out.exceeded && out.month_total == 600);
+        // B charges 600: authoritative total is 1200 > cap 1000, so B
+        // must be refused even though its local base was stale.
+        let out = rb.charge(Direction::Out, 600);
+        assert!(out.exceeded, "combined cap must hold across brokers");
+        assert_eq!(out.month_total, 1200);
+        // And A sees B's charge on its next write-through.
+        let out = ra.charge(Direction::In, 1);
+        assert!(out.exceeded && out.month_total == 1201);
+        let period = utc_period(crate::now_unix_secs());
+        assert_eq!(store_a.usage(&rec.id, &period).unwrap().total(), 1201);
+    }
+
+    #[test]
+    fn concurrent_usage_writes_from_two_stores_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-usage-ha-{}-{}",
+            std::process::id(),
+            crate::now_unix_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.db");
+        let store = TokenStore::open(&path).unwrap();
+        let (rec, _) = store.create_token(crate::NewToken::default()).unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = path.clone();
+            let id = rec.id.clone();
+            handles.push(std::thread::spawn(move || {
+                let s = TokenStore::open(&p).unwrap();
+                for _ in 0..50 {
+                    s.record_usage_total(&id, "2026-12", 3, 7).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // 4 writers x 50 x (3+7) = 2000 exactly: atomic upserts.
+        assert_eq!(store.usage(&rec.id, "2026-12").unwrap().total(), 2000);
     }
 
     fn account_record(

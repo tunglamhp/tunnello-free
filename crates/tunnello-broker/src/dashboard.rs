@@ -19,7 +19,20 @@
 //!   form uses a double-submit cookie issued with the form).
 //! - Login failures are rate-limited per source address with a
 //!   doubling lockout; error text never reveals whether a password
-//!   was close or an account exists (there is exactly one admin).
+//!   was close or an account exists.
+//! - RBAC (Wave 6): viewer/operator/admin/owner, enforced
+//!   server-side on every route via `rbac::ROUTE_POLICY`. The
+//!   password-file account is the bootstrap `owner`; extra users
+//!   live in the SQLite store and their role/disabled state is
+//!   re-read on every request, so demotion or disabling takes
+//!   effect immediately. Roles never come from request parameters.
+//! - Optional basic SSO/MFA (Wave 6 lane C, `crate::sso`): one OIDC
+//!   provider (authorization-code + PKCE, `sub` allowlist) mapping
+//!   to the bootstrap owner, and TOTP as a second factor for the
+//!   bootstrap owner after either first factor. A half-authenticated
+//!   (MFA-pending) session can reach only the MFA form. "Đăng xuất
+//!   mọi phiên", an owner password change, a role change and the
+//!   `BrokerHandle` revoke hook all drop the affected sessions.
 //! - A plain-HTTP dashboard may only bind loopback. A non-loopback
 //!   bind requires dashboard TLS. Tokens/passwords are never accepted
 //!   or echoed in URLs; a freshly created/rotated token is rendered
@@ -45,6 +58,8 @@ use tunnello_obs::doctor::CheckStatus as DoctorStatus;
 use tunnello_proto::{Limits, TunnelKind};
 
 use crate::abuse::{AccountStatus, ReportStatus, ReportTargetKind};
+use crate::rbac::{can_manage_user, can_modify_token, required_role, Actor, Role, BOOTSTRAP_OWNER};
+use crate::sso::{OidcClient, OidcConfig, TotpConfig, TotpGuard};
 use crate::store::{NewToken, QuotaUpdate};
 use crate::{now_unix_secs, BrokerError, BrokerState, TlsConfig, TokenRecord};
 
@@ -93,6 +108,14 @@ pub struct DashboardConfig {
     /// Show a visible "DEMO" badge (staging/screenshot data only).
     pub demo_label: bool,
     pub login_policy: LoginPolicy,
+    /// Optional basic OIDC SSO (one IdP, `sub` allowlist; maps to
+    /// the bootstrap owner). `None` keeps password-only login.
+    /// See `crate::sso` for the scope boundary (SAML/SCIM/multi-IdP
+    /// are commercial team tier, not core).
+    pub oidc: Option<OidcConfig>,
+    /// Optional TOTP second factor for the bootstrap owner,
+    /// required after either first factor (password or OIDC).
+    pub totp: Option<TotpConfig>,
 }
 
 impl DashboardConfig {
@@ -106,6 +129,8 @@ impl DashboardConfig {
             session_ttl: Duration::from_secs(8 * 60 * 60),
             demo_label: false,
             login_policy: LoginPolicy::default(),
+            oidc: None,
+            totp: None,
         }
     }
 
@@ -134,6 +159,14 @@ impl DashboardConfig {
             return Err(BrokerError::Config(
                 "dashboard login policy values must be > 0".to_string(),
             ));
+        }
+        if let Some(oidc) = &self.oidc {
+            oidc.validate()?;
+        }
+        if let Some(totp) = &self.totp {
+            // Load now so a broken MFA setup fails startup instead
+            // of silently downgrading to single-factor login.
+            TotpGuard::load(totp)?;
         }
         Ok(())
     }
@@ -192,9 +225,45 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// How the operator proved the first factor. Recorded on the
+/// session and in audit details (never the OIDC subject itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthMethod {
+    Password,
+    Oidc,
+}
+
+impl AuthMethod {
+    fn audit_tag(&self) -> &'static str {
+        match self {
+            AuthMethod::Password => "password",
+            AuthMethod::Oidc => "oidc",
+        }
+    }
+}
+
+/// Lifetime of a half-authenticated session waiting for its TOTP
+/// code. It can reach only the MFA form, nothing else.
+const MFA_PENDING_TTL_SECS: i64 = 300;
+
 struct AdminSession {
     csrf: String,
     expires_at: i64,
+    actor: Actor,
+    /// Session generation at mint time. Revoking every session
+    /// bumps the generation, so even a session record that somehow
+    /// survives the map clear is refused from then on.
+    generation: u64,
+    /// Store `session_generation` of a database user at mint time
+    /// (`None` for the bootstrap owner, who has no store row). A
+    /// role/disable/password change bumps the store value, so the
+    /// session is refused on its next request even when the change
+    /// came from the CLI or another broker (F-CLI-DEMOTE).
+    user_generation: Option<i64>,
+    method: AuthMethod,
+    /// True between first factor and TOTP; such a session is not
+    /// authenticated for any dashboard page or action.
+    mfa_pending: bool,
 }
 
 #[derive(Default)]
@@ -214,12 +283,17 @@ pub(crate) struct DashboardState {
     /// Keyed by SHA-256 of the session id, so the raw id never sits
     /// in a map key that could be dumped or logged by accident.
     sessions: Mutex<HashMap<String, AdminSession>>,
+    /// Bumped by every revoke-all; sessions minted under an older
+    /// generation are dead even if their record lingers.
+    generation: std::sync::atomic::AtomicU64,
     login_guard: Mutex<HashMap<IpAddr, LoginGuardEntry>>,
+    oidc: Option<Arc<OidcClient>>,
+    totp: Option<Arc<TotpGuard>>,
 }
 
 impl DashboardState {
-    pub(crate) fn from_config(config: &DashboardConfig) -> Self {
-        Self {
+    pub(crate) fn from_config(config: &DashboardConfig) -> Result<Self, BrokerError> {
+        Ok(Self {
             password_hash: RwLock::new(config.password_hash.clone()),
             password_file: config.password_file.clone(),
             secure_cookie: config.cookie_secure(),
@@ -227,15 +301,47 @@ impl DashboardState {
             demo_label: config.demo_label,
             login_policy: config.login_policy,
             sessions: Mutex::new(HashMap::new()),
+            generation: std::sync::atomic::AtomicU64::new(1),
             login_guard: Mutex::new(HashMap::new()),
-        }
+            oidc: config.oidc.clone().map(|c| Arc::new(OidcClient::new(c))),
+            totp: match &config.totp {
+                Some(totp) => Some(Arc::new(TotpGuard::load(totp)?)),
+                None => None,
+            },
+        })
     }
 
     fn session_cookie(&self, session_id: &str) -> String {
+        self.session_cookie_max_age(session_id, self.session_ttl.as_secs())
+    }
+
+    fn session_cookie_max_age(&self, session_id: &str, max_age: u64) -> String {
         let mut cookie = format!(
-            "tunnello_admin={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-            self.session_ttl.as_secs()
+            "tunnello_admin={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"
         );
+        if self.secure_cookie {
+            cookie.push_str("; Secure");
+        }
+        cookie
+    }
+
+    /// Cookie binding an OIDC flow to the browser that started it.
+    /// `SameSite=Lax` (not Strict) because the IdP callback is a
+    /// cross-site top-level GET; scoped to the callback path and
+    /// short-lived. The session cookie stays `Strict`.
+    fn oidc_binding_cookie(&self, binding: &str) -> String {
+        let mut cookie = format!(
+            "tunnello_oidc={binding}; HttpOnly; SameSite=Lax; Path=/login/oidc; Max-Age=600"
+        );
+        if self.secure_cookie {
+            cookie.push_str("; Secure");
+        }
+        cookie
+    }
+
+    fn cleared_oidc_binding_cookie(&self) -> String {
+        let mut cookie =
+            "tunnello_oidc=; HttpOnly; SameSite=Lax; Path=/login/oidc; Max-Age=0".to_string();
         if self.secure_cookie {
             cookie.push_str("; Secure");
         }
@@ -251,7 +357,33 @@ impl DashboardState {
         cookie
     }
 
-    fn create_session(&self) -> (String, String) {
+    fn create_session(
+        &self,
+        actor: Actor,
+        method: AuthMethod,
+        user_generation: Option<i64>,
+    ) -> (String, String) {
+        self.mint_session(
+            actor,
+            method,
+            user_generation,
+            false,
+            self.session_ttl.as_secs() as i64,
+        )
+    }
+
+    fn create_mfa_pending_session(&self, actor: Actor, method: AuthMethod) -> (String, String) {
+        self.mint_session(actor, method, None, true, MFA_PENDING_TTL_SECS)
+    }
+
+    fn mint_session(
+        &self,
+        actor: Actor,
+        method: AuthMethod,
+        user_generation: Option<i64>,
+        mfa_pending: bool,
+        ttl_secs: i64,
+    ) -> (String, String) {
         let session_id = random_hex(32);
         let csrf = random_hex(32);
         let mut sessions = self.sessions.lock().unwrap();
@@ -261,25 +393,82 @@ impl DashboardState {
             sha256_hex(&session_id),
             AdminSession {
                 csrf: csrf.clone(),
-                expires_at: now + self.session_ttl.as_secs() as i64,
+                expires_at: now + ttl_secs,
+                actor,
+                generation: self.generation.load(std::sync::atomic::Ordering::SeqCst),
+                user_generation,
+                method,
+                mfa_pending,
             },
         );
         (session_id, csrf)
     }
 
-    /// Returns the session CSRF token when the presented id is a live
-    /// session. Expired sessions are removed and refused.
-    fn session_csrf(&self, session_id: &str) -> Option<String> {
+    /// Returns (CSRF token, actor) when the presented id is a live,
+    /// fully authenticated session of the current generation.
+    /// MFA-pending, expired and revoked-generation sessions are
+    /// refused here, so no dashboard page or action can ever be
+    /// reached half-authenticated.
+    fn session_actor(&self, session_id: &str) -> Option<(String, Actor, Option<i64>)> {
         let key = sha256_hex(session_id);
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         let mut sessions = self.sessions.lock().unwrap();
         match sessions.get(&key) {
-            Some(s) if s.expires_at > now_unix_secs() => Some(s.csrf.clone()),
+            Some(s)
+                if s.expires_at > now_unix_secs()
+                    && s.generation == generation
+                    && !s.mfa_pending =>
+            {
+                Some((s.csrf.clone(), s.actor.clone(), s.user_generation))
+            }
+            Some(s) if s.mfa_pending && s.expires_at > now_unix_secs() => None,
             Some(_) => {
                 sessions.remove(&key);
                 None
             }
             None => None,
         }
+    }
+
+    /// The MFA form's view of a half-authenticated session:
+    /// (csrf, actor, first-factor method). Anything else refused.
+    fn mfa_pending_session(&self, session_id: &str) -> Option<(String, Actor, AuthMethod)> {
+        let key = sha256_hex(session_id);
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.get(&key) {
+            Some(s)
+                if s.mfa_pending
+                    && s.expires_at > now_unix_secs()
+                    && s.generation == generation =>
+            {
+                Some((s.csrf.clone(), s.actor.clone(), s.method))
+            }
+            Some(s) if !s.mfa_pending && s.expires_at > now_unix_secs() => None,
+            Some(_) => {
+                sessions.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Update the cached role of every session of one user after a
+    /// role change (the per-request store re-read is authoritative;
+    /// this keeps the session copy from going stale in between).
+    fn refresh_actor_role(&self, username: &str, role: Role) {
+        for session in self.sessions.lock().unwrap().values_mut() {
+            if session.actor.username == username {
+                session.actor.role = role;
+            }
+        }
+    }
+
+    fn drop_sessions_for(&self, username: &str) -> usize {
+        let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
+        sessions.retain(|_, s| s.actor.username != username);
+        before - sessions.len()
     }
 
     fn drop_session(&self, session_id: &str) {
@@ -289,8 +478,17 @@ impl DashboardState {
             .remove(&sha256_hex(session_id));
     }
 
-    fn drop_all_sessions(&self) {
-        self.sessions.lock().unwrap().clear();
+    /// Revoke every admin session (full and MFA-pending): bump the
+    /// generation and clear the table. Used by the owner's
+    /// "đăng xuất mọi phiên", an owner password change, and the
+    /// `BrokerHandle` hook. Returns how many sessions were dropped.
+    pub(crate) fn revoke_all_sessions(&self) -> usize {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut sessions = self.sessions.lock().unwrap();
+        let dropped = sessions.len();
+        sessions.clear();
+        dropped
     }
 
     fn login_locked(&self, ip: IpAddr) -> bool {
@@ -659,9 +857,60 @@ fn metrics_allowed(peer: IpAddr, authenticated: bool) -> bool {
     peer.is_loopback() || authenticated
 }
 
+fn forbidden_page(dash: &DashboardState, theme: &str, csrf: &str) -> Response {
+    Response::html(
+        403,
+        layout(
+            dash,
+            "Không đủ quyền",
+            "",
+            theme,
+            csrf,
+            "<section class=\"card narrow\"><h2>Vai của bạn không được làm việc này</h2>\
+             <p>Thao tác đã bị chặn ở máy chủ và được ghi vào nhật ký. Nếu bạn cần \
+             quyền cao hơn, hãy nhờ quản trị viên nâng vai cho tài khoản của bạn.</p>\
+             <p><a class=\"btn primary\" href=\"/overview\">Về Tổng quan</a></p></section>",
+        ),
+    )
+}
+
 async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Request) -> Response {
     let session_id = req.cookie("tunnello_admin");
-    let csrf = session_id.as_deref().and_then(|id| dash.session_csrf(id));
+    let session = session_id.as_deref().and_then(|id| dash.session_actor(id));
+    // Re-validate database users on every request: a demotion or
+    // disable must take effect at once, not at next login. The
+    // bootstrap owner has no database row and is always owner.
+    let session = match (session, &session_id) {
+        (Some((csrf, actor, user_generation)), Some(id)) if actor.username != BOOTSTRAP_OWNER => {
+            match state
+                .store()
+                .and_then(|store| store.get_dashboard_user(&actor.username).ok().flatten())
+            {
+                // The generation must also match: a role, disable or
+                // password change via CLI/dashboard/other broker
+                // bumps it and revokes this session outright.
+                Some(user)
+                    if user.disabled_at.is_none()
+                        && Some(user.session_generation) == user_generation =>
+                {
+                    Some((
+                        csrf,
+                        Actor {
+                            username: actor.username,
+                            role: user.role,
+                        },
+                    ))
+                }
+                _ => {
+                    dash.drop_session(id);
+                    None
+                }
+            }
+        }
+        (Some((csrf, actor, _)), _) => Some((csrf, actor)),
+        (None, _) => None,
+    };
+    let csrf = session.as_ref().map(|(csrf, _)| csrf.clone());
     let theme = req.theme();
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -703,6 +952,10 @@ async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Reque
             login_page(dash, theme, None, 200)
         }
         ("POST", "/login") => login_post(state, dash, &req, theme).await,
+        ("GET", "/login/oidc") => oidc_begin(state, dash, &req, theme).await,
+        ("GET", "/login/oidc/callback") => oidc_callback(state, dash, &req, theme).await,
+        ("GET", "/login/mfa") => mfa_page(dash, &req, theme, None, 200),
+        ("POST", "/login/mfa") => mfa_post(state, dash, &req, theme).await,
         ("GET", "/") => {
             if csrf.is_none() {
                 return Response::redirect("/login");
@@ -711,9 +964,61 @@ async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Reque
         }
         _ => {
             // Everything below needs a live session.
-            let (Some(session_id), Some(csrf)) = (session_id, csrf) else {
+            let (Some(session_id), Some((csrf, actor))) = (session_id, session) else {
                 return Response::redirect("/login");
             };
+            // RBAC: the route × role matrix is consulted before any
+            // handler runs. Unknown routes fall through to 404/405.
+            // Role comes only from the session/store — a `role=`
+            // form/query/header value is never read here.
+            if let Some(Some(required)) = required_role(&req.method, &req.path) {
+                if !actor.role.at_least(required) {
+                    state.audit_actor(
+                        "rbac_denied",
+                        None,
+                        &format!(
+                            "route={} {} required={}",
+                            req.method,
+                            req.path,
+                            required.as_str()
+                        ),
+                        Some(&actor),
+                    );
+                    return forbidden_page(dash, theme, &csrf);
+                }
+            }
+            // Ownership (IDOR) guard: an operator may only act on
+            // tokens they created. Uniform 403 whether the token is
+            // someone else's or does not exist, so ids cannot be
+            // probed. Admin/owner are unrestricted.
+            const TOKEN_OWNED_ROUTES: &[&str] = &[
+                "/tokens/revoke",
+                "/tokens/rotate",
+                "/quota/set",
+                "/domains/create",
+                "/domains/verify",
+                "/domains/revoke",
+                "/domains/acme-begin",
+                "/domains/acme-complete",
+            ];
+            if req.method == "POST"
+                && TOKEN_OWNED_ROUTES.contains(&req.path.as_str())
+                && actor.role == Role::Operator
+            {
+                let token_id = req.form.get("token_id").map(|s| s.as_str()).unwrap_or("");
+                let created_by = state
+                    .store()
+                    .and_then(|store| store.token_created_by(token_id).ok().flatten().flatten());
+                if !can_modify_token(&actor, created_by.as_deref()) {
+                    state.audit_actor(
+                        "rbac_denied",
+                        None,
+                        &format!("route={} {} reason=not_token_owner", req.method, req.path),
+                        Some(&actor),
+                    );
+                    return forbidden_page(dash, theme, &csrf);
+                }
+            }
             if req.method == "POST" {
                 let presented = req.form.get("csrf").map(|s| s.as_str()).unwrap_or("");
                 if !ct_eq(presented, &csrf) {
@@ -734,8 +1039,8 @@ async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Reque
                     );
                 }
             }
-            match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/overview") => overview_page(state, dash, theme, &csrf, None),
+            let resp = match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/overview") => overview_page(state, dash, theme, &csrf, &actor, None),
                 ("GET", "/tunnels") => tunnels_page(state, dash, theme, &csrf),
                 ("GET", "/tokens") => tokens_page(state, dash, theme, &csrf, None),
                 ("GET", "/domains") => domains_page(state, dash, theme, &csrf, None),
@@ -744,11 +1049,30 @@ async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Reque
                 ("GET", "/logs") => logs_page(state, dash, theme, &csrf),
                 ("POST", "/logout") => {
                     dash.drop_session(&session_id);
-                    state.audit("admin_logout", None, "via=dashboard");
+                    state.audit_actor("admin_logout", None, "via=dashboard", Some(&actor));
                     Response::redirect("/login")
                         .with_header("Set-Cookie", dash.cleared_cookie())
                 }
-                ("POST", "/tokens/create") => token_create(state, dash, &req, theme, &csrf),
+                ("POST", "/logout-all") => {
+                    // The owner revokes every account's sessions
+                    // (incident response); any other role revokes
+                    // only its own, so a viewer cannot kick the
+                    // owner out.
+                    let dropped = if actor.username == BOOTSTRAP_OWNER {
+                        dash.revoke_all_sessions()
+                    } else {
+                        dash.drop_sessions_for(&actor.username)
+                    };
+                    state.audit_actor(
+                        "admin_logout_all",
+                        None,
+                        &format!("via=dashboard sessions_revoked={dropped}"),
+                        Some(&actor),
+                    );
+                    Response::redirect("/login")
+                        .with_header("Set-Cookie", dash.cleared_cookie())
+                }
+                ("POST", "/tokens/create") => token_create(state, dash, &req, theme, &csrf, &actor),
                 ("POST", "/tokens/revoke") => token_revoke(state, dash, &req, theme, &csrf),
                 ("POST", "/tokens/rotate") => token_rotate(state, dash, &req, theme, &csrf),
                 ("POST", "/domains/create") => domain_create(state, dash, &req, theme, &csrf),
@@ -771,8 +1095,18 @@ async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Reque
                 ("POST", "/accounts/reactivate") => {
                     account_reactivate(state, dash, &req, theme, &csrf)
                 }
+                ("POST", "/users/create") => {
+                    user_create(state, dash, &req, theme, &csrf, &actor).await
+                }
+                ("POST", "/users/role") => user_role(state, dash, &req, theme, &csrf, &actor),
+                ("POST", "/users/disable") => {
+                    user_disable(state, dash, &req, theme, &csrf, &actor)
+                }
+                ("POST", "/users/password") => {
+                    user_password(state, dash, &req, theme, &csrf, &actor).await
+                }
                 ("POST", "/password/change") => {
-                    password_change(state, dash, &req, theme, &csrf).await
+                    password_change(state, dash, &req, theme, &csrf, &actor).await
                 }
                 ("GET", _) => Response::html(
                     404,
@@ -800,7 +1134,42 @@ async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Reque
                          <p><a class=\"btn primary\" href=\"/overview\">Về Tổng quan</a></p></section>",
                     ),
                 ),
+            };
+            // Per-user audit for every mutating dashboard action.
+            // Login/logout/password/user-management write their own
+            // specific events; everything else lands here with the
+            // actor, role, route and outcome status (never form
+            // values beyond a well-formed token id).
+            if req.method == "POST"
+                && !matches!(
+                    req.path.as_str(),
+                    "/logout"
+                        | "/logout-all"
+                        | "/password/change"
+                        | "/users/create"
+                        | "/users/role"
+                        | "/users/disable"
+                        | "/users/password"
+                )
+                && required_role(&req.method, &req.path).is_some()
+            {
+                let token_id = req
+                    .form
+                    .get("token_id")
+                    .filter(|id| {
+                        id.starts_with("tok-")
+                            && id.len() <= 128
+                            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
+                    .map(|id| id.as_str());
+                state.audit_actor(
+                    "dashboard_action",
+                    token_id,
+                    &format!("route={} {} status={}", req.method, req.path, resp.status),
+                    Some(&actor),
+                );
             }
+            resp
         }
     }
 }
@@ -818,6 +1187,12 @@ fn login_page(dash: &DashboardState, theme: &str, error: Option<&str>, status: u
     } else {
         ""
     };
+    let sso = if dash.oidc.is_some() {
+        "<p class=\"muted small\">hoặc</p>\
+         <p><a class=\"btn block\" href=\"/login/oidc\">Đăng nhập bằng SSO (OIDC)</a></p>"
+    } else {
+        ""
+    };
     let body = format!(
         "<main class=\"login-wrap\"><section class=\"card login-card\">\
          <p class=\"brand\">Tunnello {demo}</p>\
@@ -826,11 +1201,15 @@ fn login_page(dash: &DashboardState, theme: &str, error: Option<&str>, status: u
          mới cần đăng nhập.</p>{error_html}\
          <form method=\"post\" action=\"/login\">\
          <input type=\"hidden\" name=\"csrf\" value=\"{anon_csrf}\">\
-         <label for=\"password\">Mật khẩu quản trị</label>\
+         <label for=\"username\">Tên đăng nhập</label>\
+         <input id=\"username\" name=\"username\" type=\"text\" \
+         autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autofocus>\
+         <p class=\"help\">Để trống nếu đăng nhập bằng mật khẩu chủ (owner).</p>\
+         <label for=\"password\">Mật khẩu</label>\
          <input id=\"password\" name=\"password\" type=\"password\" \
-         autocomplete=\"current-password\" required autofocus>\
+         autocomplete=\"current-password\" required>\
          <button class=\"btn primary block\" type=\"submit\">Đăng nhập</button>\
-         </form>\
+         </form>{sso}\
          <p class=\"muted small\">Quên mật khẩu? Đặt lại trên máy chủ bằng lệnh \
          <code>tunnello-broker admin set-password</code>.</p>\
          </section></main>"
@@ -871,26 +1250,321 @@ async fn login_post(
         );
     }
     let password = req.form.get("password").cloned().unwrap_or_default();
-    let phc = dash.password_hash.read().unwrap().clone();
+    // Empty username (or the reserved name) = bootstrap owner via
+    // the password file. Any other username must be a database user;
+    // unknown/disabled users verify against the owner hash so the
+    // response and timing do not reveal whether the account exists.
+    let username = req
+        .form
+        .get("username")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let (phc, actor) = if username.is_empty() || username == BOOTSTRAP_OWNER {
+        (
+            dash.password_hash.read().unwrap().clone(),
+            Actor {
+                username: BOOTSTRAP_OWNER.into(),
+                role: Role::Owner,
+            },
+        )
+    } else {
+        match state
+            .store()
+            .and_then(|store| store.get_dashboard_user(&username).ok().flatten())
+        {
+            Some(user) if user.disabled_at.is_none() => (
+                user.password_hash.clone(),
+                Actor {
+                    username: user.username.clone(),
+                    role: user.role,
+                },
+            ),
+            _ => (
+                dash.password_hash.read().unwrap().clone(),
+                Actor {
+                    username: username.clone(),
+                    role: Role::Viewer,
+                },
+            ),
+        }
+    };
+    let known_actor = actor.username == BOOTSTRAP_OWNER
+        || state
+            .store()
+            .and_then(|store| store.get_dashboard_user(&actor.username).ok().flatten())
+            .is_some_and(|u| u.disabled_at.is_none());
     // Argon2 is deliberately expensive; keep it off the async workers.
     let ok = tokio::task::spawn_blocking(move || verify_admin_password(&phc, &password))
         .await
         .unwrap_or(false);
-    if !ok {
+    if !ok || !known_actor {
         if dash.record_login_failure(req.peer.ip()) {
             state.audit("admin_login_lockout", None, "via=dashboard");
         }
-        return login_page(dash, theme, Some("Mật khẩu chưa đúng. Hãy thử lại."), 401);
+        return login_page(
+            dash,
+            theme,
+            Some("Mật khẩu chưa đúng, hoặc tên đăng nhập chưa đúng. Hãy thử lại."),
+            401,
+        );
     }
     dash.record_login_success(req.peer.ip());
-    // Fixation-proof: any session id presented before login dies here;
-    // the authenticated session is always freshly minted.
+    finish_first_factor(state, dash, req, actor, AuthMethod::Password)
+}
+
+/// Shared tail of both first factors (password, OIDC): kill any
+/// pre-login session id (fixation-proof), then either mint the full
+/// session or, when TOTP is configured for the bootstrap owner, a
+/// short-lived MFA-pending session that can reach only the MFA
+/// form. Database users have no TOTP enrolment in the core tier,
+/// so MFA applies to the bootstrap owner only (per-user MFA is a
+/// team-tier feature; see docs/sso.md).
+fn finish_first_factor(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    actor: Actor,
+    method: AuthMethod,
+) -> Response {
     if let Some(old) = req.cookie("tunnello_admin") {
         dash.drop_session(&old);
     }
-    let (session_id, _csrf) = dash.create_session();
-    state.audit("admin_login", None, "via=dashboard");
+    if dash.totp.is_some() && actor.username == BOOTSTRAP_OWNER {
+        let (session_id, _csrf) = dash.create_mfa_pending_session(actor.clone(), method);
+        state.audit_actor(
+            "admin_login_mfa_pending",
+            None,
+            &format!("via={}", method.audit_tag()),
+            Some(&actor),
+        );
+        return Response::redirect("/login/mfa").with_header(
+            "Set-Cookie",
+            dash.session_cookie_max_age(&session_id, MFA_PENDING_TTL_SECS as u64),
+        );
+    }
+    let user_generation = if actor.username == BOOTSTRAP_OWNER {
+        None
+    } else {
+        state
+            .store()
+            .and_then(|store| store.get_dashboard_user(&actor.username).ok().flatten())
+            .map(|user| user.session_generation)
+    };
+    let (session_id, _csrf) = dash.create_session(actor.clone(), method, user_generation);
+    state.audit_actor(
+        "admin_login",
+        None,
+        &format!("via={}", method.audit_tag()),
+        Some(&actor),
+    );
     Response::redirect("/overview").with_header("Set-Cookie", dash.session_cookie(&session_id))
+}
+
+async fn oidc_begin(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+) -> Response {
+    let Some(oidc) = &dash.oidc else {
+        return Response::redirect("/login");
+    };
+    if dash.login_locked(req.peer.ip()) {
+        state.audit("admin_login_lockout", None, "via=oidc");
+        return login_page(
+            dash,
+            theme,
+            Some("Đăng nhập sai nhiều lần. Hãy đợi một lúc rồi thử lại."),
+            429,
+        );
+    }
+    match oidc.begin().await {
+        Ok(flow) => Response::redirect(&flow.authorization_url).with_header(
+            "Set-Cookie",
+            dash.oidc_binding_cookie(&flow.browser_binding),
+        ),
+        Err(e) => {
+            state.audit(
+                "admin_login_oidc_failed",
+                None,
+                &format!("via=oidc reason={}", e.code()),
+            );
+            login_page(
+                dash,
+                theme,
+                Some(
+                    "Chưa kết nối được tới nhà cung cấp đăng nhập (SSO). \
+                     Hãy thử lại, hoặc đăng nhập bằng mật khẩu quản trị.",
+                ),
+                502,
+            )
+        }
+    }
+}
+
+async fn oidc_callback(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+) -> Response {
+    let Some(oidc) = &dash.oidc else {
+        return Response::redirect("/login");
+    };
+    let fail = |dash: &Arc<DashboardState>, status: u16| {
+        login_page(
+            dash,
+            theme,
+            Some(
+                "Đăng nhập SSO chưa thành công. Hãy thử lại từ đầu, \
+                 hoặc đăng nhập bằng mật khẩu quản trị.",
+            ),
+            status,
+        )
+        .with_header("Set-Cookie", dash.cleared_oidc_binding_cookie())
+    };
+    if dash.login_locked(req.peer.ip()) {
+        state.audit("admin_login_lockout", None, "via=oidc");
+        return fail(dash, 429);
+    }
+    // An IdP-side error (user cancelled, consent denied, ...) is a
+    // plain failed login; its detail is never echoed to the page.
+    let (Some(code), Some(flow_state)) = (req.query.get("code"), req.query.get("state")) else {
+        state.audit("admin_login_oidc_failed", None, "via=oidc reason=idp_error");
+        return fail(dash, 401);
+    };
+    let binding = req.cookie("tunnello_oidc");
+    match oidc.complete(code, flow_state, binding.as_deref()).await {
+        Ok(_identity) => {
+            // The subject was checked against the allowlist inside
+            // `complete`; it is deliberately not audited or stored.
+            // Core-tier SSO maps to the bootstrap owner; mapping
+            // IdP identities to RBAC users is team-tier.
+            dash.record_login_success(req.peer.ip());
+            let actor = Actor {
+                username: BOOTSTRAP_OWNER.into(),
+                role: Role::Owner,
+            };
+            finish_first_factor(state, dash, req, actor, AuthMethod::Oidc)
+                .with_header("Set-Cookie", dash.cleared_oidc_binding_cookie())
+        }
+        Err(e) => {
+            state.audit(
+                "admin_login_oidc_failed",
+                None,
+                &format!("via=oidc reason={}", e.code()),
+            );
+            if dash.record_login_failure(req.peer.ip()) {
+                state.audit("admin_login_lockout", None, "via=oidc");
+            }
+            fail(dash, 401)
+        }
+    }
+}
+
+fn mfa_page(
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    error: Option<&str>,
+    status: u16,
+) -> Response {
+    let Some(session_id) = req.cookie("tunnello_admin") else {
+        return Response::redirect("/login");
+    };
+    let Some((csrf, _actor, _method)) = dash.mfa_pending_session(&session_id) else {
+        return Response::redirect("/login");
+    };
+    let error_html = match error {
+        Some(msg) => format!("<p class=\"alert danger\" role=\"alert\">{}</p>", esc(msg)),
+        None => String::new(),
+    };
+    let body = format!(
+        "<main class=\"login-wrap\"><section class=\"card login-card\">\
+         <p class=\"brand\">Tunnello</p>\
+         <h1>Xác thực hai lớp</h1>\
+         <p class=\"muted\">Nhập mã 6 số trong ứng dụng xác thực của bạn \
+         để hoàn tất đăng nhập.</p>{error_html}\
+         <form method=\"post\" action=\"/login/mfa\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label for=\"totp_code\">Mã xác thực</label>\
+         <input id=\"totp_code\" name=\"totp_code\" type=\"text\" \
+         inputmode=\"numeric\" autocomplete=\"one-time-code\" \
+         pattern=\"[0-9]{{6}}\" maxlength=\"6\" required autofocus>\
+         <button class=\"btn primary block\" type=\"submit\">Xác nhận</button>\
+         </form>\
+         <p class=\"muted small\">Mất ứng dụng xác thực? Gỡ MFA trên máy chủ \
+         bằng cách xoá tệp TOTP rồi khởi động lại broker (xem docs/sso.md).</p>\
+         </section></main>"
+    );
+    Response::html(status, page_shell("Xác thực hai lớp", theme, &body))
+}
+
+async fn mfa_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+) -> Response {
+    let Some(totp) = &dash.totp else {
+        return Response::redirect("/login");
+    };
+    let Some(session_id) = req.cookie("tunnello_admin") else {
+        return Response::redirect("/login");
+    };
+    let Some((csrf, actor, method)) = dash.mfa_pending_session(&session_id) else {
+        return Response::redirect("/login");
+    };
+    let presented = req.form.get("csrf").map(|s| s.as_str()).unwrap_or("");
+    if !ct_eq(presented, &csrf) {
+        return mfa_page(
+            dash,
+            req,
+            theme,
+            Some("Phiên đăng nhập đã thay đổi. Hãy đăng nhập lại từ đầu."),
+            403,
+        );
+    }
+    if dash.login_locked(req.peer.ip()) {
+        state.audit("admin_login_lockout", None, "via=mfa");
+        return mfa_page(
+            dash,
+            req,
+            theme,
+            Some("Nhập sai nhiều lần. Hãy đợi một lúc rồi thử lại."),
+            429,
+        );
+    }
+    let code = req.form.get("totp_code").cloned().unwrap_or_default();
+    if !totp.verify_and_consume(&code, now_unix_secs()) {
+        state.audit_actor(
+            "admin_login_mfa_failed",
+            None,
+            &format!("via={}", method.audit_tag()),
+            Some(&actor),
+        );
+        if dash.record_login_failure(req.peer.ip()) {
+            state.audit("admin_login_lockout", None, "via=mfa");
+        }
+        return mfa_page(
+            dash,
+            req,
+            theme,
+            Some("Mã xác thực chưa đúng hoặc đã được dùng. Hãy nhập mã mới nhất."),
+            401,
+        );
+    }
+    dash.record_login_success(req.peer.ip());
+    // Rotate: the MFA-pending id dies, a fresh full session is minted.
+    dash.drop_session(&session_id);
+    let (new_session_id, _csrf) = dash.create_session(actor.clone(), method, None);
+    state.audit_actor(
+        "admin_login",
+        None,
+        &format!("via={} mfa=totp", method.audit_tag()),
+        Some(&actor),
+    );
+    Response::redirect("/overview").with_header("Set-Cookie", dash.session_cookie(&new_session_id))
 }
 
 fn parse_optional_u64(raw: Option<&String>, field: &str) -> Result<Option<u64>, String> {
@@ -909,6 +1583,7 @@ fn token_create(
     req: &Request,
     theme: &str,
     csrf: &str,
+    actor: &Actor,
 ) -> Response {
     let tenant = req
         .form
@@ -963,6 +1638,7 @@ fn token_create(
         },
         max_sessions: max_sessions.map(|n| n.min(u32::MAX as u64) as u32),
         expires_at: None,
+        created_by: Some(actor.username.clone()),
     };
     match state.create_token_dashboard(new) {
         Ok((record, token)) => {
@@ -1163,7 +1839,12 @@ async fn password_change(
     req: &Request,
     theme: &str,
     csrf: &str,
+    actor: &Actor,
 ) -> Response {
+    // Self-service only: the account changed is always the session's
+    // own. A `username=` form field is deliberately never read, so
+    // nobody can reset someone else's password here (admins use
+    // /users/password, bounded by can_manage_user).
     let current = req
         .form
         .get("current_password")
@@ -1175,76 +1856,434 @@ async fn password_change(
         .get("confirm_password")
         .cloned()
         .unwrap_or_default();
+    let notice = |status: u16, msg: String| {
+        overview_page(state, dash, theme, csrf, actor, Some((status, msg)))
+    };
     if new != confirm {
-        return overview_page(
-            state,
-            dash,
-            theme,
-            csrf,
-            Some((
-                400,
-                "Mật khẩu mới nhập hai lần chưa khớp. Hãy nhập lại.".into(),
-            )),
+        return notice(
+            400,
+            "Mật khẩu mới nhập hai lần chưa khớp. Hãy nhập lại.".into(),
         );
     }
-    let phc = dash.password_hash.read().unwrap().clone();
+    let phc = if actor.username == BOOTSTRAP_OWNER {
+        dash.password_hash.read().unwrap().clone()
+    } else {
+        match state
+            .store()
+            .and_then(|store| store.get_dashboard_user(&actor.username).ok().flatten())
+        {
+            Some(user) => user.password_hash,
+            None => return notice(401, "Phiên không còn hợp lệ. Hãy đăng nhập lại.".into()),
+        }
+    };
     let check = current.clone();
     let ok = tokio::task::spawn_blocking(move || verify_admin_password(&phc, &check))
         .await
         .unwrap_or(false);
     if !ok {
-        return overview_page(
+        return notice(
+            401,
+            "Mật khẩu hiện tại chưa đúng. Mật khẩu chưa thay đổi.".into(),
+        );
+    }
+    // Step-up: with MFA configured, the bootstrap owner changing
+    // the password also needs a fresh TOTP code (consumed, so it
+    // cannot be replayed for a login afterwards).
+    if actor.username == BOOTSTRAP_OWNER {
+        if let Some(totp) = &dash.totp {
+            let code = req.form.get("totp_code").cloned().unwrap_or_default();
+            if !totp.verify_and_consume(&code, now_unix_secs()) {
+                state.audit_actor(
+                    "admin_password_change_mfa_failed",
+                    None,
+                    "via=dashboard",
+                    Some(actor),
+                );
+                return notice(
+                    401,
+                    "Mã xác thực hai lớp chưa đúng hoặc đã được dùng. \
+                     Mật khẩu chưa thay đổi."
+                        .into(),
+                );
+            }
+        }
+    }
+    let new_hash = match tokio::task::spawn_blocking(move || hash_admin_password(&new)).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => return notice(400, format!("Chưa đổi được mật khẩu: {e}.")),
+        Err(_) => return notice(500, "Chưa đổi được mật khẩu. Hãy thử lại.".into()),
+    };
+    if actor.username == BOOTSTRAP_OWNER {
+        if let Some(path) = &dash.password_file {
+            if let Err(e) = crate::atomic_write_600(path, new_hash.as_bytes(), "admin-password") {
+                return notice(
+                    500,
+                    format!("Không ghi được tệp mật khẩu: {e}. Mật khẩu cũ vẫn còn hiệu lực."),
+                );
+            }
+        }
+        *dash.password_hash.write().unwrap() = new_hash;
+        // Bootstrap-owner change evicts every session (as before
+        // RBAC): this also evicts any stolen session.
+        dash.revoke_all_sessions();
+    } else {
+        let who = (actor.username.as_str(), actor.role.as_str());
+        match state
+            .store()
+            .map(|store| store.set_dashboard_user_password(&actor.username, &new_hash, Some(who)))
+        {
+            Some(Ok(true)) => {}
+            _ => return notice(500, "Chưa lưu được mật khẩu mới. Hãy thử lại.".into()),
+        }
+        dash.drop_sessions_for(&actor.username);
+    }
+    state.audit_actor("admin_password_change", None, "via=dashboard", Some(actor));
+    Response::redirect("/login").with_header("Set-Cookie", dash.cleared_cookie())
+}
+
+// ---------------------------------------------------------------------------
+// User management (admin+; bounded by rbac::can_manage_user). The
+// target's current role is always read from the store, never from
+// the request, so a crafted `role=`/`target_role=` parameter cannot
+// widen what the actor may do.
+// ---------------------------------------------------------------------------
+
+fn user_target(state: &Arc<BrokerState>, req: &Request) -> Option<crate::store::DashboardUser> {
+    let username = req.form.get("username").map(|s| s.trim()).unwrap_or("");
+    state
+        .store()
+        .and_then(|store| store.get_dashboard_user(username).ok().flatten())
+}
+
+fn user_notice(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    theme: &str,
+    csrf: &str,
+    actor: &Actor,
+    status: u16,
+    msg: String,
+) -> Response {
+    overview_page(state, dash, theme, csrf, actor, Some((status, msg)))
+}
+
+async fn user_create(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+    actor: &Actor,
+) -> Response {
+    let username = req
+        .form
+        .get("username")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let role = req.form.get("role").and_then(|r| Role::parse(r.trim()));
+    let password = req.form.get("password").cloned().unwrap_or_default();
+    let Some(role) = role else {
+        return user_notice(
             state,
             dash,
             theme,
             csrf,
-            Some((
-                401,
-                "Mật khẩu hiện tại chưa đúng. Mật khẩu chưa thay đổi.".into(),
-            )),
+            actor,
+            400,
+            "Vai chưa hợp lệ.".into(),
         );
+    };
+    // Creating = managing a notional user already at the new role.
+    if !can_manage_user(actor, &username, role, role) {
+        state.audit_actor(
+            "rbac_denied",
+            None,
+            &format!("route=POST /users/create required_role={}", role.as_str()),
+            Some(actor),
+        );
+        return forbidden_page(dash, theme, csrf);
     }
-    let new_hash = match tokio::task::spawn_blocking(move || hash_admin_password(&new)).await {
+    let hash = match tokio::task::spawn_blocking(move || hash_admin_password(&password)).await {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
-            return overview_page(
+            return user_notice(
                 state,
                 dash,
                 theme,
                 csrf,
-                Some((400, format!("Chưa đổi được mật khẩu: {e}."))),
+                actor,
+                400,
+                format!("Chưa tạo được người dùng: {e}."),
             )
         }
         Err(_) => {
-            return overview_page(
+            return user_notice(
                 state,
                 dash,
                 theme,
                 csrf,
-                Some((500, "Chưa đổi được mật khẩu. Hãy thử lại.".into())),
+                actor,
+                500,
+                "Chưa tạo được người dùng. Hãy thử lại.".into(),
             )
         }
     };
-    if let Some(path) = &dash.password_file {
-        if let Err(e) = crate::atomic_write_600(path, new_hash.as_bytes(), "admin-password") {
-            return overview_page(
+    match state
+        .store()
+        .map(|store| store.create_dashboard_user(&username, &hash, role, Some(&actor.username)))
+    {
+        Some(Ok(_)) => user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            200,
+            format!("Đã tạo người dùng {username} với vai {}.", role.as_str()),
+        ),
+        Some(Err(e)) => user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            400,
+            format!("Chưa tạo được người dùng: {e}."),
+        ),
+        None => user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            400,
+            "Quản trị người dùng cần kho SQLite (--db).".into(),
+        ),
+    }
+}
+
+fn user_role(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+    actor: &Actor,
+) -> Response {
+    let Some(target) = user_target(state, req) else {
+        return user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            404,
+            "Không tìm thấy người dùng này.".into(),
+        );
+    };
+    let Some(new_role) = req.form.get("role").and_then(|r| Role::parse(r.trim())) else {
+        return user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            400,
+            "Vai chưa hợp lệ.".into(),
+        );
+    };
+    if !can_manage_user(actor, &target.username, target.role, new_role) {
+        state.audit_actor(
+            "rbac_denied",
+            None,
+            "route=POST /users/role reason=user_management_bound",
+            Some(actor),
+        );
+        return forbidden_page(dash, theme, csrf);
+    }
+    let who = (actor.username.as_str(), actor.role.as_str());
+    match state
+        .store()
+        .map(|store| store.set_dashboard_user_role(&target.username, new_role, Some(who)))
+    {
+        Some(Ok(true)) => {
+            // A role change revokes the target's sessions outright
+            // (Wave 6 lane C): they sign in again under the new
+            // role instead of carrying a pre-change session. The
+            // per-request store re-read remains as defence in depth.
+            dash.drop_sessions_for(&target.username);
+            dash.refresh_actor_role(&target.username, new_role);
+            user_notice(
                 state,
                 dash,
                 theme,
                 csrf,
-                Some((
-                    500,
-                    format!("Không ghi được tệp mật khẩu: {e}. Mật khẩu cũ vẫn còn hiệu lực."),
-                )),
-            );
+                actor,
+                200,
+                format!(
+                    "Đã đổi vai của {} thành {}.",
+                    target.username,
+                    new_role.as_str()
+                ),
+            )
         }
+        _ => user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            500,
+            "Chưa đổi được vai. Hãy thử lại.".into(),
+        ),
     }
-    *dash.password_hash.write().unwrap() = new_hash;
-    // Every existing session dies; the operator signs in again with
-    // the new password. This also evicts any stolen session.
-    dash.drop_all_sessions();
-    state.audit("admin_password_change", None, "via=dashboard");
-    Response::redirect("/login").with_header("Set-Cookie", dash.cleared_cookie())
+}
+
+fn user_disable(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+    actor: &Actor,
+) -> Response {
+    let Some(target) = user_target(state, req) else {
+        return user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            404,
+            "Không tìm thấy người dùng này.".into(),
+        );
+    };
+    if !can_manage_user(actor, &target.username, target.role, target.role) {
+        state.audit_actor(
+            "rbac_denied",
+            None,
+            "route=POST /users/disable reason=user_management_bound",
+            Some(actor),
+        );
+        return forbidden_page(dash, theme, csrf);
+    }
+    let disabled = req.form.get("disabled").map(|v| v == "1").unwrap_or(true);
+    let who = (actor.username.as_str(), actor.role.as_str());
+    match state
+        .store()
+        .map(|store| store.set_dashboard_user_disabled(&target.username, disabled, Some(who)))
+    {
+        Some(Ok(true)) => {
+            if disabled {
+                dash.drop_sessions_for(&target.username);
+            }
+            user_notice(
+                state,
+                dash,
+                theme,
+                csrf,
+                actor,
+                200,
+                if disabled {
+                    format!("Đã khoá người dùng {}.", target.username)
+                } else {
+                    format!("Đã mở khoá người dùng {}.", target.username)
+                },
+            )
+        }
+        _ => user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            500,
+            "Chưa cập nhật được người dùng. Hãy thử lại.".into(),
+        ),
+    }
+}
+
+async fn user_password(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+    actor: &Actor,
+) -> Response {
+    let Some(target) = user_target(state, req) else {
+        return user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            404,
+            "Không tìm thấy người dùng này.".into(),
+        );
+    };
+    if !can_manage_user(actor, &target.username, target.role, target.role) {
+        state.audit_actor(
+            "rbac_denied",
+            None,
+            "route=POST /users/password reason=user_management_bound",
+            Some(actor),
+        );
+        return forbidden_page(dash, theme, csrf);
+    }
+    let password = req.form.get("password").cloned().unwrap_or_default();
+    let hash = match tokio::task::spawn_blocking(move || hash_admin_password(&password)).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => {
+            return user_notice(
+                state,
+                dash,
+                theme,
+                csrf,
+                actor,
+                400,
+                format!("Chưa đặt lại được mật khẩu: {e}."),
+            )
+        }
+        Err(_) => {
+            return user_notice(
+                state,
+                dash,
+                theme,
+                csrf,
+                actor,
+                500,
+                "Chưa đặt lại được mật khẩu. Hãy thử lại.".into(),
+            )
+        }
+    };
+    let who = (actor.username.as_str(), actor.role.as_str());
+    match state
+        .store()
+        .map(|store| store.set_dashboard_user_password(&target.username, &hash, Some(who)))
+    {
+        Some(Ok(true)) => {
+            dash.drop_sessions_for(&target.username);
+            user_notice(
+                state,
+                dash,
+                theme,
+                csrf,
+                actor,
+                200,
+                format!("Đã đặt lại mật khẩu cho {}.", target.username),
+            )
+        }
+        _ => user_notice(
+            state,
+            dash,
+            theme,
+            csrf,
+            actor,
+            500,
+            "Chưa đặt lại được mật khẩu. Hãy thử lại.".into(),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1581,6 +2620,7 @@ fn overview_page(
     dash: &DashboardState,
     theme: &str,
     csrf: &str,
+    actor: &Actor,
     notice: Option<(u16, String)>,
 ) -> Response {
     state.refresh_obs();
@@ -1619,6 +2659,86 @@ fn overview_page(
              <th>Sự kiện</th><th>Token</th></tr></thead><tbody>{rows}</tbody></table></div>"
         )
     };
+    // User management card: admin+ only (server enforces the POSTs
+    // regardless of what is rendered). No extra nav screen, so the
+    // seven-screen layout and phone nav stay as they are.
+    let users_card = if actor.role.at_least(Role::Admin) {
+        let users = state
+            .store()
+            .and_then(|store| store.list_dashboard_users().ok())
+            .unwrap_or_default();
+        let mut rows = String::new();
+        for user in &users {
+            let state_label = if user.disabled_at.is_some() {
+                "<span class=\"badge danger\">Đã khoá</span>"
+            } else {
+                "<span class=\"badge ok\">Đang hoạt động</span>"
+            };
+            rows.push_str(&format!(
+                "<tr><td data-label=\"Người dùng\"><strong>{}</strong></td>\
+                 <td data-label=\"Vai\">{}</td><td data-label=\"Trạng thái\">{state_label}</td>\
+                 <td data-label=\"Thao tác\">\
+                 <form method=\"post\" action=\"/users/role\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <input type=\"hidden\" name=\"username\" value=\"{name}\">\
+                 <select name=\"role\" aria-label=\"Vai mới\">\
+                 <option value=\"viewer\">viewer</option>\
+                 <option value=\"operator\">operator</option>\
+                 <option value=\"admin\">admin</option>\
+                 <option value=\"owner\">owner</option></select>\
+                 <button class=\"btn\" type=\"submit\">Đổi vai</button></form>\
+                 <form method=\"post\" action=\"/users/disable\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <input type=\"hidden\" name=\"username\" value=\"{name}\">\
+                 <input type=\"hidden\" name=\"disabled\" value=\"{toggle}\">\
+                 <button class=\"btn\" type=\"submit\">{toggle_label}</button></form>\
+                 </td></tr>",
+                esc(&user.username),
+                user.role.as_str(),
+                name = esc(&user.username),
+                toggle = if user.disabled_at.is_some() { "0" } else { "1" },
+                toggle_label = if user.disabled_at.is_some() {
+                    "Mở khoá"
+                } else {
+                    "Khoá"
+                },
+            ));
+        }
+        let table = if users.is_empty() {
+            "<p class=\"muted\">Chưa có người dùng nào ngoài owner. Tạo người dùng \
+             viewer/operator/admin ở biểu mẫu dưới đây; cần kho SQLite (--db).</p>"
+                .to_string()
+        } else {
+            format!(
+                "<div class=\"table-wrap\"><table><thead><tr><th>Người dùng</th>\
+                 <th>Vai</th><th>Trạng thái</th><th>Thao tác</th></tr></thead>\
+                 <tbody>{rows}</tbody></table></div>"
+            )
+        };
+        format!(
+            "<section class=\"card\"><h2>Người dùng và vai</h2>\
+             <p class=\"muted\">viewer chỉ xem · operator vận hành token của mình · \
+             admin quản trị tài khoản và người dùng viewer/operator · owner toàn quyền.\
+             </p>{table}\
+             <form method=\"post\" action=\"/users/create\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <label for=\"new_username\">Tên đăng nhập mới</label>\
+             <input id=\"new_username\" name=\"username\" type=\"text\" required \
+             autocapitalize=\"none\" spellcheck=\"false\">\
+             <label for=\"new_user_role\">Vai</label>\
+             <select id=\"new_user_role\" name=\"role\">\
+             <option value=\"viewer\">viewer</option>\
+             <option value=\"operator\">operator</option>\
+             <option value=\"admin\">admin</option>\
+             <option value=\"owner\">owner</option></select>\
+             <label for=\"new_user_password\">Mật khẩu (ít nhất 12 ký tự)</label>\
+             <input id=\"new_user_password\" name=\"password\" type=\"password\" \
+             autocomplete=\"new-password\" required minlength=\"12\">\
+             <button class=\"btn\" type=\"submit\">Tạo người dùng</button></form></section>"
+        )
+    } else {
+        String::new()
+    };
     let content = format!(
         "{head}{notice}\
          <div class=\"grid\">\
@@ -1633,7 +2753,10 @@ fn overview_page(
          </div>\
          <section class=\"card\"><h2>Sự kiện gần đây</h2>{audit_rows}\
          <p><a href=\"/logs\">Xem nhật ký và kiểm tra hệ thống</a></p></section>\
-         <section class=\"card narrow\"><h2>Đổi mật khẩu quản trị</h2>\
+         {users_card}\
+         <section class=\"card narrow\"><h2>Đổi mật khẩu của tôi</h2>\
+         <p class=\"muted\">Bạn đang đăng nhập là <strong>{actor_name}</strong> \
+         (vai {actor_role}).</p>\
          <p class=\"muted\">Đổi xong, mọi phiên đăng nhập hiện tại sẽ bị đăng xuất \
          và cần đăng nhập lại bằng mật khẩu mới.</p>\
          {password_file_note}\
@@ -1645,7 +2768,13 @@ fn overview_page(
          <input id=\"new_password\" name=\"new_password\" type=\"password\" autocomplete=\"new-password\" required minlength=\"12\">\
          <label for=\"confirm_password\">Nhập lại mật khẩu mới</label>\
          <input id=\"confirm_password\" name=\"confirm_password\" type=\"password\" autocomplete=\"new-password\" required minlength=\"12\">\
-         <button class=\"btn\" type=\"submit\">Đổi mật khẩu</button></form></section>",
+         {totp_field}\
+         <button class=\"btn\" type=\"submit\">Đổi mật khẩu</button></form></section>\
+         <section class=\"card narrow\"><h2>Phiên đăng nhập</h2>\
+         <p class=\"muted\">{logout_all_note}</p>\
+         <form method=\"post\" action=\"/logout-all\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <button class=\"btn\" type=\"submit\">Đăng xuất mọi phiên</button></form></section>",
         head = page_head(
             "Tổng quan",
             "Broker đang chạy thế nào, nhìn trong vài giây.",
@@ -1667,6 +2796,24 @@ fn overview_page(
         },
         qw = snap.quota_accounts_warning,
         qe = snap.quota_accounts_exhausted,
+        totp_field = if dash.totp.is_some() && actor.username == BOOTSTRAP_OWNER {
+            "<label for=\"totp_code\">Mã xác thực hai lớp</label>\
+             <input id=\"totp_code\" name=\"totp_code\" type=\"text\" \
+             inputmode=\"numeric\" autocomplete=\"one-time-code\" \
+             pattern=\"[0-9]{6}\" maxlength=\"6\" required>"
+        } else {
+            ""
+        },
+        logout_all_note = if actor.username == BOOTSTRAP_OWNER {
+            "Đăng xuất khỏi mọi phiên quản trị của mọi tài khoản trên mọi \
+             thiết bị, kể cả phiên này. Dùng khi nghi ngờ cookie phiên bị lộ."
+        } else {
+            "Đăng xuất khỏi mọi phiên của tài khoản này trên mọi thiết bị, \
+             kể cả phiên này. Dùng khi nghi ngờ cookie phiên bị lộ."
+        },
+        users_card = users_card,
+        actor_name = esc(&actor.username),
+        actor_role = actor.role.as_str(),
     );
     Response::html(
         notice_status(&notice),
@@ -2061,16 +3208,21 @@ fn logs_page(state: &Arc<BrokerState>, dash: &DashboardState, theme: &str, csrf:
         let mut rows = String::new();
         for entry in &audit {
             rows.push_str(&format!(
-                "<tr><td data-label=\"Thời gian\">{}</td><td data-label=\"Sự kiện\">{}</td><td data-label=\"Token\">{}</td><td data-label=\"Chi tiết\">{}</td></tr>",
+                "<tr><td data-label=\"Thời gian\">{}</td><td data-label=\"Sự kiện\">{}</td><td data-label=\"Người thực hiện\">{}</td><td data-label=\"Token\">{}</td><td data-label=\"Chi tiết\">{}</td></tr>",
                 esc(&fmt_time(entry.ts)),
                 esc(&entry.event),
+                esc(&match (&entry.actor, &entry.actor_role) {
+                    (Some(name), Some(role)) => format!("{name} ({role})"),
+                    (Some(name), None) => name.clone(),
+                    _ => "hệ thống/CLI".to_string(),
+                }),
                 esc(entry.token_id.as_deref().unwrap_or("—")),
                 esc(&entry.detail)
             ));
         }
         format!(
             "<div class=\"table-wrap\"><table><thead><tr><th>Thời gian</th>\
-             <th>Sự kiện</th><th>Token</th><th>Chi tiết</th></tr></thead>\
+             <th>Sự kiện</th><th>Người thực hiện</th><th>Token</th><th>Chi tiết</th></tr></thead>\
              <tbody>{rows}</tbody></table></div>"
         )
     };
