@@ -1,0 +1,109 @@
+# Tunnello sample alert rules (Prometheus rule format).
+#
+# Copy into your monitoring setup and adjust thresholds/`for` to your
+# deployment. Every expression uses only the fixed-cardinality series
+# from tunnello-obs; annotations deliberately contain no per-tenant
+# identity (no slug, token, hostname or address) so alerts can go to
+# shared channels safely. Per-account detail stays behind the
+# authenticated dashboard.
+groups:
+  - name: tunnello-observability
+    rules:
+      - alert: TunnelloNotReady
+        expr: tunnello_ready == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tunnello {{ $labels.component }} is not ready"
+          description: "Readiness has been 0 for 2 minutes. Check the health endpoint checks and doctor output on the host."
+
+      - alert: TunnelloMetricsAbsent
+        expr: absent(tunnello_up)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tunnello metrics are absent"
+          description: "No tunnello_up series for 5 minutes: process down or admin metrics endpoint unreachable."
+
+      - alert: TunnelloCertExpiringSoon
+        expr: tunnello_cert_expiry_seconds < 30 * 24 * 3600
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello serving certificate expires within 30 days"
+          description: "Renewal should already be scheduled; check the ACME doctor output on the host."
+
+      - alert: TunnelloCertExpiringCritical
+        expr: tunnello_cert_expiry_seconds < 7 * 24 * 3600
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tunnello serving certificate expires within 7 days"
+          description: "Renewal is overdue. Run the ACME doctor and renew before clients start failing TLS."
+
+      - alert: TunnelloCertExpiryUnknown
+        expr: absent(tunnello_cert_expiry_seconds)
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello certificate expiry is not being reported"
+          description: "The cert expiry gauge has been absent for 30 minutes; expiry alerting is blind until it is set."
+
+      - alert: TunnelloQuotaExhausted
+        expr: tunnello_quota_accounts{state="exhausted"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "At least one Tunnello account has exhausted its quota"
+          description: "Aggregate count only; identify the account in the authenticated dashboard, not from metrics."
+
+      - alert: TunnelloQuotaNearlyExhausted
+        expr: tunnello_quota_accounts{state="warning"} > 0
+        for: 6h
+        labels:
+          severity: info
+        annotations:
+          summary: "At least one Tunnello account is above 80% of quota"
+          description: "Sustained for 6 hours. Aggregate count only; detail is in the authenticated dashboard."
+
+      - alert: TunnelloStreamErrorRateHigh
+        expr: >
+          (
+            sum(rate(tunnello_streams_total{result=~"upstream_error|timeout|internal_error"}[5m]))
+            /
+            clamp_min(sum(rate(tunnello_streams_total[5m])), 0.001)
+          ) > 0.05
+          and sum(rate(tunnello_streams_total[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello stream error rate above 5%"
+          description: "More than 5% of completed streams ended in upstream_error, timeout or internal_error over 10 minutes."
+
+      - alert: TunnelloAuthFailureSpike
+        expr: sum(rate(tunnello_auth_failures_total[5m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello authentication failures above 1 per second"
+          description: "Sustained auth failures can mean credential guessing or a broken client rollout. Reasons are aggregated in tunnello_auth_failures_total."
+
+      - alert: TunnelloRequestLatencyHigh
+        expr: >
+          histogram_quantile(0.95,
+            sum by (protocol, le) (rate(tunnello_request_duration_seconds_bucket[10m]))
+          ) > 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello {{ $labels.protocol }} p95 stream duration above 1s"
+          description: "p95 stream/request duration has exceeded 1 second for 15 minutes."
