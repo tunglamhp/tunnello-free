@@ -15,9 +15,9 @@ use tunnello_broker::{
     load_token_store, load_token_store_or_empty, now_unix_secs, parse_blocklist_file,
     restore_snapshot, save_slug_freeze_file, save_token_store, slug_freeze_path_for_store,
     start_broker, upsert_frozen_slug, utc_period, validate_fixed_slug_policy, AccountStatus,
-    BrokerConfig, DashboardConfig, HaConfig, Limits, NewToken, OidcConfig, QuotaUpdate,
-    ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord, TokenStore, TotpConfig,
-    TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_SLUG_FREEZE,
+    BrokerConfig, DashboardConfig, HaConfig, Limits, NewToken, OidcConfig, PortalWebauthnConfig,
+    QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord, TokenStore,
+    TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_SLUG_FREEZE,
 };
 
 fn usage() -> &'static str {
@@ -84,7 +84,8 @@ fn usage() -> &'static str {
      \x20     [--domain-reverify-tick-secs <n>]\n\
      \x20     [--admin-bind <addr> --admin-password-file <file>]\n\
      \x20     [--admin-tls-cert <cert.pem> --admin-tls-key <key.pem>]\n\
-     \x20     [--admin-secure-cookie] [--admin-demo-label] [--portal [--portal-mfa-key-file <file>] [--portal-mail-outbox <dir>]]\n\
+     \x20     [--admin-secure-cookie] [--admin-demo-label] [--portal [--portal-mfa-key-file <file>] [--portal-mail-outbox <dir>]\n\
+     \x20     [--portal-webauthn-rp-id <domain> --portal-webauthn-origin <https://host>]]\n\
      \x20     [--blocked-slug-file <file>]\n\
      \x20     [--allowed-slug-file <file>] [--broker-id <id>]\n\
      \x20     [--ha-heartbeat-secs <n>] [--ha-stale-secs <n>] [--ha-lease-ttl-secs <n>]\n\
@@ -134,6 +135,14 @@ fn usage() -> &'static str {
      refused and MFA-enabled customers cannot sign in (fail-\n\
      closed). Losing the key locks enrolled customers out of MFA\n\
      login: back it up like the admin TOTP key.\n\
+     Portal passkey (lab.7, staging): --portal-webauthn-rp-id and\n\
+     --portal-webauthn-origin (both, with --portal) lock the\n\
+     WebAuthn relying party; customers with TOTP MFA enabled can\n\
+     then enrol a passkey as an alternative second factor for the\n\
+     login challenge/step-up. Origin must be https (http only for\n\
+     localhost) and the RP ID its host or a suffix of it; the\n\
+     values are never derived from request headers. Without them\n\
+     passkey routes refuse and TOTP remains the only factor.\n\
      \n\
      Dashboard SSO/MFA (basic core tier, docs/sso.md): --admin-oidc-*\n\
      enables one OpenID Provider (authorization-code + PKCE, maps to\n\
@@ -1943,6 +1952,24 @@ async fn serve(args: &Args) -> Result<(), String> {
             dashboard.demo_label = args.has("admin-demo-label");
             dashboard.portal_enabled = args.has("portal");
             dashboard.portal_mfa_key_file = args.get("portal-mfa-key-file").map(PathBuf::from);
+            dashboard.portal_webauthn = match (
+                args.get("portal-webauthn-rp-id"),
+                args.get("portal-webauthn-origin"),
+            ) {
+                (Some(rp_id), Some(origin)) => Some(PortalWebauthnConfig {
+                    rp_id: rp_id.to_string(),
+                    origin: origin.to_string(),
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err("--portal-webauthn-rp-id and --portal-webauthn-origin \
+                         must be given together"
+                        .to_string())
+                }
+            };
+            if dashboard.portal_webauthn.is_some() && !dashboard.portal_enabled {
+                return Err("--portal-webauthn-* needs --portal".to_string());
+            }
             dashboard.portal_mail_outbox = args.get("portal-mail-outbox").map(PathBuf::from);
             if dashboard.portal_mail_outbox.is_some() && !dashboard.portal_enabled {
                 return Err("--portal-mail-outbox needs --portal".to_string());
@@ -1977,6 +2004,12 @@ async fn serve(args: &Args) -> Result<(), String> {
             // something.
             if args.get("portal-mfa-key-file").is_some() && !args.has("portal") {
                 return Err("--portal-mfa-key-file needs --portal".to_string());
+            }
+            if (args.get("portal-webauthn-rp-id").is_some()
+                || args.get("portal-webauthn-origin").is_some())
+                && !args.has("portal")
+            {
+                return Err("--portal-webauthn-* needs --portal".to_string());
             }
             if args.has("portal") || args.get("portal-mail-outbox").is_some() {
                 return Err("--portal needs the dashboard \

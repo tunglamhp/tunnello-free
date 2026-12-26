@@ -767,7 +767,7 @@ pub fn portal_mfa_disable(
     account_id: &str,
     code: &str,
     now: i64,
-) -> Result<PortalMfaProof, PortalMfaError> {
+) -> Result<(PortalMfaProof, usize), PortalMfaError> {
     let mut conn = store.conn.lock().unwrap();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -783,6 +783,17 @@ pub fn portal_mfa_disable(
         tx.commit().map_err(store_err)?;
         return Err(PortalMfaError::BadCode);
     };
+    // Lab.7: passkeys are an alternative to this factor, never a
+    // standalone one — revoke them in the SAME transaction, so a
+    // failure cannot leave live passkeys behind a disabled TOTP
+    // (they would revive if TOTP were re-enabled).
+    let passkeys_revoked = tx
+        .execute(
+            "UPDATE portal_passkeys SET revoked_at=?1 \
+             WHERE username=?2 AND account_id=?3 AND revoked_at IS NULL",
+            params![now, username, account_id],
+        )
+        .map_err(store_err)?;
     tx.execute(
         "DELETE FROM portal_mfa_recovery WHERE username=?1",
         params![username],
@@ -795,7 +806,7 @@ pub fn portal_mfa_disable(
     .map_err(store_err)?;
     bump_generation(&tx, username, now)?;
     tx.commit().map_err(store_err)?;
-    Ok(proof)
+    Ok((proof, passkeys_revoked))
 }
 
 /// Replace all recovery codes. The portal handler MUST have
@@ -1170,7 +1181,7 @@ mod tests {
         // Recovery code can disable (lost authenticator path).
         assert_eq!(
             portal_mfa_disable(&store, &KEY, &user, &acct, &codes[0], NOW + 60).unwrap(),
-            PortalMfaProof::Recovery
+            (PortalMfaProof::Recovery, 0)
         );
         let status = portal_mfa_status(&store, &user, &acct).unwrap();
         assert!(!status.enabled && status.recovery_remaining == 0);

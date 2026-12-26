@@ -18,9 +18,9 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.6`, not an official release.**
-> Internal verification: 485 workspace tests passed three consecutive
-> independent-QC full runs (lab.6), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC and lab.6 email/MFA pentests, plus a
+> **Status: lab/preview `v0.1.0-lab.7`, not an official release.**
+> Internal verification: 501 workspace tests passed three consecutive
+> independent-QC full runs (lab.7), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA and lab.7 passkey pentests, plus a
 > quick parser/auth pentest in the lab round, packaging 13/13, SBOM
 > shipped with the lab build, OSV scan of 177 external packages with
 > 0 advisories at packaging time. But packages are **unsigned**
@@ -55,14 +55,17 @@ is configured). No inbound router ports, no static IP client-side.
   doctor** — [docs/abuse.md](docs/abuse.md),
   [docs/custom-domain.md](docs/custom-domain.md),
   [docs/observability.md](docs/observability.md).
-- **Customer self-service portal, staging** (lab.5–lab.6, off by
+- **Customer self-service portal, staging** (lab.5–lab.7, off by
   default, `--portal`): customers sign up/sign in and manage only
   their own tokens/quota/domains/abuse reports, strictly separated
   from admin rights, anti-enumeration/IDOR/CSRF; lab.6 adds email
   verification + password reset over **mock mail** (no real SMTP,
   nothing is sent anywhere) and customer TOTP MFA (single-use
-  recovery codes, step-up for sensitive actions); no payment, real
-  SMTP or terms yet — [docs/portal.md](docs/portal.md) (Vietnamese).
+  recovery codes, step-up for sensitive actions); lab.7 adds
+  passkey/WebAuthn as an alternative second factor when the
+  operator locks an RP ID + origin (virtual-authenticator tests
+  only, no real browser/device yet); no payment, real SMTP or
+  terms yet — [docs/portal.md](docs/portal.md) (Vietnamese).
 - Fixed local client target — the broker cannot make it dial
   arbitrary hosts/ports. Privilege-separated ACME DNS-01; the broker
   never sees the DNS token ([docs/acme.md](docs/acme.md)). QUIC was
@@ -85,8 +88,9 @@ Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
 load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
 3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
 streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab binaries: broker 4,676,568 B in lab.6 (6 MiB budget),
-client 2,228,704 B (3 MiB budget), acme 2,863,048 B. Building needs
+median. Stripped lab binaries: broker 5,584,472 B in lab.7 (6 MiB budget;
+lab.6 was 4,676,568 B, passkey/webauthn-rs adds ~908 KB), client
+2,228,528 B (3 MiB budget), acme 2,863,752 B. Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate
@@ -112,7 +116,7 @@ unsigned; checksums do not replace a signature. Full text:
 Official release + package signing; real ACME + custom-domain SNI
 TLS; real dashboard TLS + UI acceptance on real devices; HA across
 two real machines + WSS over the Internet; a real IdP;
-billing + opening the portal to real customers (real SMTP/terms/legal); local DNSSEC validation/DoH/DoT (lab.6 only rehearsed classification over DoH to real resolvers; the binary against a real zone is still BLOCKED); trademark + legal/accounting review;
+billing + opening the portal to real customers (real SMTP/terms/legal); local DNSSEC validation/DoH/DoT (lab.6 only rehearsed classification over DoH to real resolvers; the binary against a real zone is still BLOCKED); trademark + legal/accounting review (lab.7 public search found a same-name prior Tunnello VPN by Tunnello SAS, France, since 2016 and an active Tunnelo.app one letter away — registries not yet fully searched, no legal conclusion, hosted sale/brand investment BLOCKED until lawyer clearance; see claim register);
 website/CMS copy matching this build.
 
 ## Logo and license

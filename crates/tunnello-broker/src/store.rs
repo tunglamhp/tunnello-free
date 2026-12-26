@@ -37,7 +37,7 @@ use crate::domain::{
 use crate::{now_unix_secs, validate_fixed_slug_policy, BrokerError, FrozenSlug, TokenRecord};
 
 /// Current schema version this build migrates to.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// Default audit-log retention: entries older than this many days are
 /// pruned (broker startup + daily while running, or `audit prune`).
@@ -278,6 +278,37 @@ CREATE INDEX portal_email_tokens_user
     ON portal_email_tokens(username, kind);
 ";
 
+/// Lab.7: customer-portal WebAuthn/passkey credentials (alternative
+/// second factor beside TOTP MFA, `crate::portal_webauthn`).
+/// `passkey_json` is the webauthn-rs `Passkey` serialisation (public
+/// key material only). `credential_id` (base64url) is globally
+/// unique incl. revoked rows, so a credential can never move
+/// between customers or be re-registered after revocation.
+/// `portal_passkey_users` holds the stable opaque user handle.
+/// The pre-migration backup + rollback machinery covers v8->v9
+/// like every earlier step, and a v9 database opened by an older
+/// build is refused by the newer-schema check.
+const MIGRATION_V9: &str = "
+CREATE TABLE portal_passkey_users (
+    username TEXT PRIMARY KEY REFERENCES portal_customers(username),
+    account_id TEXT NOT NULL,
+    user_handle TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE portal_passkeys (
+    credential_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL REFERENCES portal_customers(username),
+    account_id TEXT NOT NULL,
+    passkey_json TEXT NOT NULL,
+    label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER
+);
+CREATE INDEX portal_passkeys_user
+    ON portal_passkeys(username, account_id, revoked_at);
+";
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
@@ -287,6 +318,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (6, MIGRATION_V6),
     (7, MIGRATION_V7),
     (8, MIGRATION_V8),
+    (9, MIGRATION_V9),
 ];
 
 /// Hard cap on simultaneously open abuse reports. Intake in this

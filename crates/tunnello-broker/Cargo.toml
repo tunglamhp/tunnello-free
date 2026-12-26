@@ -24,6 +24,13 @@ rand.workspace = true
 base64.workspace = true
 ring.workspace = true
 rustls-native-certs.workspace = true
+# Lab.7 portal passkey: webauthn-rs (Kanidm) verifies ceremonies;
+# default-features=false drops attestation-CA handling (conveyance
+# is `none`). Pure Rust in 0.6 (no OpenSSL). url/uuid are its
+# config/user-handle types, named directly.
+webauthn-rs = { version = "0.6.3", default-features = false }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 # HA failover integration tests drive the real client library
@@ -31,3 +38,13 @@ rustls-native-certs.workspace = true
 tunnello-client = { path = "../tunnello-client" }
 rcgen.workspace = true
 rusqlite.workspace = true
+# Lab.7 virtual authenticator in tests: real ES256 signing + CBOR
+# attestation objects, verified by the production webauthn-rs path.
+# Dev-only, never in the broker binary.
+# 0.14: the 0.13 line pulls crypto-bigint 0.5.5
+# (RUSTSEC-2026-0387, dev-only but flagged by cargo audit).
+p256 = { version = "0.14", features = ["ecdsa"] }
+ciborium = "0.2"
+sha2.workspace = true
+base64.workspace = true
+serde_json.workspace = true
