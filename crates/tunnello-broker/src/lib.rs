@@ -17,7 +17,9 @@ mod bandwidth;
 pub mod dashboard;
 pub mod domain;
 pub mod ha;
+pub mod mail;
 pub mod portal;
+pub mod portal_mfa;
 pub mod quota;
 pub mod rbac;
 mod session;
@@ -64,10 +66,19 @@ pub use domain::{
     REVERIFY_INTERVAL_SECS, REVERIFY_LEASE_SECS,
 };
 pub use ha::{restore_snapshot, BrokerHeartbeat, HaConfig, LeaseRefusal, RestoreReport, SlugLease};
+pub use mail::{MockSmtpTransport, OutboundMail, MOCK_MAIL_CAPTURE_CAP};
 pub use portal::{
     PORTAL_ABUSE_MAX_PER_DAY, PORTAL_ACCOUNT_MAX_SESSIONS, PORTAL_ACCOUNT_MONTHLY_BYTES,
-    PORTAL_DOMAIN_VERIFY_MAX_PER_HOUR, PORTAL_MAX_ACTIVE_TOKENS, PORTAL_MAX_SESSIONS_PER_CUSTOMER,
-    PORTAL_REGISTER_MAX_PER_HOUR, PORTAL_ROUTES, PORTAL_TOKEN_MAX_SESSIONS,
+    PORTAL_DOMAIN_VERIFY_MAX_PER_HOUR, PORTAL_EMAIL_MAX_PER_HOUR, PORTAL_EMAIL_RESEND_MAX_PER_HOUR,
+    PORTAL_EMAIL_TOKEN_SUBMIT_MAX_PER_HOUR, PORTAL_EMAIL_VERIFY_TTL_SECS, PORTAL_MAX_ACTIVE_TOKENS,
+    PORTAL_MAX_SESSIONS_PER_CUSTOMER, PORTAL_PASSWORD_RESET_TTL_SECS, PORTAL_REGISTER_MAX_PER_HOUR,
+    PORTAL_ROUTES, PORTAL_TOKEN_MAX_SESSIONS,
+};
+pub use portal_mfa::{
+    generate_portal_mfa_key_file, load_portal_mfa_key, PortalMfaEnroll, PortalMfaError,
+    PortalMfaProof, PortalMfaStatus, PORTAL_MFA_ENROLL_MAX_PER_HOUR, PORTAL_MFA_ENROLL_TTL_SECS,
+    PORTAL_MFA_LOCK_BASE_SECS, PORTAL_MFA_LOCK_MAX_SECS, PORTAL_MFA_MAX_FAILURES,
+    PORTAL_MFA_PENDING_TTL_SECS, PORTAL_MFA_RECOVERY_CODES, PORTAL_MFA_STEP_UP_SECS,
 };
 pub use quota::{
     presented_hash_prefix, utc_period, AuthGuard, AuthPolicy, ChargeOutcome, Direction,
@@ -77,9 +88,9 @@ pub use rbac::{can_manage_user, can_modify_token, required_role, Actor, Role, RO
 use session::{run_session, InboundEvent, Outbound, SessionHandle, StreamConn, OUTBOUND_QUEUE};
 pub use sso::{enroll_totp, pkce_challenge, totp_code, OidcConfig, SsoError, TotpConfig};
 pub use store::{
-    redact_audit_detail, validate_token_record, AuditEntry, DashboardUser, ImportReport, NewToken,
-    PortalCustomer, QuotaUpdate, ReverifyReport, TokenStore, Usage, DEFAULT_AUDIT_RETENTION_DAYS,
-    MAX_AUDIT_RETENTION_DAYS, SCHEMA_VERSION,
+    normalize_portal_email, redact_audit_detail, validate_token_record, AuditEntry, DashboardUser,
+    ImportReport, NewToken, PortalCustomer, PortalEmailTokenKind, QuotaUpdate, ReverifyReport,
+    TokenStore, Usage, DEFAULT_AUDIT_RETENTION_DAYS, MAX_AUDIT_RETENTION_DAYS, SCHEMA_VERSION,
 };
 pub use tunnello_obs::{HealthBody, MetricsSnapshot};
 use tunnello_proto::{

@@ -37,7 +37,7 @@ use crate::domain::{
 use crate::{now_unix_secs, validate_fixed_slug_policy, BrokerError, FrozenSlug, TokenRecord};
 
 /// Current schema version this build migrates to.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Default audit-log retention: entries older than this many days are
 /// pruned (broker startup + daily while running, or `audit prune`).
@@ -224,6 +224,60 @@ CREATE INDEX custom_domains_reverify
     ON custom_domains(status, next_reverify_at);
 ";
 
+/// Lab.6: customer-portal TOTP MFA + email verification /
+/// password reset (mock mail only; email NULL for pre-lab.6
+/// customers, unique case-insensitively when present,
+/// single-use verify/reset tokens stored as SHA-256 only).
+/// TOTP MFA: The secret columns hold only
+/// AES-256-GCM ciphertext under the operator key file (AAD binds
+/// username+account); recovery codes are salted SHA-256 hashes,
+/// single-use via `used_at`. `last_counter` + lock columns make
+/// replay/brute-force state survive restarts. The pre-migration
+/// backup + rollback machinery covers v7->v8 like every earlier
+/// step, and a v8 database opened by an older build is refused by
+/// the newer-schema check.
+const MIGRATION_V8: &str = "
+CREATE TABLE portal_mfa (
+    username TEXT PRIMARY KEY REFERENCES portal_customers(username),
+    account_id TEXT NOT NULL,
+    secret_nonce TEXT,
+    secret_ciphertext TEXT,
+    pending_nonce TEXT,
+    pending_ciphertext TEXT,
+    pending_expires_at INTEGER,
+    enabled_at INTEGER,
+    last_counter INTEGER,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    lock_level INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE portal_mfa_recovery (
+    username TEXT NOT NULL REFERENCES portal_customers(username),
+    code_hash TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (username, code_hash)
+);
+CREATE INDEX portal_mfa_recovery_user ON portal_mfa_recovery(username, used_at);
+ALTER TABLE portal_customers ADD COLUMN email TEXT;
+ALTER TABLE portal_customers ADD COLUMN email_verified_at INTEGER;
+CREATE UNIQUE INDEX portal_customers_email_ci
+    ON portal_customers(lower(email)) WHERE email IS NOT NULL;
+CREATE TABLE portal_email_tokens (
+    token_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL REFERENCES portal_customers(username),
+    kind TEXT NOT NULL CHECK (kind IN ('verify', 'reset')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+);
+CREATE INDEX portal_email_tokens_user
+    ON portal_email_tokens(username, kind);
+";
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
@@ -232,6 +286,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, MIGRATION_V5),
     (6, MIGRATION_V6),
     (7, MIGRATION_V7),
+    (8, MIGRATION_V8),
 ];
 
 /// Hard cap on simultaneously open abuse reports. Intake in this
@@ -374,6 +429,80 @@ pub struct PortalCustomer {
     /// (same revocation shape as dashboard users).
     #[serde(skip_serializing)]
     pub session_generation: i64,
+    /// Lab.6: mailbox for verification / password reset, stored
+    /// normalized (trimmed, lowercased). `None` for customers
+    /// registered before lab.6; they add one after login. Never
+    /// serialized into audit detail (see `redact_audit_detail`).
+    pub email: Option<String>,
+    /// When the mailbox proved control via a single-use verify
+    /// token. Password reset mail is issued only to a verified
+    /// mailbox, so an unverified claim on someone else's address
+    /// can never reset that account's password.
+    pub email_verified_at: Option<i64>,
+}
+
+/// Which single-use portal email token is being issued/consumed.
+/// The two kinds are never interchangeable: a verify token cannot
+/// reset a password and a reset token cannot verify an email.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalEmailTokenKind {
+    Verify,
+    Reset,
+}
+
+impl PortalEmailTokenKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PortalEmailTokenKind::Verify => "verify",
+            PortalEmailTokenKind::Reset => "reset",
+        }
+    }
+}
+
+/// Normalize + validate a portal email address. Returns the stored
+/// form (trimmed, lowercased) or `None` for anything malformed.
+/// Deliberately stricter than the audit redactor's shape check:
+/// one `@`, bounded lengths, no spaces/controls (header-injection
+/// proof), dotted domain with an alphabetic TLD. This is a syntax
+/// gate only — deliverability is what the verify token proves.
+pub fn normalize_portal_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_ascii_lowercase();
+    if email.len() < 3 || email.len() > 254 {
+        return None;
+    }
+    let (local, domain) = email.split_once('@')?;
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+    {
+        return None;
+    }
+    if domain.len() < 4 || domain.len() > 253 || !domain.contains('.') {
+        return None;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+    let tld = labels.last()?;
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(email)
 }
 
 /// Outcome of a legacy JSON import.
@@ -496,6 +625,9 @@ pub fn redact_audit_detail(detail: &str) -> String {
                 | "target"
                 | "label"
                 | "email"
+                | "token"
+                | "token_hash"
+                | "password"
                 | "phone"
                 | "contact"
                 | "reporter"
@@ -1832,7 +1964,39 @@ impl TokenStore {
         monthly_bytes: Option<u64>,
         max_sessions: Option<u32>,
     ) -> Result<Option<PortalCustomer>, BrokerError> {
+        self.create_portal_customer_with_email(
+            username,
+            password_hash,
+            None,
+            monthly_bytes,
+            max_sessions,
+        )
+    }
+
+    /// Lab.6: as [`Self::create_portal_customer`], with the
+    /// customer's email (already normalized by
+    /// [`normalize_portal_email`]; re-validated here so no caller
+    /// can store a malformed or un-normalized address). A duplicate
+    /// username OR a duplicate email both return `Ok(None)` and
+    /// create nothing — the portal answers every duplicate with
+    /// the identical page and sends no mail, so registration can
+    /// neither enumerate accounts nor mail-bomb a mailbox.
+    pub fn create_portal_customer_with_email(
+        &self,
+        username: &str,
+        password_hash: &str,
+        email: Option<&str>,
+        monthly_bytes: Option<u64>,
+        max_sessions: Option<u32>,
+    ) -> Result<Option<PortalCustomer>, BrokerError> {
         Self::validate_portal_customer(username, password_hash)?;
+        let email =
+            match email {
+                Some(raw) => Some(normalize_portal_email(raw).ok_or_else(|| {
+                    BrokerError::Store("portal customer email is malformed".into())
+                })?),
+                None => None,
+            };
         if max_sessions == Some(0) {
             return Err(BrokerError::Store(
                 "portal account max_sessions must be > 0 when set".into(),
@@ -1847,6 +2011,8 @@ impl TokenStore {
             created_at: now,
             updated_at: now,
             session_generation: 1,
+            email: email.clone(),
+            email_verified_at: None,
         };
         {
             let mut conn = self.conn.lock().unwrap();
@@ -1862,6 +2028,19 @@ impl TokenStore {
                 .map_err(store_err)?;
             if exists {
                 return Ok(None);
+            }
+            if let Some(email) = &email {
+                let email_taken: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM portal_customers \
+                         WHERE lower(email)=?1)",
+                        params![email],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_err)?;
+                if email_taken {
+                    return Ok(None);
+                }
             }
             match tx.execute(
                 "INSERT INTO accounts(id, label, status, monthly_bytes, max_sessions, \
@@ -1885,13 +2064,21 @@ impl TokenStore {
                 }
                 Err(e) => return Err(store_err(e)),
             }
-            tx.execute(
+            match tx.execute(
                 "INSERT INTO portal_customers(username, password_hash, account_id, \
-                 disabled_at, created_at, updated_at, session_generation) \
-                 VALUES(?1,?2,?3,NULL,?4,?4,1)",
-                params![username, password_hash, customer.account_id, now],
-            )
-            .map_err(store_err)?;
+                 disabled_at, created_at, updated_at, session_generation, \
+                 email, email_verified_at) \
+                 VALUES(?1,?2,?3,NULL,?4,?4,1,?5,NULL)",
+                params![username, password_hash, customer.account_id, now, email],
+            ) {
+                Ok(_) => {}
+                // Unique-email race: read exactly like a duplicate
+                // signup (Ok(None), identical page, no mail).
+                Err(e) if e.to_string().contains("UNIQUE constraint failed") => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(store_err(e)),
+            }
             tx.commit().map_err(store_err)?;
         }
         // Audit carries no username/account identity (same rule as
@@ -1908,9 +2095,35 @@ impl TokenStore {
         let customer = conn
             .query_row(
                 "SELECT username, password_hash, account_id, disabled_at, \
-                 created_at, updated_at, session_generation \
+                 created_at, updated_at, session_generation, email, \
+                 email_verified_at \
                  FROM portal_customers WHERE username=?1",
                 params![username],
+                row_to_portal_customer,
+            )
+            .optional()
+            .map_err(store_err)?;
+        Ok(customer)
+    }
+
+    /// Look a portal customer up by normalized email (lab.6
+    /// password-reset request). The caller must answer identically
+    /// whether this returns a customer or not.
+    pub fn get_portal_customer_by_email(
+        &self,
+        email: &str,
+    ) -> Result<Option<PortalCustomer>, BrokerError> {
+        let Some(email) = normalize_portal_email(email) else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock().unwrap();
+        let customer = conn
+            .query_row(
+                "SELECT username, password_hash, account_id, disabled_at, \
+                 created_at, updated_at, session_generation, email, \
+                 email_verified_at \
+                 FROM portal_customers WHERE lower(email)=?1",
+                params![email],
                 row_to_portal_customer,
             )
             .optional()
@@ -1929,6 +2142,14 @@ impl TokenStore {
     ) -> Result<bool, BrokerError> {
         let changed = {
             let conn = self.conn.lock().unwrap();
+            if disabled {
+                // A disabled customer must not be able to verify or
+                // reset their way back in with a mailed link.
+                let _ = conn.execute(
+                    "DELETE FROM portal_email_tokens WHERE username=?1",
+                    params![username],
+                );
+            }
             conn.execute(
                 "UPDATE portal_customers SET disabled_at=?1, updated_at=?2, \
                  session_generation=session_generation+1 WHERE username=?3",
@@ -1956,6 +2177,281 @@ impl TokenStore {
             )?;
         }
         Ok(changed > 0)
+    }
+
+    // -- Portal email tokens (lab.6, schema v8) ----------------------
+    //
+    // Single-use, short-lived, hash-only. The raw token (256-bit,
+    // minted by the portal) exists only in the mock mail body and
+    // the customer's browser; the store keeps its SHA-256. Issuing
+    // supersedes every earlier unused token of the same kind, so
+    // only the newest mailed link works. Consuming is one guarded
+    // transaction: replay, expiry, wrong kind, disabled customer
+    // and (for reset) unverified mailbox all read as the same
+    // `false`, and a successful reset bumps the session generation
+    // so every live portal session dies on its next request.
+
+    fn validate_email_token_hash(token_hash: &str) -> Result<(), BrokerError> {
+        let ok = token_hash.len() == 64
+            && token_hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !ok {
+            return Err(BrokerError::Store(
+                "portal email token must be stored as 64-char lowercase SHA-256 hex".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Issue one verify/reset token for a customer. Returns
+    /// `false` (issuing nothing) when the customer is unknown,
+    /// disabled, has no email, or — for reset — has not verified
+    /// the mailbox yet. The caller must not reveal which.
+    pub fn issue_portal_email_token(
+        &self,
+        username: &str,
+        kind: PortalEmailTokenKind,
+        token_hash: &str,
+        ttl_secs: i64,
+        now: i64,
+    ) -> Result<bool, BrokerError> {
+        Self::validate_email_token_hash(token_hash)?;
+        if ttl_secs <= 0 {
+            return Err(BrokerError::Store(
+                "portal email token ttl must be > 0".into(),
+            ));
+        }
+        let issued = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(store_err)?;
+            let eligible: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM portal_customers \
+                     WHERE username=?1 AND disabled_at IS NULL \
+                       AND email IS NOT NULL \
+                       AND (?2='verify' OR email_verified_at IS NOT NULL))",
+                    params![username, kind.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(store_err)?;
+            if !eligible {
+                return Ok(false);
+            }
+            // Supersede earlier links of this kind and prune spent
+            // rows so the table stays bounded per customer.
+            tx.execute(
+                "DELETE FROM portal_email_tokens \
+                 WHERE username=?1 AND (kind=?2 OR used_at IS NOT NULL \
+                                        OR expires_at<=?3)",
+                params![username, kind.as_str(), now],
+            )
+            .map_err(store_err)?;
+            tx.execute(
+                "INSERT INTO portal_email_tokens(token_hash, username, kind, \
+                 created_at, expires_at, used_at) VALUES(?1,?2,?3,?4,?5,NULL)",
+                params![token_hash, username, kind.as_str(), now, now + ttl_secs],
+            )
+            .map_err(store_err)?;
+            tx.commit().map_err(store_err)?;
+            true
+        };
+        if issued {
+            // Event only: no username, email or token material.
+            self.audit(
+                match kind {
+                    PortalEmailTokenKind::Verify => "portal_email_verify_issued",
+                    PortalEmailTokenKind::Reset => "portal_password_reset_issued",
+                },
+                None,
+                "via=portal",
+            )?;
+        }
+        Ok(issued)
+    }
+
+    /// Consume a verify token: marks the mailbox verified exactly
+    /// once. Every failure shape returns the same `false`.
+    pub fn consume_portal_email_verify(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<bool, BrokerError> {
+        Self::validate_email_token_hash(token_hash)?;
+        let consumed = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(store_err)?;
+            let username: Option<String> = tx
+                .query_row(
+                    "SELECT t.username FROM portal_email_tokens t \
+                     JOIN portal_customers c ON c.username=t.username \
+                     WHERE t.token_hash=?1 AND t.kind='verify' \
+                       AND t.used_at IS NULL AND t.expires_at>?2 \
+                       AND c.disabled_at IS NULL AND c.email IS NOT NULL",
+                    params![token_hash, now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(store_err)?;
+            let Some(username) = username else {
+                return Ok(false);
+            };
+            let marked = tx
+                .execute(
+                    "UPDATE portal_email_tokens SET used_at=?1 \
+                     WHERE token_hash=?2 AND used_at IS NULL",
+                    params![now, token_hash],
+                )
+                .map_err(store_err)?;
+            if marked != 1 {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE portal_customers SET email_verified_at=?1, updated_at=?1 \
+                 WHERE username=?2",
+                params![now, username],
+            )
+            .map_err(store_err)?;
+            tx.execute(
+                "DELETE FROM portal_email_tokens \
+                 WHERE username=?1 AND kind='verify' AND used_at IS NULL",
+                params![username],
+            )
+            .map_err(store_err)?;
+            tx.commit().map_err(store_err)?;
+            true
+        };
+        if consumed {
+            self.audit("portal_email_verified", None, "via=portal")?;
+        }
+        Ok(consumed)
+    }
+
+    /// Consume a reset token and set the new password hash in the
+    /// same transaction: the token burns exactly once, every other
+    /// outstanding email token for the customer dies with it, and
+    /// the session generation bump revokes all live portal
+    /// sessions. Every failure shape returns the same `false` and
+    /// changes nothing.
+    pub fn consume_portal_password_reset(
+        &self,
+        token_hash: &str,
+        new_password_hash: &str,
+        now: i64,
+    ) -> Result<bool, BrokerError> {
+        Self::validate_email_token_hash(token_hash)?;
+        if !new_password_hash.starts_with("$argon2") {
+            return Err(BrokerError::Store(
+                "portal customer password must be an Argon2id PHC hash".into(),
+            ));
+        }
+        let consumed = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(store_err)?;
+            let username: Option<String> = tx
+                .query_row(
+                    "SELECT t.username FROM portal_email_tokens t \
+                     JOIN portal_customers c ON c.username=t.username \
+                     WHERE t.token_hash=?1 AND t.kind='reset' \
+                       AND t.used_at IS NULL AND t.expires_at>?2 \
+                       AND c.disabled_at IS NULL \
+                       AND c.email_verified_at IS NOT NULL",
+                    params![token_hash, now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(store_err)?;
+            let Some(username) = username else {
+                return Ok(false);
+            };
+            let marked = tx
+                .execute(
+                    "UPDATE portal_email_tokens SET used_at=?1 \
+                     WHERE token_hash=?2 AND used_at IS NULL",
+                    params![now, token_hash],
+                )
+                .map_err(store_err)?;
+            if marked != 1 {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE portal_customers SET password_hash=?1, updated_at=?2, \
+                 session_generation=session_generation+1 WHERE username=?3",
+                params![new_password_hash, now, username],
+            )
+            .map_err(store_err)?;
+            tx.execute(
+                "DELETE FROM portal_email_tokens \
+                 WHERE username=?1 AND used_at IS NULL",
+                params![username],
+            )
+            .map_err(store_err)?;
+            tx.commit().map_err(store_err)?;
+            true
+        };
+        if consumed {
+            self.audit("portal_password_reset", None, "via=portal")?;
+        }
+        Ok(consumed)
+    }
+
+    /// Set/change a customer's email (logged-in action). Resets
+    /// verification and kills every outstanding email token, so a
+    /// link mailed to the old address can never verify or reset
+    /// against the new one. `false` = unknown customer or the
+    /// address belongs to another customer; the caller shows one
+    /// generic message for both.
+    pub fn set_portal_customer_email(
+        &self,
+        username: &str,
+        email: &str,
+    ) -> Result<bool, BrokerError> {
+        let email = normalize_portal_email(email)
+            .ok_or_else(|| BrokerError::Store("portal customer email is malformed".into()))?;
+        let changed = {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(store_err)?;
+            let taken: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM portal_customers \
+                     WHERE lower(email)=?1 AND username<>?2)",
+                    params![email, username],
+                    |r| r.get(0),
+                )
+                .map_err(store_err)?;
+            if taken {
+                return Ok(false);
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE portal_customers SET email=?1, \
+                     email_verified_at=NULL, updated_at=?2 WHERE username=?3",
+                    params![email, now_unix_secs(), username],
+                )
+                .map_err(store_err)?;
+            if updated != 1 {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM portal_email_tokens WHERE username=?1",
+                params![username],
+            )
+            .map_err(store_err)?;
+            tx.commit().map_err(store_err)?;
+            true
+        };
+        if changed {
+            self.audit("portal_email_changed", None, "via=portal")?;
+        }
+        Ok(changed)
     }
 
     /// Tokens of exactly one account (the portal tenant scope).
@@ -3147,6 +3643,8 @@ fn row_to_portal_customer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PortalCus
         created_at: row.get(4)?,
         updated_at: row.get(5)?,
         session_generation: row.get(6)?,
+        email: row.get(7)?,
+        email_verified_at: row.get(8)?,
     })
 }
 

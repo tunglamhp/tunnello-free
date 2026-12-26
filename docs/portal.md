@@ -1,23 +1,40 @@
-# Cổng khách hàng tự phục vụ (lab.5, staging)
+# Cổng khách hàng tự phục vụ (lab.5 + email/MFA lab.6, staging)
 
 Cổng khách hàng là bề mặt thứ hai trên cùng listener của dashboard,
 tại `/portal`, **tách quyền quản trị tuyệt đối**: khách tự đăng ký,
 đăng nhập, tạo/thu hồi token có phạm vi của mình, xem quota, đăng ký
 tên miền riêng và gửi báo cáo lạm dụng — không có bất kỳ quyền admin
-nào. Đây là bản staging: **chưa thu tiền, chưa xác minh email, chưa
-có đặt lại mật khẩu tự động, chưa phải phát hành thương mại**.
+nào. Lab.6 thêm xác minh email + đặt lại mật khẩu với **thư mock
+tuyệt đối** (không SMTP thật, không credential, không gửi đi đâu)
+và MFA TOTP cho khách. Đây là bản staging: **chưa thu tiền, chưa
+phải phát hành thương mại**.
 
 ## Bật cổng (mặc định tắt)
 
 ```bash
+tunnello-broker admin portal-mfa-keygen --portal-mfa-key-file portal-mfa.key
 tunnello-broker serve --db broker.db \
   --admin-bind 127.0.0.1:8081 --admin-password-file admin.hash \
-  --portal
+  --portal --portal-mfa-key-file portal-mfa.key \
+  --portal-mail-outbox ./portal-mail-outbox
 ```
 
 - `--portal` cần dashboard (`--admin-bind` + `--admin-password-file`)
   và `--db`; thiếu dashboard thì `serve` từ chối khởi động thay vì
   lặng lẽ bỏ qua. Không có `--db` thì mọi route `/portal*` trả 503.
+- `--portal-mfa-key-file` (lab.6) là khoá mã hoá bí mật TOTP của
+  khách: tạo một lần bằng `admin portal-mfa-keygen` (mode 600,
+  không ghi đè), sao lưu offline như khoá TOTP admin — mất khoá là
+  khách đã bật MFA không đăng nhập được. Không cấu hình khoá thì
+  cổng vẫn chạy nhưng không bật được MFA, và khách đã bật MFA bị
+  từ chối đăng nhập 503 (fail-closed, không hạ xuống một yếu tố).
+- `--portal-mail-outbox <dir>` (chỉ hợp lệ cùng `--portal`): thư
+  xác minh/đặt lại là **mock** — broker không có SMTP client hay
+  credential nào, không thư nào rời khỏi máy. Mặc định thư chỉ được
+  giữ trong bộ nhớ (tối đa 100 thư gần nhất); có outbox thì mỗi thư
+  thêm một file `.eml` quyền 0600 trong thư mục 0700 đó để nhà vận
+  hành staging đọc/chuyển tay. File chứa link dùng một lần nên phải
+  coi như bí mật và xoá sau khi dùng.
 - Không bật `--portal` thì `/portal*` trả 404 như mọi đường dẫn lạ.
   Đăng ký công khai là lựa chọn staging của người vận hành, không
   bao giờ tự xuất hiện trên bản cài sẵn có.
@@ -48,6 +65,9 @@ tunnello-broker serve --db broker.db \
 
 - Tên đăng nhập 3–32 ký tự `[a-z0-9._-]` (không dùng được tên dự
   trữ `owner`), mật khẩu tối thiểu 12 ký tự, chỉ lưu băm Argon2id.
+  Đăng ký bắt buộc email (chuẩn hoá chữ thường, mỗi email một tài
+  khoản); khách cũ trước lab.6 chưa có email vẫn đăng nhập được và
+  thêm email ở trang Tổng quan.
 - Chống dò tài khoản (enumeration): đăng ký trùng tên và đăng ký
   mới nhận **cùng một phản hồi** sau **cùng một lượng việc Argon2**,
   không tự đăng nhập; đăng nhập sai tên/mật khẩu/khách bị khoá đều
@@ -69,6 +89,39 @@ tunnello-broker serve --db broker.db \
   sau đăng nhập dùng token gắn với phiên. Phiên xoay mới mỗi lần
   đăng nhập (chống fixation), hết hạn tuyệt đối như phiên admin.
 
+## Xác minh email / đặt lại mật khẩu (lab.6, thư mock)
+
+- Token xác minh (hạn 12 giờ) và token đặt lại mật khẩu (hạn 30
+  phút): ngẫu nhiên 256-bit, máy chủ chỉ lưu băm SHA-256, dùng một
+  lần, cấp mới thì link cũ cùng loại chết ngay. Link không tự tiêu
+  thụ khi mở (GET chỉ hiện trang xác nhận, chống trình quét thư
+  bấm trước); thao tác thật là POST kèm CSRF. Mọi lỗi token (không
+  tồn tại/hết hạn/đã dùng/sai loại) đều một thông báo chung.
+- Đặt lại mật khẩu chỉ gửi tới email **đã xác minh**: kẻ đăng ký
+  bằng email của người khác không thể dùng hộp thư đó để chiếm tài
+  khoản, và đăng ký trùng tên/email không gửi thư nào (chống dò tài
+  khoản + chống dội thư). Trang "quên mật khẩu" trả lời **y hệt**
+  cho email có thật, không tồn tại, chưa xác minh, bị khoá, sai định
+  dạng hay đã chạm giới hạn tốc độ.
+- Đặt lại thành công thu hồi **mọi** phiên đăng nhập cổng khách
+  hiện tại (tăng thế hệ phiên) và huỷ mọi link email còn lại; MFA
+  đã bật vẫn giữ nguyên (thư không bỏ qua được lớp thứ hai). Đổi
+  email phải xác minh lại, huỷ link đã gửi tới địa chỉ cũ và cần mã
+  MFA mới (step-up) nếu khách đã bật MFA. Khách bị disable thì link
+  còn lại chết và không cấp mới được.
+- Giới hạn tốc độ thư: tối đa 3 thư/giờ/hộp thư (dùng chung cho
+  đăng ký/quên mật khẩu/gửi lại/đổi email), 5 yêu cầu quên mật khẩu/giờ/địa
+  chỉ nguồn, 3 lần gửi lại/đổi email/giờ/khách, 20 lần nộp
+  token/giờ/địa chỉ nguồn. Vượt giới hạn vẫn nhận phản hồi chung,
+  chỉ là không có thư nào được cấp.
+- Đăng nhập chưa bị chặn theo trạng thái xác minh trong lúc thư còn
+  là mock (chặn sẽ khoá khách staging mà không có thư thật để bấm);
+  cổng hiện cảnh báo chưa xác minh ở mọi trang. Bật chặn đăng nhập
+  là quyết định thương mại khi có SMTP thật.
+- Audit chỉ ghi sự kiện (`portal_email_verified`,
+  `portal_password_reset`, …) — không token, không email đầy đủ,
+  không tên khách.
+
 ## Hạn mức staging (hằng số, chưa phải gói cước)
 
 | Hạn mức | Giá trị |
@@ -81,6 +134,8 @@ tunnello-broker serve --db broker.db \
 | Đăng ký | 5/giờ/địa chỉ |
 | Kiểm tra tên miền thủ công | 20/giờ/khách |
 | Phiên đăng nhập sống | 10/khách (cũ nhất bị thu hồi) |
+| Thư xác minh/đặt lại | 3/giờ/hộp thư |
+| Link xác minh / đặt lại | 12 giờ / 30 phút, dùng một lần |
 
 Token hiện **một lần duy nhất** khi tạo. Tên miền riêng gắn vào
 token HTTP của chính khách, xác minh sở hữu bằng bản ghi TXT/CNAME
@@ -93,12 +148,46 @@ khách vẫn đăng nhập xem được quota/trạng thái và gửi báo cáo,
 không tạo được token/tên miền mới. Khách bị khoá đăng nhập (disable)
 thì phiên hiện tại chết ở yêu cầu kế tiếp.
 
+## Xác thực hai lớp TOTP cho khách (lab.6)
+
+- Khách tự bật tại `/portal/security`: nhập lại mật khẩu để bắt
+  đầu, thêm mã bí mật/`otpauth://` vào ứng dụng xác thực (hiện một
+  lần, chờ xác nhận tối đa 10 phút), nhập mã 6 số để xác nhận.
+  Xác nhận xong hiện **10 mã khôi phục dùng một lần** (chỉ hiện một
+  lần; máy chủ chỉ lưu băm muối SHA-256).
+- Bí mật TOTP lưu dạng mã hoá AES-256-GCM dưới khoá người vận hành
+  (AAD gắn `username + account_id`: chép hàng sang tenant khác
+  không giải mã được), tách hẳn TOTP admin. Schema v8 thêm
+  `portal_mfa` + `portal_mfa_recovery` + cột email/`portal_email_tokens`.
+- Đăng nhập khi đã bật MFA: mật khẩu đúng chỉ tạo phiên chờ 5 phút
+  vào được đúng trang thử thách + đăng xuất; mã đúng mới xoay sang
+  phiên đầy đủ. Mã đã dùng (kể cả mã xác nhận bật) không dùng lại
+  được, trạng thái chống replay + khoá brute-force (5 lần sai →
+  khoá lũy tiến 60 giây nhân đôi, tối đa 1 giờ) lưu trong DB nên
+  qua restart vẫn giữ. Thất bại MFA cũng tính vào khoá đăng nhập
+  theo địa chỉ/tên (cùng hình dạng khoá theo IP như sai mật khẩu,
+  kể cả sau NAT dùng chung); bắt đầu bật MFA tối đa 5 lần/giờ/khách.
+- Thao tác nhạy cảm (tạo/thu hồi token, tên miền, đổi email) cần mã xác thực
+  trong 10 phút gần nhất (step-up tại `/portal/mfa/step-up`, đích
+  quay lại theo allowlist). Tắt MFA và tạo lại mã khôi phục cần
+  **mật khẩu + mã xác thực/mã khôi phục**; tạo lại làm mọi mã cũ
+  hết hiệu lực. Bật/tắt/tạo lại đều đăng xuất mọi phiên khác.
+- Mọi thao tác MFA khoá theo `(username, account_id)` lấy từ
+  phiên phía máy chủ; biểu mẫu không nêu tài khoản. Khách khác
+  không xem/tắt/xác nhận được MFA của tenant khác.
+
 ## Chưa có / BLOCK giữ nguyên
 
-- Chưa xác minh email, đặt lại mật khẩu tự động, MFA cho khách,
+- Chưa có SMTP thật (provider, credential, SPF/DKIM, xử lý bounce),
   gói cước/thanh toán, điều khoản/riêng tư cho khách thật: mở cổng
-  cho khách thật cần quyết định thương mại + pháp lý riêng.
-- Audit cổng khách chỉ ghi route + trạng thái, không ghi tên khách,
-  mã tài khoản hay giá trị biểu mẫu.
-- Schema v5 → v6 dùng cùng cơ chế sao lưu trước migration + rollback
-  như mọi bước trước; bản cũ mở DB v6 sẽ bị từ chối.
+  cho khách thật cần quyết định thương mại + pháp lý riêng. Thư mock
+  trong outbox chứa link bí mật — nhà vận hành phải bảo vệ/xoá như
+  mật khẩu tạm. Chưa có QR code cho
+  enrolment (nhập tay mã bí mật/`otpauth://`), chưa có WebAuthn/
+  passkey, chưa có khôi phục MFA qua nhà vận hành (mất cả ứng dụng
+  lẫn mã khôi phục = liên hệ nhà vận hành, quy trình thủ công).
+- Audit cổng khách chỉ ghi route + trạng thái/sự kiện, không ghi tên
+  khách, mã tài khoản, email, token hay giá trị biểu mẫu.
+- Schema v7 → v8 (MFA + email/token băm) dùng cùng cơ chế sao lưu
+  trước migration + rollback như mọi bước trước; bản cũ mở DB v8 sẽ
+  bị từ chối.

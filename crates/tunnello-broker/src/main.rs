@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tunnello_broker::{
-    create_token_record_with_policy, enroll_totp, expires_at_from_ttl, hash_admin_password,
-    hash_token, load_slug_freeze_file, load_token_store, load_token_store_or_empty, now_unix_secs,
-    parse_blocklist_file, restore_snapshot, save_slug_freeze_file, save_token_store,
-    slug_freeze_path_for_store, start_broker, upsert_frozen_slug, utc_period,
-    validate_fixed_slug_policy, AccountStatus, BrokerConfig, DashboardConfig, HaConfig, Limits,
-    NewToken, OidcConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig,
-    TokenRecord, TokenStore, TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS,
-    DEFAULT_SLUG_FREEZE,
+    create_token_record_with_policy, enroll_totp, expires_at_from_ttl,
+    generate_portal_mfa_key_file, hash_admin_password, hash_token, load_slug_freeze_file,
+    load_token_store, load_token_store_or_empty, now_unix_secs, parse_blocklist_file,
+    restore_snapshot, save_slug_freeze_file, save_token_store, slug_freeze_path_for_store,
+    start_broker, upsert_frozen_slug, utc_period, validate_fixed_slug_policy, AccountStatus,
+    BrokerConfig, DashboardConfig, HaConfig, Limits, NewToken, OidcConfig, QuotaUpdate,
+    ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord, TokenStore, TotpConfig,
+    TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_SLUG_FREEZE,
 };
 
 fn usage() -> &'static str {
@@ -69,6 +69,7 @@ fn usage() -> &'static str {
      \x20 tunnello-broker admin set-password --admin-password-file <file>\n\
      \x20 tunnello-broker admin totp-enroll --admin-totp-file <file>\n\
      \x20     [--admin-totp-key-file <file>] [--force]\n\
+     \x20 tunnello-broker admin portal-mfa-keygen --portal-mfa-key-file <file>\n\
      \x20 tunnello-broker admin user-add --db <sqlite> <username> --role viewer|operator|admin|owner\n\
      \x20 tunnello-broker admin user-list --db <sqlite> [--json]\n\
      \x20 tunnello-broker admin user-role --db <sqlite> <username> --role viewer|operator|admin|owner\n\
@@ -83,7 +84,8 @@ fn usage() -> &'static str {
      \x20     [--domain-reverify-tick-secs <n>]\n\
      \x20     [--admin-bind <addr> --admin-password-file <file>]\n\
      \x20     [--admin-tls-cert <cert.pem> --admin-tls-key <key.pem>]\n\
-     \x20     [--admin-secure-cookie] [--admin-demo-label] [--portal] [--blocked-slug-file <file>]\n\
+     \x20     [--admin-secure-cookie] [--admin-demo-label] [--portal [--portal-mfa-key-file <file>] [--portal-mail-outbox <dir>]]\n\
+     \x20     [--blocked-slug-file <file>]\n\
      \x20     [--allowed-slug-file <file>] [--broker-id <id>]\n\
      \x20     [--ha-heartbeat-secs <n>] [--ha-stale-secs <n>] [--ha-lease-ttl-secs <n>]\n\
      \x20     [--admin-totp-file <file> [--admin-totp-key-file <file>]]\n\
@@ -115,11 +117,23 @@ fn usage() -> &'static str {
      /metrics /healthz /readyz on that listener; a plain-HTTP dashboard\n\
      may only bind loopback, a non-loopback bind needs --admin-tls-*.\n\
      \n\
-     Customer portal (lab.5 staging, docs/portal.md): --portal (with\n\
-     --admin-bind/--admin-password-file and --db) enables /portal on\n\
-     the dashboard listener: customer signup/login, own scoped\n\
-     tokens, quota, custom domains, abuse reports. Separate from\n\
-     admin RBAC; off by default; no payment/email verification.\n\
+     Customer portal (lab.5/lab.6 staging, docs/portal.md): --portal\n\
+     (with --admin-bind/--admin-password-file and --db) enables\n\
+     /portal on the dashboard listener: customer signup/login,\n\
+     email verification + password reset, own scoped tokens,\n\
+     quota, custom domains, abuse reports. Separate from admin\n\
+     RBAC; off by default; no payment. Portal mail is MOCK-ONLY:\n\
+     there is no SMTP client or credential in this build and\n\
+     nothing is ever sent; --portal-mail-outbox <dir> additionally\n\
+     mirrors each mock message to a mode-0600 .eml file in that\n\
+     local directory for the staging operator to read by hand.\n\
+     Portal TOTP MFA (lab.6): create the sealing key once with\n\
+     `admin portal-mfa-keygen --portal-mfa-key-file <file>` (mode\n\
+     600, never overwritten) and serve with --portal plus\n\
+     --portal-mfa-key-file <file>; without the key, enrolment is\n\
+     refused and MFA-enabled customers cannot sign in (fail-\n\
+     closed). Losing the key locks enrolled customers out of MFA\n\
+     login: back it up like the admin TOTP key.\n\
      \n\
      Dashboard SSO/MFA (basic core tier, docs/sso.md): --admin-oidc-*\n\
      enables one OpenID Provider (authorization-code + PKCE, maps to\n\
@@ -1748,6 +1762,18 @@ fn oidc_config_from_args(args: &Args) -> Result<Option<OidcConfig>, String> {
 /// 600) and prints the otpauth:// URI exactly once for the
 /// operator's authenticator app. The URI contains the secret —
 /// treat the terminal scrollback accordingly.
+fn admin_portal_mfa_keygen(args: &Args) -> Result<(), String> {
+    let path = args
+        .get("portal-mfa-key-file")
+        .ok_or_else(|| "--portal-mfa-key-file <file> is required".to_string())?;
+    generate_portal_mfa_key_file(Path::new(path)).map_err(|e| e.to_string())?;
+    println!(
+        "portal MFA key written to {path} (mode 600). Back it up offline; \
+         serve with --portal --portal-mfa-key-file {path}."
+    );
+    Ok(())
+}
+
 fn admin_totp_enroll(args: &Args) -> Result<(), String> {
     let config = totp_config_from_args(args)
         .ok_or_else(|| "--admin-totp-file <file> is required".to_string())?;
@@ -1916,6 +1942,14 @@ async fn serve(args: &Args) -> Result<(), String> {
             dashboard.secure_cookie = args.has("admin-secure-cookie");
             dashboard.demo_label = args.has("admin-demo-label");
             dashboard.portal_enabled = args.has("portal");
+            dashboard.portal_mfa_key_file = args.get("portal-mfa-key-file").map(PathBuf::from);
+            dashboard.portal_mail_outbox = args.get("portal-mail-outbox").map(PathBuf::from);
+            if dashboard.portal_mail_outbox.is_some() && !dashboard.portal_enabled {
+                return Err("--portal-mail-outbox needs --portal".to_string());
+            }
+            if dashboard.portal_mfa_key_file.is_some() && !dashboard.portal_enabled {
+                return Err("--portal-mfa-key-file needs --portal".to_string());
+            }
             dashboard.totp = totp_config_from_args(args);
             if args.get("admin-totp-key-file").is_some() && dashboard.totp.is_none() {
                 return Err("--admin-totp-key-file needs --admin-totp-file".to_string());
@@ -1941,7 +1975,10 @@ async fn serve(args: &Args) -> Result<(), String> {
             // SSO/MFA flags without a dashboard would be silently
             // inert; refuse instead of pretending they protect
             // something.
-            if args.has("portal") {
+            if args.get("portal-mfa-key-file").is_some() && !args.has("portal") {
+                return Err("--portal-mfa-key-file needs --portal".to_string());
+            }
+            if args.has("portal") || args.get("portal-mail-outbox").is_some() {
                 return Err("--portal needs the dashboard \
                      (--admin-bind + --admin-password-file) and --db"
                     .to_string());
@@ -2148,12 +2185,13 @@ fn main() -> ExitCode {
         }
         "admin" => {
             if raw.len() < 2 {
-                Err("admin subcommand required: set-password|totp-enroll|user-add|user-list|user-role|user-disable|user-enable|user-password".to_string())
+                Err("admin subcommand required: set-password|totp-enroll|portal-mfa-keygen|user-add|user-list|user-role|user-disable|user-enable|user-password".to_string())
             } else {
                 match parse_args(&raw[2..]) {
                     Ok(args) => match raw[1].as_str() {
                         "set-password" => admin_set_password(&args),
                         "totp-enroll" => admin_totp_enroll(&args),
+                        "portal-mfa-keygen" => admin_portal_mfa_keygen(&args),
                         sub @ ("user-add" | "user-list" | "user-role" | "user-disable"
                         | "user-enable" | "user-password") => admin_user_cmd(sub, &args),
                         other => Err(format!("unknown admin subcommand {other:?}")),

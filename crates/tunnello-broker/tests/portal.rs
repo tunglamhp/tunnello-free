@@ -163,6 +163,7 @@ async fn register(fx: &Fixture, username: &str, password: &str) -> HttpResponse 
     assert_eq!(page.status, 200, "register page");
     let anon = page.cookie("tunnello_portal_csrf").expect("anon csrf");
     let csrf = csrf_from(&page.body);
+    let email = format!("{username}@example.test");
     http(
         fx.admin,
         "POST",
@@ -171,6 +172,8 @@ async fn register(fx: &Fixture, username: &str, password: &str) -> HttpResponse 
         Some(&form_encode(&[
             ("csrf", &csrf),
             ("username", username),
+            // Lab.6: registration requires an email (mock verify).
+            ("email", &email),
             ("password", password),
         ])),
     )
