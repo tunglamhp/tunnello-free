@@ -1,0 +1,22 @@
+[package]
+name = "tunnello-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Tunnello broker: WSS tunnel broker with HTTP/TCP reverse proxy (Wave 1)"
+
+[dependencies]
+tunnello-proto.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

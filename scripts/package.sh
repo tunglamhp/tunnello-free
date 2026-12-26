@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Tunnello release packaging: build release binaries and produce a
+# tarball + SHA256SUMS (+ per-tarball .sha256) that scripts/install.sh
+# verifies before extracting or running anything.
+#
+# Tarball layout (single top directory tunnello-<version>-<target>/):
+#   bin/tunnello-broker|tunnello-client|tunnello-acme [|tunnello-echo]
+#   packaging/systemd/*.service|*.timer
+#   packaging/config/*.env.example
+#   packaging/acme-export-cert.sh
+#   scripts/install.sh|uninstall.sh
+#   docs/install.md  README.md  LICENSE  MANIFEST
+# MANIFEST records version/target and the SHA-256 of every file;
+# install.sh re-verifies it after extraction, before switching the
+# `current` symlink or running any binary.
+#
+# Signing: if TUNNELLO_MINISIGN_SECRET_KEY points at an existing
+# minisign secret key file (created offline by the operator — this
+# script never generates a key) and minisign is installed, SHA256SUMS
+# is signed to SHA256SUMS.minisig. Without it the package is unsigned
+# and says so loudly; see docs/install.md (signing BLOCK).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+VERSION=""
+TARGET=""
+OUT_DIR="$ROOT/dist"
+INCLUDE_ECHO=0
+SKIP_BUILD=0
+STRIP=1
+WAIT_LOAD_SECS=600
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/package.sh [options]
+  --version <v>      package version (default: workspace Cargo.toml version;
+                     a different value is for staging/upgrade tests and is
+                     recorded next to cargo_version in MANIFEST)
+  --target <triple>  target triple label (default: rustc host triple)
+  --out-dir <dir>    output directory (default: dist/)
+  --include-echo     include tunnello-echo (test/playbook origin; the
+                     production package omits it by default)
+  --skip-build       package existing target/release binaries, do not build
+  --no-strip         do not strip binaries
+  --wait-load <sec>  wait this long for load1 < 6 before building (default 600)
+  -h, --help         this help
+Environment:
+  TUNNELLO_MINISIGN_SECRET_KEY  path to an existing minisign secret key;
+                                when set, SHA256SUMS is signed (never generated)
+  TUNNELLO_BUILD_LOCK_WAIT_SECS seconds to wait for the build lock
+                                /tmp/tunnello-build.lock (default 600);
+                                on timeout the script fails with a clear
+                                error instead of waiting forever. Do not
+                                wrap this script in the same flock.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
+    --target) TARGET="${2:?--target needs a value}"; shift 2 ;;
+    --out-dir) OUT_DIR="${2:?--out-dir needs a value}"; shift 2 ;;
+    --include-echo) INCLUDE_ECHO=1; shift ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    --no-strip) STRIP=0; shift ;;
+    --wait-load) WAIT_LOAD_SECS="${2:?--wait-load needs a value}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "package.sh: unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+die() { echo "package.sh: error: $*" >&2; exit 1; }
+
+CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+[ -n "$CARGO_VERSION" ] || die "cannot read workspace version from Cargo.toml"
+VERSION="${VERSION:-$CARGO_VERSION}"
+case "$VERSION" in
+  *[!0-9A-Za-z._+-]*|*..*|"") die "invalid version: $VERSION" ;;
+esac
+if [ -z "$TARGET" ]; then
+  TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+fi
+[ -n "$TARGET" ] || die "cannot determine target triple"
+case "$TARGET" in
+  *[!0-9A-Za-z._-]*|"") die "invalid target: $TARGET" ;;
+esac
+
+BINARIES=(tunnello-broker tunnello-client tunnello-acme)
+PACKAGES=(-p tunnello-broker -p tunnello-client -p tunnello-acme)
+if [ "$INCLUDE_ECHO" = "1" ]; then
+  BINARIES+=(tunnello-echo)
+  PACKAGES+=(-p tunnello-echo)
+fi
+
+# ------------------------------------------------------------------- build
+if [ "$SKIP_BUILD" = "0" ]; then
+  # Load discipline: never start a heavy build on a loaded host.
+  waited=0
+  while :; do
+    load1="$(awk '{print $1}' /proc/loadavg)"
+    if awk -v l="$load1" 'BEGIN { exit !(l < 6) }'; then
+      break
+    fi
+    if [ "$waited" -ge "$WAIT_LOAD_SECS" ]; then
+      die "load1=$load1 still >= 6 after waiting ${WAIT_LOAD_SECS}s; not building"
+    fi
+    echo "package.sh: load1=$load1 >= 6, waiting 10s (waited ${waited}s/${WAIT_LOAD_SECS}s)"
+    sleep 10
+    waited=$((waited + 10))
+  done
+  # SL-5: bounded lock wait with a clear error. The lock is taken on a
+  # shell fd so a timeout is distinguishable from a cargo failure.
+  # Never wrap this script in `flock /tmp/tunnello-build.lock` from
+  # outside: flock is not re-entrant and the inner wait would time out
+  # against the caller's own lock (QC Wave 2 near-miss).
+  BUILD_LOCK_WAIT="${TUNNELLO_BUILD_LOCK_WAIT_SECS:-600}"
+  case "$BUILD_LOCK_WAIT" in
+    *[!0-9]*|"") die "TUNNELLO_BUILD_LOCK_WAIT_SECS must be a non-negative integer: $BUILD_LOCK_WAIT" ;;
+  esac
+  echo "package.sh: building release binaries (load1=$load1, flock -w ${BUILD_LOCK_WAIT}s, nice -n 10, CARGO_BUILD_JOBS=2)"
+  exec 9>>/tmp/tunnello-build.lock
+  if ! flock -w "$BUILD_LOCK_WAIT" 9; then
+    die "could not acquire build lock /tmp/tunnello-build.lock within ${BUILD_LOCK_WAIT}s (another build is running, or the caller wrapped package.sh in the same flock — do not); not building"
+  fi
+  timeout 1800 nice -n 10 env CARGO_BUILD_JOBS=2 \
+    cargo build --release "${PACKAGES[@]}" \
+    || die "cargo build --release failed"
+  flock -u 9
+  exec 9>&-
+else
+  echo "package.sh: --skip-build: packaging existing target/release binaries"
+fi
+
+for b in "${BINARIES[@]}"; do
+  [ -x "target/release/$b" ] || die "missing binary target/release/$b (build first or drop --skip-build)"
+done
+for f in packaging/systemd/tunnello-broker.service \
+         packaging/systemd/tunnello-client.service \
+         packaging/systemd/tunnello-acme.service \
+         packaging/systemd/tunnello-acme.timer \
+         packaging/config/broker.env.example \
+         packaging/config/client.env.example \
+         packaging/config/acme.env.example \
+         packaging/acme-export-cert.sh \
+         scripts/install.sh scripts/uninstall.sh \
+         docs/install.md README.md LICENSE; do
+  [ -f "$f" ] || die "missing packaging input: $f"
+done
+
+# ------------------------------------------------------------------- stage
+PKG_NAME="tunnello-${VERSION}-${TARGET}"
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/tunnello-package.XXXXXX")"
+trap 'rm -rf "$STAGE_PARENT"' EXIT
+STAGE="$STAGE_PARENT/$PKG_NAME"
+mkdir -p "$STAGE/bin" "$STAGE/packaging/systemd" "$STAGE/packaging/config" \
+         "$STAGE/scripts" "$STAGE/docs"
+
+for b in "${BINARIES[@]}"; do
+  install -m 0755 "target/release/$b" "$STAGE/bin/$b"
+  if [ "$STRIP" = "1" ] && command -v strip >/dev/null 2>&1; then
+    strip "$STAGE/bin/$b"
+  fi
+done
+install -m 0644 packaging/systemd/tunnello-broker.service "$STAGE/packaging/systemd/"
+install -m 0644 packaging/systemd/tunnello-client.service "$STAGE/packaging/systemd/"
+install -m 0644 packaging/systemd/tunnello-acme.service "$STAGE/packaging/systemd/"
+install -m 0644 packaging/systemd/tunnello-acme.timer "$STAGE/packaging/systemd/"
+install -m 0644 packaging/config/broker.env.example "$STAGE/packaging/config/"
+install -m 0644 packaging/config/client.env.example "$STAGE/packaging/config/"
+install -m 0644 packaging/config/acme.env.example "$STAGE/packaging/config/"
+install -m 0755 packaging/acme-export-cert.sh "$STAGE/packaging/"
+install -m 0755 scripts/install.sh "$STAGE/scripts/"
+install -m 0755 scripts/uninstall.sh "$STAGE/scripts/"
+install -m 0644 docs/install.md "$STAGE/docs/"
+install -m 0644 README.md "$STAGE/"
+install -m 0644 LICENSE "$STAGE/"
+
+# MANIFEST: identity + per-file SHA-256 (MANIFEST itself excluded).
+{
+  echo "name=tunnello"
+  echo "version=$VERSION"
+  echo "cargo_version=$CARGO_VERSION"
+  echo "target=$TARGET"
+  echo "include_echo=$INCLUDE_ECHO"
+  echo "binaries=${BINARIES[*]}"
+  echo "[files]"
+  (cd "$STAGE" && find . -type f ! -name MANIFEST | LC_ALL=C sort | while IFS= read -r f; do
+     printf '%s  %s\n' "$(sha256sum "$f" | awk '{print $1}')" "${f#./}"
+   done)
+} >"$STAGE/MANIFEST"
+chmod 0644 "$STAGE/MANIFEST"
+
+# Deterministic tarball: sorted names, zero owners, fixed mtime, gzip -n.
+TARBALL="$OUT_DIR/$PKG_NAME.tar.gz"
+EPOCH="${SOURCE_DATE_EPOCH:-0}"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$EPOCH" \
+    -cf - -C "$STAGE_PARENT" "$PKG_NAME" | gzip -n >"$TARBALL.tmp"
+mv -f "$TARBALL.tmp" "$TARBALL"
+
+# Installer scripts are release assets too, so a user can verify the
+# installer itself against SHA256SUMS before running it.
+install -m 0755 scripts/install.sh "$OUT_DIR/install.sh"
+install -m 0755 scripts/uninstall.sh "$OUT_DIR/uninstall.sh"
+
+(cd "$OUT_DIR" && sha256sum "$PKG_NAME.tar.gz" install.sh uninstall.sh >SHA256SUMS)
+(cd "$OUT_DIR" && sha256sum "$PKG_NAME.tar.gz" >"$PKG_NAME.tar.gz.sha256")
+
+SIGNED=0
+if [ -n "${TUNNELLO_MINISIGN_SECRET_KEY:-}" ]; then
+  [ -f "$TUNNELLO_MINISIGN_SECRET_KEY" ] \
+    || die "TUNNELLO_MINISIGN_SECRET_KEY is set but not a file: $TUNNELLO_MINISIGN_SECRET_KEY"
+  command -v minisign >/dev/null 2>&1 \
+    || die "TUNNELLO_MINISIGN_SECRET_KEY is set but minisign is not installed; refusing to ship unsigned silently"
+  # Sign both checksum files: install.sh prefers <tarball>.sha256 and
+  # falls back to SHA256SUMS, and either must be verifiable.
+  minisign -S -s "$TUNNELLO_MINISIGN_SECRET_KEY" \
+    -m "$OUT_DIR/SHA256SUMS" -x "$OUT_DIR/SHA256SUMS.minisig" \
+    || die "minisign signing of SHA256SUMS failed"
+  minisign -S -s "$TUNNELLO_MINISIGN_SECRET_KEY" \
+    -m "$OUT_DIR/$PKG_NAME.tar.gz.sha256" \
+    -x "$OUT_DIR/$PKG_NAME.tar.gz.sha256.minisig" \
+    || die "minisign signing of .sha256 file failed"
+  SIGNED=1
+else
+  echo "package.sh: WARNING: package is UNSIGNED (no TUNNELLO_MINISIGN_SECRET_KEY)." >&2
+  echo "package.sh: signing is BLOCKED on the operator creating a minisign key offline; see docs/install.md." >&2
+fi
+
+SIZE="$(stat -c %s "$TARBALL")"
+SHA="$(sha256sum "$TARBALL" | awk '{print $1}')"
+echo "package: $PKG_NAME"
+echo "tarball=$TARBALL"
+echo "tarball_size_bytes=$SIZE"
+echo "tarball_sha256=$SHA"
+echo "sha256sums=$OUT_DIR/SHA256SUMS"
+echo "signed=$SIGNED"
+echo "include_echo=$INCLUDE_ECHO"

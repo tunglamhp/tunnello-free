@@ -1,0 +1,2015 @@
+//! Tunnello broker (Wave 1): WSS tunnel broker with HTTP/TCP reverse proxy.
+//!
+//! Contract: `docs/protocol.md` (protocol v2). Security posture:
+//! - Token only in the `Authorization: Bearer` upgrade header; the broker
+//!   stores SHA-256 hashes and compares in constant time
+//!   (`tunnello_proto::verify_token_hash`). Tokens never appear in frames,
+//!   argv or logs.
+//! - `Open` frames carry only the tunnel kind — never a destination
+//!   (anti-SSRF invariant; the client dials its locally configured target).
+//! - Plain (non-TLS) WebSocket is refused on non-loopback binds unless the
+//!   operator explicitly sets `allow_plain_dev`.
+//! - The broker terminates TLS, so it sees plaintext HTTP inside the tunnel.
+//!   This is not end-to-end encryption and nothing here claims otherwise.
+
+mod bandwidth;
+mod session;
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{BufReader, Write as _};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+
+use session::{run_session, InboundEvent, Outbound, SessionHandle, StreamConn, OUTBOUND_QUEUE};
+use tunnello_proto::{
+    generate_slug, generate_token, hash_token, is_reserved_slug, is_valid_slug, parse_token,
+    verify_token_hash, Frame, Hello, HelloAck, Opcode, ProtoError, HEADER_LEN, MAX_FRAME_PAYLOAD,
+    PROTOCOL_VERSION,
+};
+pub use tunnello_proto::{Limits, Token, TunnelKind};
+
+#[derive(Debug, thiserror::Error)]
+pub enum BrokerError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid broker configuration: {0}")]
+    Config(String),
+    #[error("tls configuration error: {0}")]
+    Tls(String),
+    #[error("token store error: {0}")]
+    Store(String),
+    #[error("protocol error: {0}")]
+    Proto(#[from] ProtoError),
+    #[error("session closed")]
+    SessionClosed,
+    #[error("tunnel kind {0:?} not granted for this session")]
+    TunnelNotGranted(TunnelKind),
+    #[error("too many concurrent streams for this session")]
+    TooManyStreams,
+    #[error("client rejected stream open: {0}")]
+    OpenRejected(String),
+    #[error("timed out waiting for OpenAck")]
+    OpenTimeout,
+    #[error("slug unavailable: {0}")]
+    SlugUnavailable(String),
+}
+
+/// TLS material for the WebSocket listener. Paths to PEM files; the key file
+/// should be mode 600 (operator responsibility, checked nowhere here beyond
+/// readability — see report caveats).
+#[derive(Debug, Clone)]
+pub struct TlsConfig {
+    pub cert_pem: PathBuf,
+    pub key_pem: PathBuf,
+}
+
+/// One operator-issued token as stored by the broker: hash only, never the
+/// raw token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenRecord {
+    pub id: String,
+    pub token_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<TunnelKind>,
+    /// Missing limits in an old store file default narrow, never unlimited
+    /// (SEC-19 fail-closed).
+    #[serde(default = "narrow_limits")]
+    pub limits: Limits,
+    /// Unix seconds after which this token must be refused (SEC-03).
+    /// `None` = no expiry configured (legacy records and tokens created
+    /// without `--ttl`); an expired token is refused at upgrade with the
+    /// same uniform 401 as a wrong token, and a live session is closed
+    /// when its token expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+impl TokenRecord {
+    /// True when `expires_at` is set and `now_unix` has reached it.
+    /// Fail-closed: a non-positive `expires_at` is already expired.
+    pub fn is_expired_at(&self, now_unix: i64) -> bool {
+        matches!(self.expires_at, Some(exp) if now_unix >= exp)
+    }
+
+    /// `"active"` / `"expired"` for `token list` and logs.
+    pub fn status_at(&self, now_unix: i64) -> &'static str {
+        if self.is_expired_at(now_unix) {
+            "expired"
+        } else {
+            "active"
+        }
+    }
+}
+
+/// Current Unix time in seconds (0 if the system clock is before the epoch,
+/// which makes every expiry check fail closed for dated tokens).
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Default slug freeze after release: 30 days (SEC-10).
+pub const DEFAULT_SLUG_FREEZE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Upper bound accepted for a configured slug freeze / token TTL.
+pub const MAX_SLUG_FREEZE: Duration = Duration::from_secs(3650 * 24 * 60 * 60);
+
+fn narrow_limits() -> Limits {
+    Limits {
+        max_streams: 128,
+        max_tunnels: 2,
+        bandwidth_bps: None,
+        monthly_bytes: None,
+        initial_window: tunnello_proto::INITIAL_WINDOW,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BrokerConfig {
+    pub ws_bind: SocketAddr,
+    pub http_bind: SocketAddr,
+    /// Interface the per-session public TCP listeners bind to.
+    pub tcp_bind_ip: IpAddr,
+    pub base_domain: String,
+    pub tls: Option<TlsConfig>,
+    pub tokens: Vec<TokenRecord>,
+    pub limits: Limits,
+    pub max_sessions: usize,
+    /// Explicit dev escape hatch: allow plain WS on a non-loopback bind.
+    /// Never set this in production; a warning is logged when it takes effect.
+    pub allow_plain_dev: bool,
+    pub ping_interval: Duration,
+    pub pong_deadline: Duration,
+    /// Deadline for TLS + WS upgrade, and separately for the Hello frame.
+    pub handshake_timeout: Duration,
+    /// How long a released slug stays frozen before a *different* token may
+    /// claim it (SEC-10). The same token may always reclaim its slug
+    /// immediately (reconnect). `Duration::ZERO` disables the freeze and
+    /// must be an explicit operator choice.
+    pub slug_freeze: Duration,
+    /// Optional file persisting frozen slugs across broker restarts
+    /// (JSON, mode 600, hashes only). The CLI sets this next to the token
+    /// store; `None` keeps the freeze in memory only.
+    pub slug_freeze_file: Option<PathBuf>,
+}
+
+impl Default for BrokerConfig {
+    fn default() -> Self {
+        Self {
+            ws_bind: "127.0.0.1:0".parse().unwrap(),
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            tcp_bind_ip: "127.0.0.1".parse().unwrap(),
+            base_domain: "localhost".to_string(),
+            tls: None,
+            tokens: Vec::new(),
+            limits: Limits::default(),
+            max_sessions: 1024,
+            allow_plain_dev: false,
+            ping_interval: Duration::from_secs(20),
+            pong_deadline: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(10),
+            slug_freeze: DEFAULT_SLUG_FREEZE,
+            slug_freeze_file: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BrokerStats {
+    pub sessions: usize,
+    pub streams: usize,
+    /// Data payload bytes received from tunnel clients.
+    pub bytes_in: u64,
+    /// Data payload bytes sent to tunnel clients.
+    pub bytes_out: u64,
+    /// Data payload bytes charged to bandwidth token buckets of live
+    /// sessions (both directions; only capped sessions have a bucket).
+    pub bandwidth_charged_bytes: u64,
+}
+
+pub(crate) struct StatsInner {
+    pub(crate) bytes_in: AtomicU64,
+    pub(crate) bytes_out: AtomicU64,
+}
+
+/// Validate an operator-chosen fixed slug: a single lowercase DNS label,
+/// never a reserved name. Random slugs use the stricter 16-char Crockford
+/// form from `tunnello-proto`; fixed slugs are operator vanity names, so a
+/// label rule applies, but reserved names are still refused (SEC-09).
+pub fn validate_fixed_slug(slug: &str) -> Result<(), BrokerError> {
+    if is_reserved_slug(slug) {
+        return Err(BrokerError::SlugUnavailable(format!(
+            "slug {slug:?} is reserved"
+        )));
+    }
+    let ok = (3..=63).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !slug.starts_with('-')
+        && !slug.ends_with('-');
+    if !ok {
+        return Err(BrokerError::SlugUnavailable(format!(
+            "slug {slug:?} is not a valid lowercase DNS label"
+        )));
+    }
+    Ok(())
+}
+
+/// A released slug in its freeze period (SEC-10): only the token that last
+/// held it (identified by token hash, never the raw token) may reclaim it
+/// before `frozen_until_unix`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenSlug {
+    pub slug: String,
+    pub token_hash: String,
+    pub frozen_until_unix: i64,
+}
+
+struct SlugOwner {
+    /// Session-owner id of the live session holding the slug.
+    session_owner: u64,
+    /// Hash of the token that owns the slug (freeze identity).
+    token_hash: String,
+}
+
+/// Atomic slug registry: one owner per slug at a time, plus a freeze table
+/// for released slugs. Random allocation retries on collision (including
+/// collision with a frozen slug) with a bounded number of attempts. All
+/// operations take the registry lock at the call site, so claim/release is
+/// atomic with respect to other sessions.
+pub struct SlugRegistry {
+    owners: HashMap<String, SlugOwner>,
+    frozen: HashMap<String, FrozenSlug>,
+    freeze: Duration,
+}
+
+impl Default for SlugRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlugRegistry {
+    pub fn new() -> Self {
+        Self::with_freeze(DEFAULT_SLUG_FREEZE)
+    }
+
+    pub fn with_freeze(freeze: Duration) -> Self {
+        Self {
+            owners: HashMap::new(),
+            frozen: HashMap::new(),
+            freeze,
+        }
+    }
+
+    pub fn freeze(&self) -> Duration {
+        self.freeze
+    }
+
+    /// Number of slugs with a live owner.
+    pub fn len(&self) -> usize {
+        self.owners.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.owners.is_empty()
+    }
+
+    pub fn contains(&self, slug: &str) -> bool {
+        self.owners.contains_key(slug)
+    }
+
+    fn prune_frozen(&mut self, now_unix: i64) {
+        self.frozen.retain(|_, f| f.frozen_until_unix > now_unix);
+    }
+
+    /// If `slug` is frozen against `token_hash` at `now_unix`, the unix
+    /// time the freeze ends. The token that last held the slug is never
+    /// frozen against itself.
+    pub fn frozen_until_for(&self, slug: &str, token_hash: &str, now_unix: i64) -> Option<i64> {
+        self.frozen.get(slug).and_then(|f| {
+            if f.frozen_until_unix > now_unix && f.token_hash != token_hash {
+                Some(f.frozen_until_unix)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Snapshot of unexpired freeze entries, for persistence.
+    pub fn frozen_entries(&mut self, now_unix: i64) -> Vec<FrozenSlug> {
+        self.prune_frozen(now_unix);
+        let mut entries: Vec<FrozenSlug> = self.frozen.values().cloned().collect();
+        entries.sort_by(|a, b| a.slug.cmp(&b.slug));
+        entries
+    }
+
+    /// Load persisted freeze entries (expired ones are dropped).
+    pub fn load_frozen(&mut self, entries: Vec<FrozenSlug>, now_unix: i64) {
+        for entry in entries {
+            if entry.frozen_until_unix > now_unix {
+                self.frozen.insert(entry.slug.clone(), entry);
+            }
+        }
+    }
+
+    pub fn claim_fixed(
+        &mut self,
+        slug: &str,
+        session_owner: u64,
+        token_hash: &str,
+    ) -> Result<(), BrokerError> {
+        self.claim_fixed_at(slug, session_owner, token_hash, now_unix_secs())
+    }
+
+    pub fn claim_fixed_at(
+        &mut self,
+        slug: &str,
+        session_owner: u64,
+        token_hash: &str,
+        now_unix: i64,
+    ) -> Result<(), BrokerError> {
+        validate_fixed_slug(slug)?;
+        self.prune_frozen(now_unix);
+        if self.owners.contains_key(slug) {
+            return Err(BrokerError::SlugUnavailable(format!(
+                "slug {slug:?} is already in use"
+            )));
+        }
+        if let Some(until) = self.frozen_until_for(slug, token_hash, now_unix) {
+            return Err(BrokerError::SlugUnavailable(format!(
+                "slug {slug:?} is frozen until unix {until} after release (SEC-10)"
+            )));
+        }
+        self.frozen.remove(slug);
+        self.owners.insert(
+            slug.to_string(),
+            SlugOwner {
+                session_owner,
+                token_hash: token_hash.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Claim a random slug, drawing candidates from `gen` and retrying on
+    /// collision / frozen / invalid / reserved candidates. Bounded at 32
+    /// attempts.
+    pub fn claim_random_with(
+        &mut self,
+        session_owner: u64,
+        token_hash: &str,
+        gen: impl FnMut() -> String,
+    ) -> Result<String, BrokerError> {
+        self.claim_random_with_at(session_owner, token_hash, now_unix_secs(), gen)
+    }
+
+    pub fn claim_random_with_at(
+        &mut self,
+        session_owner: u64,
+        token_hash: &str,
+        now_unix: i64,
+        mut gen: impl FnMut() -> String,
+    ) -> Result<String, BrokerError> {
+        self.prune_frozen(now_unix);
+        for _ in 0..32 {
+            let candidate = gen();
+            if !is_valid_slug(&candidate) || is_reserved_slug(&candidate) {
+                continue;
+            }
+            if self.owners.contains_key(&candidate) {
+                continue;
+            }
+            if self
+                .frozen_until_for(&candidate, token_hash, now_unix)
+                .is_some()
+            {
+                continue;
+            }
+            self.frozen.remove(&candidate);
+            self.owners.insert(
+                candidate.clone(),
+                SlugOwner {
+                    session_owner,
+                    token_hash: token_hash.to_string(),
+                },
+            );
+            return Ok(candidate);
+        }
+        Err(BrokerError::SlugUnavailable(
+            "could not allocate a unique slug after 32 attempts".to_string(),
+        ))
+    }
+
+    pub fn claim_random(
+        &mut self,
+        session_owner: u64,
+        token_hash: &str,
+    ) -> Result<String, BrokerError> {
+        self.claim_random_with(session_owner, token_hash, generate_slug)
+    }
+
+    /// Release a slug held by `session_owner`: it enters the freeze table
+    /// (unless the freeze is disabled) so a different token cannot claim it
+    /// until the freeze expires. Release by a non-owner does nothing.
+    pub fn release(&mut self, slug: &str, session_owner: u64) {
+        self.release_at(slug, session_owner, now_unix_secs());
+    }
+
+    pub fn release_at(&mut self, slug: &str, session_owner: u64, now_unix: i64) {
+        let is_owner = self
+            .owners
+            .get(slug)
+            .map(|o| o.session_owner == session_owner)
+            .unwrap_or(false);
+        if !is_owner {
+            return;
+        }
+        if let Some(owner) = self.owners.remove(slug) {
+            if !self.freeze.is_zero() {
+                let until = now_unix.saturating_add(self.freeze.as_secs() as i64);
+                self.frozen.insert(
+                    slug.to_string(),
+                    FrozenSlug {
+                        slug: slug.to_string(),
+                        token_hash: owner.token_hash,
+                        frozen_until_unix: until,
+                    },
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token store (JSON file, hashes only, mode 600)
+// ---------------------------------------------------------------------------
+
+/// Load a token store file. A missing file is an error here; callers that
+/// create a fresh store use [`load_token_store_or_empty`].
+pub fn load_token_store(path: &Path) -> Result<Vec<TokenRecord>, BrokerError> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| BrokerError::Store(format!("cannot read {}: {e}", path.display())))?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw)
+        .map_err(|e| BrokerError::Store(format!("invalid token store {}: {e}", path.display())))
+}
+
+pub fn load_token_store_or_empty(path: &Path) -> Result<Vec<TokenRecord>, BrokerError> {
+    if path.exists() {
+        load_token_store(path)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Write `contents` to `path` atomically (temp file + rename), mode 600 on
+/// Unix. The temp name is unique per call (pid + counter): concurrent saves
+/// from several session tasks in one process must never share a temp path,
+/// or one save truncates/renames another's temp file and the freeze (or
+/// token store) is lost or left as corrupt JSON.
+fn atomic_write_600(path: &Path, contents: &[u8], fallback_name: &str) -> Result<(), BrokerError> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| fallback_name.to_string()),
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_tmp = || -> Result<(), BrokerError> {
+        let mut file = fs::File::create(&tmp)
+            .map_err(|e| BrokerError::Store(format!("cannot create {}: {e}", tmp.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(contents)
+            .and_then(|_| file.write_all(b"\n"))
+            .map_err(|e| BrokerError::Store(format!("cannot write {}: {e}", tmp.display())))
+    };
+    if let Err(e) = write_tmp() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        BrokerError::Store(format!("cannot replace {}: {e}", path.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Persist the store atomically (temp file + rename) with mode 600 on Unix.
+/// The file contains hashes, scopes, slugs and limits — never a raw token.
+pub fn save_token_store(path: &Path, records: &[TokenRecord]) -> Result<(), BrokerError> {
+    let json = serde_json::to_string_pretty(records)
+        .map_err(|e| BrokerError::Store(format!("cannot serialise token store: {e}")))?;
+    atomic_write_600(path, json.as_bytes(), "tokens")
+}
+
+/// Freeze-file path the CLI uses next to a token store:
+/// `<store>.slug-freeze.json`.
+pub fn slug_freeze_path_for_store(store: &Path) -> PathBuf {
+    let mut name = store
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tokens".to_string());
+    name.push_str(".slug-freeze.json");
+    store.with_file_name(name)
+}
+
+/// Load persisted frozen slugs. A missing file means "no freezes yet"; a
+/// corrupt file is an error (fail-closed: never silently drop freezes).
+pub fn load_slug_freeze_file(path: &Path) -> Result<Vec<FrozenSlug>, BrokerError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| BrokerError::Store(format!("cannot read {}: {e}", path.display())))?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).map_err(|e| {
+        BrokerError::Store(format!("invalid slug freeze file {}: {e}", path.display()))
+    })
+}
+
+/// Persist frozen slugs atomically (temp file + rename), mode 600 on Unix.
+/// Entries are pruned of expired freezes by the caller / on load.
+pub fn save_slug_freeze_file(path: &Path, entries: &[FrozenSlug]) -> Result<(), BrokerError> {
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|e| BrokerError::Store(format!("cannot serialise slug freeze file: {e}")))?;
+    atomic_write_600(path, json.as_bytes(), "slug-freeze")
+}
+
+/// Freeze `slug` for `token_hash` in a freeze-entry list (CLI revoke path):
+/// replaces any existing entry for the slug, prunes expired entries.
+pub fn upsert_frozen_slug(
+    entries: &mut Vec<FrozenSlug>,
+    slug: &str,
+    token_hash: &str,
+    frozen_until_unix: i64,
+    now_unix: i64,
+) {
+    entries.retain(|f| f.slug != slug && f.frozen_until_unix > now_unix);
+    if frozen_until_unix > now_unix {
+        entries.push(FrozenSlug {
+            slug: slug.to_string(),
+            token_hash: token_hash.to_string(),
+            frozen_until_unix,
+        });
+    }
+}
+
+/// `expires_at` for a token created at `now_unix` with the given TTL.
+/// Rejects a zero TTL and absurd TTLs instead of overflowing.
+pub fn expires_at_from_ttl(now_unix: i64, ttl: Duration) -> Result<i64, BrokerError> {
+    if ttl.is_zero() {
+        return Err(BrokerError::Config(
+            "token TTL must be > 0 (omit --ttl for a token without expiry)".to_string(),
+        ));
+    }
+    if ttl > MAX_SLUG_FREEZE {
+        return Err(BrokerError::Config(format!(
+            "token TTL exceeds maximum {} days",
+            MAX_SLUG_FREEZE.as_secs() / 86_400
+        )));
+    }
+    now_unix
+        .checked_add(ttl.as_secs() as i64)
+        .ok_or_else(|| BrokerError::Config("token expiry overflow".to_string()))
+}
+
+/// Create a fresh token record plus the raw token. The raw token is shown to
+/// the operator exactly once (by the CLI) and never stored.
+pub fn create_token_record(
+    slug: Option<String>,
+    scopes: Vec<TunnelKind>,
+) -> Result<(TokenRecord, Token), BrokerError> {
+    create_token_record_with_expiry(slug, scopes, None)
+}
+
+/// Like [`create_token_record`], with an explicit `expires_at` (unix
+/// seconds). An expiry in the past is accepted here and refused at
+/// authentication time (fail-closed), so tests and operators see one
+/// consistent enforcement point.
+pub fn create_token_record_with_expiry(
+    slug: Option<String>,
+    scopes: Vec<TunnelKind>,
+    expires_at: Option<i64>,
+) -> Result<(TokenRecord, Token), BrokerError> {
+    if let Some(slug) = &slug {
+        validate_fixed_slug(slug)?;
+    }
+    if scopes.is_empty() {
+        return Err(BrokerError::Config(
+            "token scope must include at least one of http,tcp".to_string(),
+        ));
+    }
+    let token = generate_token();
+    let record = TokenRecord {
+        id: format!("tok-{}", generate_slug()),
+        token_hash: hash_token(&token),
+        slug,
+        scopes,
+        limits: Limits {
+            max_streams: 1024,
+            ..narrow_limits()
+        },
+        expires_at,
+    };
+    Ok((record, token))
+}
+
+// ---------------------------------------------------------------------------
+// Broker state / handle
+// ---------------------------------------------------------------------------
+
+struct BrokerState {
+    base_domain: String,
+    tcp_bind_ip: IpAddr,
+    limits: Limits,
+    ping_interval: Duration,
+    pong_deadline: Duration,
+    handshake_timeout: Duration,
+    tokens: RwLock<Vec<TokenRecord>>,
+    registry: Mutex<SlugRegistry>,
+    slug_freeze_file: Option<PathBuf>,
+    /// Serialises freeze snapshot + save so concurrent claim/release
+    /// persists cannot land out of order and resurrect a stale table
+    /// (e.g. a claim's empty snapshot overwriting a release's freeze).
+    slug_freeze_persist_lock: Mutex<()>,
+    sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
+    /// Live WebSocket connection tasks, so shutdown can drain them: a
+    /// session's slug is only released into the freeze table (and
+    /// persisted) when its connection task runs cleanup, so shutdown
+    /// returning before that loses the freeze across a restart (SEC-10).
+    conn_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Set when shutdown begins: no new slug claims after this point.
+    shutting_down: AtomicBool,
+    /// Broker shutdown signal, cloned per connection so a connection
+    /// still in its handshake/Hello phase aborts promptly on shutdown
+    /// instead of holding the drain until the handshake timeout.
+    shutdown_rx: watch::Receiver<bool>,
+    session_semaphore: Arc<Semaphore>,
+    public_semaphore: Arc<Semaphore>,
+    stats: Arc<StatsInner>,
+    next_owner: AtomicU64,
+    auth_failures: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl BrokerState {
+    fn session_count(&self) -> usize {
+        self.sessions.lock().unwrap().len()
+    }
+
+    fn record_auth_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let mut map = self.auth_failures.lock().unwrap();
+        let entry = map.entry(ip).or_default();
+        while let Some(front) = entry.front() {
+            if now.duration_since(*front) > Duration::from_secs(60) {
+                entry.pop_front();
+            } else {
+                break;
+            }
+        }
+        entry.push_back(now);
+        // Bound memory: drop stale IPs opportunistically.
+        if map.len() > 4096 {
+            map.retain(|_, v| {
+                v.back()
+                    .map(|t| now.duration_since(*t) <= Duration::from_secs(60))
+                    .unwrap_or(false)
+            });
+        }
+    }
+
+    fn auth_rate_limited(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut map = self.auth_failures.lock().unwrap();
+        let Some(entry) = map.get_mut(&ip) else {
+            return false;
+        };
+        while let Some(front) = entry.front() {
+            if now.duration_since(*front) > Duration::from_secs(60) {
+                entry.pop_front();
+            } else {
+                break;
+            }
+        }
+        entry.len() >= 30
+    }
+
+    /// Constant-time lookup: every record is checked with
+    /// `verify_token_hash`, without early exit on a match. An expired
+    /// token matches nothing (fail-closed, SEC-03): the caller answers the
+    /// same uniform 401 as for a wrong token, so expiry does not leak
+    /// whether a token ever existed.
+    fn authenticate(&self, presented: &Token) -> Option<TokenRecord> {
+        let now = now_unix_secs();
+        let tokens = self.tokens.read().unwrap();
+        let mut matched: Option<TokenRecord> = None;
+        for record in tokens.iter() {
+            if verify_token_hash(presented, &record.token_hash) && !record.is_expired_at(now) {
+                matched = Some(record.clone());
+            }
+        }
+        matched
+    }
+
+    /// Persist the freeze table if a freeze file is configured. Best
+    /// effort with a loud log: the in-memory freeze still applies for this
+    /// broker's lifetime if the write fails. Snapshot and save hold the
+    /// persist lock together, so saves land in snapshot order.
+    fn persist_slug_freeze(&self) {
+        let Some(path) = &self.slug_freeze_file else {
+            return;
+        };
+        let _guard = self.slug_freeze_persist_lock.lock().unwrap();
+        let entries = self
+            .registry
+            .lock()
+            .unwrap()
+            .frozen_entries(now_unix_secs());
+        if let Err(e) = save_slug_freeze_file(path, &entries) {
+            eprintln!("tunnello-broker: WARNING cannot persist slug freeze file: {e}");
+        }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+}
+
+pub struct BrokerHandle {
+    ws_addr: SocketAddr,
+    http_addr: SocketAddr,
+    state: Arc<BrokerState>,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    shut_down: AtomicBool,
+}
+
+impl BrokerHandle {
+    pub fn ws_addr(&self) -> SocketAddr {
+        self.ws_addr
+    }
+
+    pub fn http_addr(&self) -> SocketAddr {
+        self.http_addr
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.state.session_count()
+    }
+
+    pub fn stats(&self) -> BrokerStats {
+        let (sessions, streams, bandwidth_charged_bytes) = {
+            let map = self.state.sessions.lock().unwrap();
+            (
+                map.len(),
+                map.values().map(|s| s.stream_count()).sum::<usize>(),
+                map.values().map(|s| s.bucket_charged_bytes()).sum::<u64>(),
+            )
+        };
+        BrokerStats {
+            sessions,
+            streams,
+            bandwidth_charged_bytes,
+            bytes_in: self.state.stats.bytes_in.load(Ordering::Relaxed),
+            bytes_out: self.state.stats.bytes_out.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Revoke a token by id or full hash: the record is removed (future
+    /// upgrades fail with 401) and any live session using it is closed
+    /// immediately. Returns true if a record or a live session matched.
+    pub fn revoke_token(&self, id_or_hash: &str) -> bool {
+        let removed = {
+            let mut tokens = self.state.tokens.write().unwrap();
+            let before = tokens.len();
+            tokens.retain(|r| r.id != id_or_hash && r.token_hash != id_or_hash);
+            tokens.len() != before
+        };
+        let mut closed = false;
+        {
+            let sessions = self.state.sessions.lock().unwrap();
+            for session in sessions.values() {
+                if session.token_id == id_or_hash || session.token_hash == id_or_hash {
+                    session.request_close();
+                    closed = true;
+                }
+            }
+        }
+        removed || closed
+    }
+
+    /// Replace the token set (e.g. after the operator edited the store file
+    /// with the CLI). Sessions whose token disappeared **or is now expired**
+    /// are closed immediately, so `token revoke` against a running broker
+    /// takes effect on the next reload, not at some cache expiry (SEC-04).
+    pub fn replace_tokens(&self, records: Vec<TokenRecord>) {
+        let now = now_unix_secs();
+        let removed_ids: Vec<String> = {
+            let mut tokens = self.state.tokens.write().unwrap();
+            let removed: Vec<String> = tokens
+                .iter()
+                .filter(|old| {
+                    !records.iter().any(|new| {
+                        new.id == old.id
+                            && new.token_hash == old.token_hash
+                            && !new.is_expired_at(now)
+                    })
+                })
+                .map(|old| old.id.clone())
+                .collect();
+            *tokens = records;
+            removed
+        };
+        if !removed_ids.is_empty() {
+            let sessions = self.state.sessions.lock().unwrap();
+            for session in sessions.values() {
+                if removed_ids.contains(&session.token_id) {
+                    session.request_close();
+                }
+            }
+        }
+    }
+
+    /// Stop listeners, close all sessions and drain their connection
+    /// tasks. Idempotent.
+    ///
+    /// Shutdown does not return until every connection task has run its
+    /// cleanup — releasing its slug into the freeze table and persisting
+    /// it — so a broker restarted immediately afterwards still refuses a
+    /// different token for a just-released slug (SEC-10). Returning early
+    /// raced that cleanup: the freeze file already existed (created empty
+    /// at claim time) while the freeze entry itself was not yet on disk.
+    pub async fn shutdown(&self) {
+        if self.shut_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // No new slug claims from here on; connections still handshaking
+        // abort, live sessions are closed below.
+        self.state.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+        let close_sessions = |state: &BrokerState| {
+            let sessions = state.sessions.lock().unwrap();
+            for session in sessions.values() {
+                session.request_close();
+            }
+        };
+        close_sessions(&self.state);
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut guard = self.tasks.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = timeout(Duration::from_secs(2), task).await;
+        }
+        // Accept loops are dead, so no new connection tasks can spawn.
+        // Close again for any session that registered while the loops
+        // were stopping (a session registering after this sweep sees
+        // `shutting_down` and closes itself), then drain every
+        // connection task. Each is bounded: handshake/Hello abort on the
+        // shutdown signal, the session loop breaks on request_close, and
+        // the writer flush is time-boxed in the connection handler.
+        close_sessions(&self.state);
+        let conn_tasks: Vec<JoinHandle<()>> = {
+            let mut guard = self.state.conn_tasks.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for task in conn_tasks {
+            let _ = task.await;
+        }
+        // Final persist: the freeze file now reflects the registry even
+        // if a session's own cleanup persist was the one that failed
+        // transiently. After this returns, a restart reads the freeze.
+        self.state.persist_slug_freeze();
+    }
+}
+
+fn effective_limits(config: &Limits, token: &Limits) -> Limits {
+    fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        }
+    }
+    let bandwidth_bps = min_opt(config.bandwidth_bps, token.bandwidth_bps);
+    let mut initial_window = config.initial_window.min(token.initial_window);
+    if let Some(bps) = bandwidth_bps {
+        // Bound the un-metered initial burst: with a cap set, the credit
+        // window shrinks to the bucket burst (advertised in HelloAck, so
+        // the client enforces the same window on its side).
+        initial_window = initial_window.min(bandwidth::burst_bytes(bps) as u32);
+    }
+    Limits {
+        max_streams: config.max_streams.min(token.max_streams),
+        max_tunnels: config.max_tunnels.min(token.max_tunnels),
+        bandwidth_bps,
+        monthly_bytes: min_opt(config.monthly_bytes, token.monthly_bytes),
+        initial_window,
+    }
+}
+
+fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
+    config
+        .limits
+        .validate()
+        .map_err(|e| BrokerError::Config(e.to_string()))?;
+    if config.max_sessions == 0 {
+        return Err(BrokerError::Config(
+            "max_sessions must be >= 1 (fail-closed, 0 is not unlimited)".to_string(),
+        ));
+    }
+    if config.slug_freeze > MAX_SLUG_FREEZE {
+        return Err(BrokerError::Config(format!(
+            "slug_freeze exceeds maximum {} days",
+            MAX_SLUG_FREEZE.as_secs() / 86_400
+        )));
+    }
+    if config.ping_interval.is_zero()
+        || config.pong_deadline.is_zero()
+        || config.handshake_timeout.is_zero()
+    {
+        return Err(BrokerError::Config(
+            "ping_interval, pong_deadline and handshake_timeout must be > 0".to_string(),
+        ));
+    }
+    let base_domain = config
+        .base_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if base_domain.is_empty()
+        || !base_domain
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        || base_domain.starts_with(['-', '.'])
+        || base_domain.ends_with(['-', '.'])
+        || base_domain.contains("..")
+    {
+        return Err(BrokerError::Config(format!(
+            "invalid base_domain {:?}",
+            config.base_domain
+        )));
+    }
+    if config.tls.is_none() && !config.ws_bind.ip().is_loopback() && !config.allow_plain_dev {
+        return Err(BrokerError::Config(
+            "refusing plain WebSocket on a non-loopback bind without TLS; \
+             configure TLS or set allow_plain_dev explicitly for development"
+                .to_string(),
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut hashes = std::collections::HashSet::new();
+    for record in &config.tokens {
+        if record.id.is_empty() || !ids.insert(record.id.clone()) {
+            return Err(BrokerError::Config(format!(
+                "duplicate or empty token id {:?}",
+                record.id
+            )));
+        }
+        let hash_ok = record.token_hash.len() == 64
+            && record
+                .token_hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hash_ok || !hashes.insert(record.token_hash.clone()) {
+            return Err(BrokerError::Config(
+                "token_hash must be a unique 64-char lowercase SHA-256 hex string".to_string(),
+            ));
+        }
+        record
+            .limits
+            .validate()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        if let Some(slug) = &record.slug {
+            // Reserved/invalid fixed slugs are refused at Hello time with a
+            // clear slug_unavailable error, so a single bad record does not
+            // prevent the broker (and other tenants) from starting.
+            let _ = slug;
+        }
+    }
+    Ok(base_domain)
+}
+
+fn build_tls_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, BrokerError> {
+    let cert_file = fs::File::open(&tls.cert_pem).map_err(|e| {
+        BrokerError::Tls(format!("cannot open cert {}: {e}", tls.cert_pem.display()))
+    })?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader)
+            .collect::<Result<_, _>>()
+            .map_err(|e| BrokerError::Tls(format!("cannot parse cert PEM: {e}")))?;
+    if certs.is_empty() {
+        return Err(BrokerError::Tls("no certificates in cert PEM".to_string()));
+    }
+    let key_file = fs::File::open(&tls.key_pem)
+        .map_err(|e| BrokerError::Tls(format!("cannot open key {}: {e}", tls.key_pem.display())))?;
+    let mut key_reader = BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| BrokerError::Tls(format!("cannot parse key PEM: {e}")))?
+        .ok_or_else(|| BrokerError::Tls("no private key in key PEM".to_string()))?;
+    // One explicit crypto provider: ring, as pinned in the workspace
+    // dependencies (SEC-23). Upstream deprecates ring for lacking
+    // post-quantum groups; switching providers is a workspace decision.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| BrokerError::Tls(format!("tls protocol versions: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| BrokerError::Tls(format!("tls cert/key mismatch: {e}")))?;
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+/// Start the broker: WebSocket listener (tunnel clients) + HTTP reverse-proxy
+/// listener (public visitors). Per-session TCP listeners are created when a
+/// session is granted a TCP tunnel.
+pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerError> {
+    let base_domain = validate_config(&config)?;
+    if config.tls.is_none() && !config.ws_bind.ip().is_loopback() && config.allow_plain_dev {
+        eprintln!(
+            "tunnello-broker: WARNING plain WebSocket on non-loopback bind {} (allow_plain_dev); \
+             tokens and tunnel traffic are NOT encrypted",
+            config.ws_bind
+        );
+    }
+    let tls_acceptor = match &config.tls {
+        Some(tls) => Some(build_tls_acceptor(tls)?),
+        None => None,
+    };
+    let ws_listener = TcpListener::bind(config.ws_bind).await?;
+    let http_listener = TcpListener::bind(config.http_bind).await?;
+    let ws_addr = ws_listener.local_addr()?;
+    let http_addr = http_listener.local_addr()?;
+
+    // Load persisted slug freezes before accepting sessions; a corrupt
+    // freeze file refuses startup rather than silently dropping freezes.
+    let mut registry = SlugRegistry::with_freeze(config.slug_freeze);
+    if let Some(path) = &config.slug_freeze_file {
+        let entries = load_slug_freeze_file(path)?;
+        registry.load_frozen(entries, now_unix_secs());
+    }
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = Arc::new(BrokerState {
+        base_domain,
+        tcp_bind_ip: config.tcp_bind_ip,
+        limits: config.limits,
+        ping_interval: config.ping_interval,
+        pong_deadline: config.pong_deadline,
+        handshake_timeout: config.handshake_timeout,
+        tokens: RwLock::new(config.tokens),
+        registry: Mutex::new(registry),
+        slug_freeze_file: config.slug_freeze_file.clone(),
+        slug_freeze_persist_lock: Mutex::new(()),
+        sessions: Mutex::new(HashMap::new()),
+        conn_tasks: Mutex::new(Vec::new()),
+        shutting_down: AtomicBool::new(false),
+        shutdown_rx: shutdown_rx.clone(),
+        session_semaphore: Arc::new(Semaphore::new(config.max_sessions)),
+        public_semaphore: Arc::new(Semaphore::new(4096)),
+        stats: Arc::new(StatsInner {
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+        }),
+        next_owner: AtomicU64::new(1),
+        auth_failures: Mutex::new(HashMap::new()),
+    });
+    let ws_task = tokio::spawn(ws_accept_loop(
+        ws_listener,
+        state.clone(),
+        tls_acceptor,
+        shutdown_rx.clone(),
+    ));
+    let http_task = tokio::spawn(http_accept_loop(http_listener, state.clone(), shutdown_rx));
+
+    Ok(BrokerHandle {
+        ws_addr,
+        http_addr,
+        state,
+        shutdown_tx,
+        tasks: Mutex::new(vec![ws_task, http_task]),
+        shut_down: AtomicBool::new(false),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket listener (tunnel clients)
+// ---------------------------------------------------------------------------
+
+async fn ws_accept_loop(
+    listener: TcpListener,
+    state: Arc<BrokerState>,
+    tls_acceptor: Option<TlsAcceptor>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.changed() => break,
+            a = listener.accept() => a,
+        };
+        let (stream, peer) = match accepted {
+            Ok(v) => v,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        // Fail-closed session cap: no permit, no upgrade (SEC-19).
+        let permit = match state.session_semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                tokio::spawn(async move {
+                    let mut stream = stream;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+                continue;
+            }
+        };
+        let conn_state = state.clone();
+        let tls_acceptor = tls_acceptor.clone();
+        let task = tokio::spawn(async move {
+            match tls_acceptor {
+                Some(acceptor) => {
+                    // Abort a stalled TLS handshake on shutdown so the
+                    // shutdown drain is not held for the full timeout.
+                    let mut shutdown_rx = conn_state.shutdown_rx.clone();
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    let tls_stream = tokio::select! {
+                        _ = shutdown_rx.changed() => return,
+                        r = timeout(conn_state.handshake_timeout, acceptor.accept(stream)) => r,
+                    };
+                    if let Ok(Ok(s)) = tls_stream {
+                        handle_ws_conn(s, peer, permit, conn_state).await;
+                    }
+                }
+                None => handle_ws_conn(stream, peer, permit, conn_state).await,
+            }
+        });
+        // Track the connection task so shutdown can drain it (slug
+        // release + freeze persist happen in its cleanup). Finished
+        // handles are pruned here so the list stays bounded by live
+        // connections plus those finished since the last accept.
+        let mut conn_tasks = state.conn_tasks.lock().unwrap();
+        conn_tasks.retain(|t| !t.is_finished());
+        conn_tasks.push(task);
+    }
+}
+
+fn http_error_response(status: StatusCode, body: &str) -> ErrorResponse {
+    Response::builder()
+        .status(status)
+        .header("Connection", "close")
+        .body(Some(body.to_string()))
+        .expect("static error response builds")
+}
+
+async fn handle_ws_conn<S>(
+    stream: S,
+    peer: SocketAddr,
+    _permit: OwnedSemaphorePermit,
+    state: Arc<BrokerState>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if state.is_shutting_down() {
+        return;
+    }
+    // --- Auth at upgrade: Authorization: Bearer <token> ---------------------
+    let auth_slot: Arc<Mutex<Option<TokenRecord>>> = Arc::new(Mutex::new(None));
+    let callback_state = state.clone();
+    let callback_slot = auth_slot.clone();
+    let peer_ip = peer.ip();
+    let callback = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        if callback_state.auth_rate_limited(peer_ip) {
+            return Err(http_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many authentication failures",
+            ));
+        }
+        let presented = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(|raw| parse_token(raw.trim()).ok());
+        let Some(presented) = presented else {
+            callback_state.record_auth_failure(peer_ip);
+            return Err(http_error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+            ));
+        };
+        match callback_state.authenticate(&presented) {
+            None => {
+                callback_state.record_auth_failure(peer_ip);
+                Err(http_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                ))
+            }
+            Some(record) if record.scopes.is_empty() => Err(http_error_response(
+                StatusCode::FORBIDDEN,
+                "token has no tunnel scope",
+            )),
+            Some(record) => {
+                *callback_slot.lock().unwrap() = Some(record);
+                Ok(resp)
+            }
+        }
+    };
+
+    let mut ws_config = WebSocketConfig::default();
+    ws_config.max_message_size = Some(HEADER_LEN + MAX_FRAME_PAYLOAD);
+    ws_config.max_frame_size = Some(HEADER_LEN + MAX_FRAME_PAYLOAD);
+    let mut broker_shutdown_rx = state.shutdown_rx.clone();
+    if *broker_shutdown_rx.borrow() {
+        return;
+    }
+    let ws = tokio::select! {
+        // Shutdown drain must not wait out the handshake timeout for a
+        // connection that has not claimed anything yet.
+        _ = broker_shutdown_rx.changed() => return,
+        r = timeout(
+            state.handshake_timeout,
+            tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
+        ) => r,
+    };
+    let ws = match ws {
+        Ok(Ok(ws)) => ws,
+        _ => return,
+    };
+    let Some(record) = auth_slot.lock().unwrap().take() else {
+        return;
+    };
+
+    let (mut ws_write, mut ws_read) = ws.split();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Outbound>(OUTBOUND_QUEUE);
+    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+    let (force_close_tx, mut force_close_rx) = watch::channel(false);
+
+    // Writer task: drains the bounded outbound queue in order. A forced
+    // close (revoke/shutdown) preempts queued frames so revocation lands
+    // within the 1s contract even if the client stopped reading.
+    let writer = tokio::spawn(async move {
+        loop {
+            if *force_close_rx.borrow() {
+                let _ = timeout(
+                    Duration::from_millis(500),
+                    ws_write.send(Message::Close(None)),
+                )
+                .await;
+                break;
+            }
+            let item = tokio::select! {
+                biased;
+                _ = force_close_rx.changed() => {
+                    let _ = timeout(Duration::from_millis(500), ws_write.send(Message::Close(None))).await;
+                    break;
+                }
+                item = outbound_rx.recv() => item,
+            };
+            let Some(item) = item else { break };
+            let message = match item {
+                Outbound::Frame(frame) => match frame.encode() {
+                    Ok(bytes) => Message::Binary(bytes.into()),
+                    Err(_) => continue,
+                },
+                Outbound::WsPong(payload) => Message::Pong(payload.into()),
+                Outbound::CloseAfterFlush => {
+                    let _ =
+                        timeout(Duration::from_secs(2), ws_write.send(Message::Close(None))).await;
+                    break;
+                }
+            };
+            let sent = tokio::select! {
+                biased;
+                _ = force_close_rx.changed() => {
+                    let _ = timeout(Duration::from_millis(500), ws_write.send(Message::Close(None))).await;
+                    break;
+                }
+                r = ws_write.send(message) => r,
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        let _ = ws_write.close().await;
+    });
+
+    // --- Hello handshake -----------------------------------------------------
+    let hello = tokio::select! {
+        _ = broker_shutdown_rx.changed() => None,
+        h = read_hello(&mut ws_read, &outbound_tx, state.handshake_timeout) => h,
+    };
+    let hello = match hello {
+        Some(h) => h,
+        None => {
+            let _ = outbound_tx.try_send(Outbound::CloseAfterFlush);
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+    };
+
+    let limits = effective_limits(&state.limits, &record.limits);
+    let reject = |code: &str, message: &str| {
+        if let Ok(frame) = Frame::json(
+            Opcode::Error,
+            0,
+            &tunnello_proto::ErrorPayload {
+                code: code.to_string(),
+                message: message.to_string(),
+            },
+        ) {
+            let _ = outbound_tx.try_send(Outbound::Frame(frame));
+        }
+        let _ = outbound_tx.try_send(Outbound::CloseAfterFlush);
+    };
+
+    if !hello.versions.contains(&PROTOCOL_VERSION) {
+        reject("version_unsupported", "protocol version 2 required");
+        let _ = timeout(Duration::from_secs(2), writer).await;
+        return;
+    }
+    if hello.tunnels.is_empty() || hello.tunnels.len() as u32 > limits.max_tunnels {
+        reject("quota_exceeded", "tunnel count outside token limits");
+        let _ = timeout(Duration::from_secs(2), writer).await;
+        return;
+    }
+    let mut kinds: Vec<TunnelKind> = Vec::new();
+    for tunnel in &hello.tunnels {
+        if kinds.contains(&tunnel.kind) {
+            reject("protocol_error", "duplicate tunnel kind in Hello");
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+        if !record.scopes.contains(&tunnel.kind) {
+            reject("quota_exceeded", "tunnel kind not in token scope");
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+        kinds.push(tunnel.kind);
+    }
+    // Unknown capabilities are ignored by design (protocol docs section 5).
+
+    // No new claims once shutdown has begun: a slug claimed after the
+    // shutdown sweep would never be released into the freeze table
+    // before shutdown returns.
+    if state.is_shutting_down() {
+        reject("shutting_down", "broker is shutting down");
+        let _ = timeout(Duration::from_secs(2), writer).await;
+        return;
+    }
+
+    // --- Slug allocation (atomic) -------------------------------------------
+    let owner = state.next_owner.fetch_add(1, Ordering::SeqCst);
+    let slug = {
+        let mut registry = state.registry.lock().unwrap();
+        match &record.slug {
+            Some(fixed) => registry
+                .claim_fixed(fixed, owner, &record.token_hash)
+                .map(|_| fixed.clone()),
+            None => registry.claim_random(owner, &record.token_hash),
+        }
+    };
+    if slug.is_ok() {
+        // A claim may have consumed a freeze entry; keep the file in sync.
+        state.persist_slug_freeze();
+    }
+    let slug = match slug {
+        Ok(s) => s,
+        Err(e) => {
+            reject("slug_unavailable", &e.to_string());
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+    };
+
+    let session = Arc::new(SessionHandle::new(
+        slug.clone(),
+        format!("sess-{}", generate_slug()),
+        owner,
+        record.id.clone(),
+        record.token_hash.clone(),
+        kinds.clone(),
+        limits,
+        record.expires_at,
+        outbound_tx.clone(),
+        shutdown_tx,
+        force_close_tx,
+        state.stats.clone(),
+    ));
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.insert(slug.clone(), session.clone());
+    }
+    // Claimed just before shutdown began but registered after its close
+    // sweep: close ourselves so the session loop exits and cleanup
+    // releases + persists the freeze before shutdown returns. Either the
+    // sweep saw this session in the map, or this check sees the flag the
+    // sweep set before sweeping — there is no window between them.
+    if state.is_shutting_down() {
+        session.request_close();
+    }
+
+    // --- Per-session TCP listener -------------------------------------------
+    let mut tcp_port: Option<u16> = None;
+    if kinds.contains(&TunnelKind::Tcp) {
+        match TcpListener::bind((state.tcp_bind_ip, 0)).await {
+            Ok(listener) => {
+                tcp_port = listener.local_addr().ok().map(|a| a.port());
+                *session.tcp_port.lock().unwrap() = tcp_port;
+                tokio::spawn(tcp_accept_loop(listener, session.clone(), state.clone()));
+            }
+            Err(_) => {
+                cleanup_session(&state, &session);
+                reject("internal", "could not allocate a TCP port");
+                let _ = timeout(Duration::from_secs(2), writer).await;
+                return;
+            }
+        }
+    }
+
+    let hostname = format!("{slug}.{}", state.base_domain);
+    let ack = HelloAck {
+        version: PROTOCOL_VERSION,
+        session_id: session.session_id.clone(),
+        slug: slug.clone(),
+        hostname,
+        tcp_port,
+        limits,
+    };
+    let ack_frame = match Frame::json(Opcode::HelloAck, 0, &ack) {
+        Ok(f) => f,
+        Err(_) => {
+            cleanup_session(&state, &session);
+            let _ = outbound_tx.try_send(Outbound::CloseAfterFlush);
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+    };
+    if timeout(Duration::from_secs(10), session.send_frame_await(ack_frame))
+        .await
+        .map(|r| r.is_err())
+        .unwrap_or(true)
+    {
+        cleanup_session(&state, &session);
+        session.request_close();
+        let _ = timeout(Duration::from_secs(2), writer).await;
+        return;
+    }
+
+    eprintln!(
+        "tunnello-broker: session {} slug {} tunnels {:?} from {}",
+        session.session_id, slug, kinds, peer_ip
+    );
+
+    run_session(
+        session.clone(),
+        ws_read,
+        state.ping_interval,
+        state.pong_deadline,
+    )
+    .await;
+
+    cleanup_session(&state, &session);
+    // Let a queued Error/Close flush, but never hang on a dead client.
+    if timeout(Duration::from_secs(2), writer).await.is_err() {
+        session.request_close();
+    }
+}
+
+fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>) {
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        if sessions
+            .get(&session.slug)
+            .map(|s| Arc::ptr_eq(s, session))
+            .unwrap_or(false)
+        {
+            sessions.remove(&session.slug);
+        }
+    }
+    state
+        .registry
+        .lock()
+        .unwrap()
+        .release(&session.slug, session.owner);
+    // The released slug just entered the freeze table; persist it so the
+    // freeze survives a broker restart (SEC-10).
+    state.persist_slug_freeze();
+    session.signal_shutdown();
+    session.close_all_streams();
+}
+
+/// Read frames until the first `Hello`, with a deadline. WebSocket-level
+/// Ping is answered; anything else before Hello is a protocol error.
+async fn read_hello<S>(
+    ws_read: &mut S,
+    outbound_tx: &mpsc::Sender<Outbound>,
+    deadline: Duration,
+) -> Option<Hello>
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let read = async {
+        loop {
+            match ws_read.next().await {
+                Some(Ok(Message::Binary(data))) => {
+                    let frame = Frame::decode_exact(&data).ok()?;
+                    if frame.opcode != Opcode::Hello {
+                        return None;
+                    }
+                    return frame.parse_json::<Hello>().ok();
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    let _ = outbound_tx.try_send(Outbound::WsPong(payload.to_vec()));
+                }
+                _ => return None,
+            }
+        }
+    };
+    timeout(deadline, read).await.ok().flatten()
+}
+
+// ---------------------------------------------------------------------------
+// Public HTTP reverse proxy + TCP proxy
+// ---------------------------------------------------------------------------
+
+const MAX_HTTP_HEAD: usize = 64 * 1024;
+const HTTP_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn http_accept_loop(
+    listener: TcpListener,
+    state: Arc<BrokerState>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.changed() => break,
+            a = listener.accept() => a,
+        };
+        let (stream, peer) = match accepted {
+            Ok(v) => v,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let permit = match state.public_semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                tokio::spawn(async move {
+                    let mut stream = stream;
+                    let _ =
+                        write_http_error(&mut stream, 503, "Service Unavailable", "broker busy")
+                            .await;
+                });
+                continue;
+            }
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            handle_http_conn(stream, peer, state).await;
+        });
+    }
+}
+
+async fn tcp_accept_loop(
+    listener: TcpListener,
+    session: Arc<SessionHandle>,
+    state: Arc<BrokerState>,
+) {
+    let mut shutdown = session.shutdown_rx();
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.changed() => break,
+            a = listener.accept() => a,
+        };
+        let (stream, _peer) = match accepted {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        if session.is_shutdown() {
+            break;
+        }
+        let _ = stream.set_nodelay(true);
+        let permit = match state.public_semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let session = session.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            match session.open_stream(TunnelKind::Tcp).await {
+                Ok(conn) => relay(session, conn, stream, Vec::new()).await,
+                Err(_) => {
+                    let mut stream = stream;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+    }
+    // Listener dropped here: the public TCP port closes with the session.
+}
+
+async fn write_http_error(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}\n",
+        body.len() + 1
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+/// Extract the slug from a Host header value for `base_domain`.
+/// Returns None for the bare domain, foreign hosts, multi-label prefixes and
+/// malformed values — the caller answers 404 and never routes elsewhere.
+fn slug_from_host(host: &str, base_domain: &str) -> Option<String> {
+    let host = host.trim().to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    // Strip port (not IPv6 literals, which never carry a slug).
+    let host = match host.rsplit_once(':') {
+        Some((name, port)) if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            name
+        }
+        _ => host,
+    };
+    let suffix = format!(".{base_domain}");
+    let slug = host.strip_suffix(&suffix)?;
+    if slug.is_empty() || slug.contains('.') {
+        return None;
+    }
+    Some(slug.to_string())
+}
+
+struct ParsedHead {
+    host: String,
+    /// Head bytes with spoofed X-Forwarded-* removed and broker-set
+    /// X-Forwarded-For/Proto/Host inserted, ending with the blank line.
+    forwarded_head: Vec<u8>,
+    /// Body bytes that arrived together with the head.
+    rest: Vec<u8>,
+}
+
+fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<ParsedHead, u16> {
+    let head = &buf[..head_len];
+    let head_text = std::str::from_utf8(head).map_err(|_| 400u16)?;
+    let mut lines = head_text.split("\r\n");
+    let request_line = lines.next().ok_or(400u16)?;
+    let mut parts = request_line.split_whitespace();
+    let _method = parts.next().ok_or(400u16)?;
+    let _target = parts.next().ok_or(400u16)?;
+    let version = parts.next().ok_or(400u16)?;
+    if !version.starts_with("HTTP/") {
+        return Err(400);
+    }
+    let mut host: Option<String> = None;
+    let mut content_lengths: Vec<String> = Vec::new();
+    let mut has_transfer_encoding = false;
+    let mut kept_lines: Vec<&str> = vec![request_line];
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(400);
+        };
+        let name_lc = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match name_lc.as_str() {
+            "host" => {
+                if host.is_some() {
+                    return Err(400);
+                }
+                host = Some(value.to_string());
+                kept_lines.push(line);
+            }
+            "content-length" => {
+                content_lengths.push(value.to_string());
+                kept_lines.push(line);
+            }
+            "transfer-encoding" => {
+                has_transfer_encoding = true;
+                kept_lines.push(line);
+            }
+            // Visitor-supplied forwarding headers are never trusted: drop
+            // them and set our own below (SEC-21).
+            "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host" | "x-real-ip"
+            | "forwarded" => {}
+            _ => kept_lines.push(line),
+        }
+    }
+    // Request-smuggling guards: conflicting duplicate Content-Length, or
+    // Content-Length together with Transfer-Encoding, are refused.
+    if content_lengths.len() > 1 && content_lengths.iter().any(|v| v != &content_lengths[0]) {
+        return Err(400);
+    }
+    if has_transfer_encoding && !content_lengths.is_empty() {
+        return Err(400);
+    }
+    let host = host.ok_or(400u16)?;
+    let mut forwarded = String::new();
+    for line in kept_lines {
+        forwarded.push_str(line);
+        forwarded.push_str("\r\n");
+    }
+    forwarded.push_str(&format!("X-Forwarded-For: {}\r\n", peer.ip()));
+    forwarded.push_str("X-Forwarded-Proto: http\r\n");
+    forwarded.push_str(&format!("X-Forwarded-Host: {host}\r\n"));
+    forwarded.push_str("\r\n");
+    Ok(ParsedHead {
+        host,
+        forwarded_head: forwarded.into_bytes(),
+        rest: buf[head_len..].to_vec(),
+    })
+}
+
+async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<BrokerState>) {
+    // Read the head with a hard size cap and deadline (slowloris guard).
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let head_len = {
+        let read_head = async {
+            let mut chunk = [0u8; 8192];
+            loop {
+                if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                    return Ok::<usize, u16>(pos + 4);
+                }
+                if buf.len() > MAX_HTTP_HEAD {
+                    return Err(431);
+                }
+                match stream.read(&mut chunk).await {
+                    Ok(0) => return Err(400),
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => return Err(400),
+                }
+            }
+        };
+        match timeout(HTTP_HEAD_TIMEOUT, read_head).await {
+            Ok(Ok(len)) if len <= MAX_HTTP_HEAD => len,
+            Ok(Ok(_)) => {
+                let _ = write_http_error(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "request head too large",
+                )
+                .await;
+                return;
+            }
+            Ok(Err(431)) => {
+                let _ = write_http_error(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "request head too large",
+                )
+                .await;
+                return;
+            }
+            _ => {
+                let _ = write_http_error(&mut stream, 400, "Bad Request", "bad request head").await;
+                return;
+            }
+        }
+    };
+
+    let parsed = match parse_http_head(&buf, head_len, peer) {
+        Ok(p) => p,
+        Err(status) => {
+            let _ = write_http_error(&mut stream, status, "Bad Request", "bad request head").await;
+            return;
+        }
+    };
+
+    let Some(slug) = slug_from_host(&parsed.host, &state.base_domain) else {
+        let _ = write_http_error(
+            &mut stream,
+            404,
+            "Not Found",
+            "tunnello: no tunnel for this host",
+        )
+        .await;
+        return;
+    };
+    let session = {
+        let sessions = state.sessions.lock().unwrap();
+        sessions.get(&slug).cloned()
+    };
+    let Some(session) = session else {
+        let _ = write_http_error(
+            &mut stream,
+            404,
+            "Not Found",
+            "tunnello: no tunnel for this host",
+        )
+        .await;
+        return;
+    };
+    if !session.kinds.contains(&TunnelKind::Http) {
+        let _ = write_http_error(
+            &mut stream,
+            404,
+            "Not Found",
+            "tunnello: no http tunnel for this host",
+        )
+        .await;
+        return;
+    }
+
+    let conn = match session.open_stream(TunnelKind::Http).await {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = write_http_error(
+                &mut stream,
+                502,
+                "Bad Gateway",
+                "tunnello: tunnel client did not accept the stream",
+            )
+            .await;
+            return;
+        }
+    };
+
+    // Forward the (header-augmented) head plus any body bytes already read,
+    // then relay raw bytes both ways. WebSocket upgrade and SSE work because
+    // the relay is byte-transparent after the head.
+    let mut initial = parsed.forwarded_head;
+    initial.extend_from_slice(&parsed.rest);
+    relay(session, conn, stream, initial).await;
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Bidirectional raw relay between a public socket and one tunnel stream.
+/// Credit gates public->client reads (no read while credit is 0, so a slow
+/// client backpressures the visitor instead of broker memory); inbound
+/// bytes are written to the visitor and credit is re-granted after each
+/// drained chunk. Half-close is propagated in both directions.
+async fn relay(session: Arc<SessionHandle>, conn: StreamConn, stream: TcpStream, initial: Vec<u8>) {
+    let StreamConn {
+        state: stream_state,
+        mut inbound_rx,
+    } = conn;
+    let stream_id = stream_state.id;
+    let (mut read_half, mut write_half) = stream.into_split();
+
+    if !initial.is_empty()
+        && session
+            .send_data_chunked(&stream_state, &initial)
+            .await
+            .is_err()
+    {
+        session.cleanup_stream(stream_id, true);
+        let _ = write_half.shutdown().await;
+        return;
+    }
+
+    let mut public_eof = false;
+    let mut client_eof = false;
+    let mut credit_rx = stream_state.credit_rx();
+    let mut abort_rx = stream_state.abort_rx();
+    let mut shutdown_rx = session.shutdown_rx();
+
+    loop {
+        if public_eof && client_eof {
+            break;
+        }
+        if stream_state.is_aborted() || session.is_shutdown() {
+            break;
+        }
+        let credit = stream_state.credit_available();
+        let can_read = !public_eof && credit > 0;
+        let read_size = (credit as usize).min(tunnello_proto::RECOMMENDED_CHUNK);
+        let mut read_buf = vec![0u8; read_size.max(1)];
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                session.cleanup_stream(stream_id, false);
+                break;
+            }
+            _ = abort_rx.changed() => {
+                // Stream aborted elsewhere (client Close, slow-stream close,
+                // revoke). Discard and close the public socket.
+                break;
+            }
+            event = inbound_rx.recv(), if !client_eof => {
+                match event {
+                    Some(InboundEvent::Data(data)) => {
+                        let len = data.len() as u32;
+                        if write_half.write_all(&data).await.is_err() {
+                            session.cleanup_stream(stream_id, true);
+                            break;
+                        }
+                        session.grant_credit(&stream_state, len).await;
+                    }
+                    Some(InboundEvent::HalfClose) => {
+                        client_eof = true;
+                        let _ = write_half.shutdown().await;
+                    }
+                    None => {
+                        // Inbound channel dropped: stream was cleaned up.
+                        break;
+                    }
+                }
+            }
+            read = read_half.read(&mut read_buf), if can_read => {
+                match read {
+                    Ok(0) => {
+                        public_eof = true;
+                        if let Ok(frame) = Frame::new(Opcode::HalfClose, stream_id, Vec::new()) {
+                            let _ = timeout(
+                                Duration::from_secs(5),
+                                session.send_frame_await(frame),
+                            ).await;
+                        }
+                    }
+                    Ok(n) => {
+                        if session
+                            .send_data_chunked(&stream_state, &read_buf[..n])
+                            .await
+                            .is_err()
+                        {
+                            session.cleanup_stream(stream_id, true);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        session.cleanup_stream(stream_id, true);
+                        break;
+                    }
+                }
+            }
+            _ = credit_rx.changed(), if !public_eof && credit == 0 => {
+                // Credit arrived (or stream aborted); loop re-evaluates.
+                if stream_state.is_aborted() {
+                    break;
+                }
+            }
+        }
+    }
+
+    session.cleanup_stream(stream_id, false);
+    let _ = write_half.shutdown().await;
+}
