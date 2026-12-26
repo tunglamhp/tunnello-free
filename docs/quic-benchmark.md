@@ -191,3 +191,54 @@ fmt/clippy sạch `-D warnings`, test prototype 11/11 (7 integration +
 4 unit regression: rate-limiter map trần cứng/dọn refill/TTL và Retry
 mặc định bật — M1/M3 mục 3). M2 (ngân sách bộ nhớ tổng + timeout
 handshake riêng) vẫn là BLOCK điều kiện mở lại.
+
+## 6. Đo lại lab.3: netem thật, đối chứng WSS+TLS (2026-12-26)
+
+Điều kiện mở lại ở mục 5 đã thực hiện một phần: suy hao thật bằng
+netem thay mô hình tầng ứng dụng, đối chứng thêm **WSS hiện tại đầy
+đủ** (broker + client + echo thật, TLS thật) bên cạnh QUIC prototype
+(Retry bật như production) và TCP-mux trần. Chưa phải WAN/VPS thật:
+một máy loopback, mỗi ô trong user+net namespace riêng, netem
+`delay RTT/2 + loss%` chỉ trên chặng giả lập WAN (kiểm chứng bằng
+ping từng ô), delay cố định không jitter, loss độc lập không burst,
+**không giới hạn băng thông/hàng đợi** nên ô loss 0 là CPU-bound
+cùng máy. Ma trận RTT 20/40/80 ms × loss 0/1/3%, 5 runs/ô, báo
+trung vị; load1 đầu mỗi ô 0,32–2,61. **Không claim Internet.**
+
+Ngưỡng cũ mục 1 áp nguyên, không nới. Kết quả theo cổng:
+
+| Cổng | Kết quả lab.3 | Đạt/Trượt |
+|---|---|---|
+| HoL p95 ≤ 0,50 × TCP-mux, ô loss>0 | Đạt 3/6 (20/1%: 0,444; 40/3%: 0,310; 80/1%: 0,442). Trượt 20/3%: 0,594; 40/1%: 0,508; 80/3%: 0,667. So WSS thật đạt 6/6 (tỷ lệ 0,101–0,482) | **TRƯỢT** |
+| Throughput 100 stream ≥ 80% TCP-mux, mọi ô | Ô loss>0 đạt 6/6 (0,985–2,357). Ô loss 0 trượt RTT20 (0,455) và RTT40 (0,686); QUIC RTT20/loss0 453,5 Mbit/s cũng dưới vế tuyệt đối ≥500 | **TRƯỢT** |
+| Handshake RTT40 ≤ 90 ms | 166,6 / 170,6 / 172,8 ms (loss 0/1/3, Retry bật); no-Retry 132,2 ms. Ngưỡng thấp hơn tối thiểu lý thuyết 3 RTT = 120 ms của thiết kế handshake+auth+echo — ghi nhận, không sửa hồi tố | **TRƯỢT** |
+
+Số chọn lọc (trung vị 5 runs): dưới loss, QUIC thắng WSS hiện tại ở
+throughput 100 stream trong **6/6 ô có loss (1,55–2,55× WSS)** và
+HoL p95 bằng 0,10–0,48× WSS; ví dụ RTT40/loss3% HoL p95: WSS
+406,2 ms, QUIC 41,2 ms, TCP-mux 132,9 ms; throughput RTT40/loss1%:
+WSS 5,9, QUIC 10,5, TCP-mux 4,7 Mbit/s. Ngược lại đường sạch QUIC
+thua CPU rõ: RTT20/loss0 throughput WSS 1.208,1 vs QUIC 453,5
+Mbit/s (38–47% WSS ở RTT20/40 loss 0). Handshake QUIC (Retry bật)
+nhanh hơn WSS ~1,5× ở mọi ô (RTT40/loss0: 166,6 vs 249,7 ms) nhưng
+vẫn trên ngưỡng 90 ms. Ô loss 0 phương sai cao (CPU-bound); đọc số
+kèm điều kiện ở trên.
+
+**Kết luận lab.3: vẫn NO-GO tích hợp QUIC, giữ WSS là transport duy
+nhất** — cả ba nhóm ngưỡng đều có ô trượt, đúng quy tắc cũ. Bằng
+chứng đã đổi chất so với Wave 4: lợi thế QUIC dưới loss thật là thật
+và lớn so với cả WSS hiện tại lẫn TCP-mux trần (mô hình tầng ứng
+dụng cũ đánh giá thấp QUIC); chặn tích hợp nay nằm ở throughput
+đường sạch (CPU userspace UDP), ngưỡng handshake, và các BLOCK cũ
+chưa đóng (M2 ngân sách bộ nhớ, WAN/VPS thật, UDP qua
+firewall/NAT).
+
+Điều kiện mở lại tiếp: (a) tối ưu throughput sạch QUIC
+(GSO/pacing, congestion, nhiều kết nối) và đo lại ô loss 0;
+(b) thiết kế lại handshake/auth (gộp auth vào vòng đầu / 0-RTT có
+kiểm soát replay) kèm **ngưỡng Q4 mới ghi trước khi đo lại**;
+(c) đóng BLOCK M2; (d) đo WAN/VPS thật + UDP qua NAT/firewall;
+(e) WSS fallback bắt buộc giữ nguyên. Chưa chứng minh: Internet
+thật, jitter/burst loss, trần băng thông có hàng đợi
+(bufferbloat), nhiều client đồng thời, MTU/fragmentation đường
+thật, CPU khi broker/client tách máy.

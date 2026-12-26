@@ -10,7 +10,10 @@ bản lab, quét OSV 177 package ngoài workspace 0 advisory tại thời điể
 unmaintained), ACME cấp wildcard qua Pebble lab local. MSRV Rust 1.89. Wave 5 trước đó: 313 test đạt 3 lần
 chạy liên tiếp. Cập nhật Phase 3 Lane C (2026-12-26): tài liệu người thường vi/en
 (getting-started/faq/security-plain) + README gọn; số liệu giữ nguyên
-bằng chứng đợt lab, không thêm tuyên bố mới. Tài liệu này là nơi đối
+bằng chứng đợt lab, không thêm tuyên bố mới. Cập nhật lab.3
+(2026-12-26): ARM64 musl cross-build + qemu test, bench netem thật
+WSS vs QUIC (vẫn NO-GO), RAM/cold-start dashboard+TLS — các dòng
+lab.3 ở cuối bảng, kèm điều kiện đo, không claim Internet/ARM64 thật. Tài liệu này là nơi đối
 chiếu cho README + docs người thường tiếng Việt/tiếng Anh; tuyên bố nào không có dòng ở đây thì không được đưa
 vào nội dung công khai.
 
@@ -47,6 +50,9 @@ vào nội dung công khai.
 | "Bắt đầu 5 phút" + "kết nối hai bước" trong getting-started | Thiết kế tài liệu Phase 3; playbook loopback + CLI token/client đã có test | Mục tiêu thiết kế cho đường loopback, **chưa đo với người dùng thật** — không tuyên bố mọi người xong trong 5 phút; đường VPS lâu hơn (DNS/chứng chỉ) |
 | Tài liệu người thường vi/en parity: getting-started, faq, security-plain (cùng cấu trúc/mục, liên kết chéo) | Phase 3 Lane C, đếm mục/heading hai bản khớp | Đã có trong repo và trong tarball từ lab.2 (`scripts/package.sh` manifest + test-packaging check 1 khoá 6 file) |
 | FAQ lỗi thường gặp (401/`slug_unavailable`/404/429/checksum/doctor WARN/dashboard loopback) | Hành vi đã có test/pentest Wave 1–6 + đợt lab; doctor không in slug/token/hostname (observability) | Mô tả hành vi hiện tại; không hứa thời gian hỗ trợ/SLA |
+| ARM64 musl static cross-build 3 binary stripped dưới ngân sách (broker 4.107.392 B/6 MiB, client 2.035.336 B/3 MiB, acme 2.575.392 B/6 MiB), 344 test proto/client/acme/broker xanh dưới qemu-aarch64-static (331 lượt debug đầu + 9 shim spawn-CLI + 4 release timeout) | Lab.3 Lane A đo trên x86_64, QC đối chiếu size/hash/`file` artifact; hướng dẫn docs/arm64.md | Chỉ emulation — **chưa phần cứng ARM64 thật**, chưa target glibc, không số hiệu năng ARM64, gói lab vẫn x86_64 |
+| Bench netem thật RTT20/40/80 × loss0/1/3, WSS+TLS thật vs QUIC prototype (Retry bật) vs TCP-mux: QUIC thắng WSS throughput 6/6 ô loss (1,55–2,55×) và HoL p95 0,10–0,48× WSS, nhưng cả ba cổng ngưỡng cũ đều có ô trượt (HoL 3/6, throughput loss0 0,455/0,686, handshake RTT40 166,6–172,8 ms > 90 ms) → **NO-GO QUIC, giữ WSS** | Lab.3 Lane B, raw log 84 RESULT/28 ô, QC tính lại trung vị/tỷ lệ khớp; docs/quic-benchmark.md mục 6 | Netem mô phỏng một máy, không jitter/burst/trần băng thông — **không claim Internet**; mở lại cần tối ưu throughput sạch + ngưỡng handshake mới ghi trước + M2 + WAN/VPS thật |
+| RAM dashboard+TLS staging loopback: broker rỗi 7.804 KiB, 10 phiên 10.780 KiB, 50 phiên 17.380 KiB (16,97 MiB, vượt 16 MiB nếu áp ngân sách rỗi ở 50 phiên), client ~5,6–5,8 MiB/phiên; **đỉnh login Argon2 HWM 26.112 KiB (25,5 MiB)**; cold start broker→`/readyz` HTTPS trung vị 8,71 ms/p95 9,67 ms, client→HTTP 200 trung vị 10,16 ms (n=15) | Lab.3 Lane C, 3 lượt lặp lại, QC đối chiếu script/arithmetics; docs/resource-budget.md | Staging loopback DEMO — không claim Internet/VPS/mọi phần cứng; giới hạn bộ nhớ cứng 16 MiB nguy hiểm lúc login; ngân sách tách ba mức là **đề xuất**, login đồng thời chưa đo |
 | Phase 3 usability: connect 2 chạm (mã/link + xác nhận, lần sau 1 lệnh), doctor tự sửa có xác nhận/rollback, dashboard 7 màn sửa 12/12 lệch (28 ảnh Chromium DEMO), docs người thường vi/en | QC độc lập đóng cổng 2026-12-26: 394 test ×3, clippy/fmt sạch, packaging 13/13, pentest connect-code 14 mã giả/hết hạn/private/metadata từ chối hết + doctor rollback nguyên bytes | Lab/preview unsigned; chưa mắt người dùng thật/WebKitGTK/điện thoại/WSS Internet; mã kết nối là bearer-equivalent chưa ký số, hết hạn mã không thu hồi token |
 
 ## Quy định dùng logo
