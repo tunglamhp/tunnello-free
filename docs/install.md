@@ -16,10 +16,25 @@
 2. **Không `curl | bash` mù.** Cách cài khuyến nghị: tải `install.sh` và
    `SHA256SUMS` về, verify chính `install.sh` bằng `sha256sum -c`, đọc
    script nếu muốn, rồi mới chạy. Script tự verify tarball như mục 1.
-3. **Ký số minisign (hook đã sẵn, khoá thật BLOCK).** Khi có pubkey
+3. **Ký đôi minisign (hook đã sẵn, khoá thật BLOCK).** Chân
+   **Ed25519** `.minisig` là bắt buộc; chân **SLH-DSA** hậu lượng tử
+   `.minisig2` (minisign ≥ 2.0) là tuỳ chọn khi phát hành nhưng
+   **fail-closed** khi tiêu thụ. Khi có pubkey Ed25519
    (`--minisign-pubkey` / `TUNNELLO_MINISIGN_PUBKEY`), chữ ký
-   `SHA256SUMS.minisig` được verify **trước khi** tin checksum.
+   `SHA256SUMS.minisig` được verify **trước khi** tin checksum;
    `--require-signature` từ chối cài khi thiếu pubkey/chữ ký/công cụ.
+   Có pubkey SLH-DSA (`--minisign2-pubkey` /
+   `TUNNELLO_MINISIGN2_PUBKEY`) hoặc cờ `--require-signature2` thì
+   `.minisig2` thành bắt buộc: thiếu/không verify được (kể cả minisign
+   quá cũ không hỗ trợ SLH-DSA) đều từ chối — không tụt lặng lẽ xuống
+   chỉ-Ed25519. Ngược lại gói có `.minisig2` mà không cấu hình pubkey
+   SLH-DSA cũng bị từ chối: chữ ký không verify được không bao giờ bị
+   bỏ qua. Chân SLH-DSA không bao giờ đứng một mình (thiếu pubkey
+   Ed25519 là từ chối), và tiền tố thuật toán được ghim (pubkey
+   Ed25519 `RW…`/chữ ký `R[UW]…`, SLH-DSA `U0…`) nên hoán đổi hai chân
+   bị từ chối trước khi verify. Trình cài cũ (trước lab.8) và minisign
+   cũ (≤ 0.12) vẫn verify được chân Ed25519 của gói ký đôi — đó là lý
+   do Ed25519 là chân bắt buộc.
    **Chưa có khoá ký production**: khoá phải do operator tạo **offline**
    (máy không nối mạng), pubkey ghim vào tài liệu/phát hành. Trình cài và
    trình đóng gói không bao giờ tự sinh khoá. Cho tới lúc đó, checksum chỉ
@@ -67,12 +82,20 @@ bash scripts/package.sh --include-echo  # gói test/playbook (có tunnello-echo)
   `install.sh`/`uninstall.sh` để phát hành kèm. Tarball deterministic
   (tên sắp xếp, owner 0, mtime cố định, `gzip -n`) và chứa `MANIFEST`
   với SHA-256 từng file.
-- Ký số: chỉ khi `TUNNELLO_MINISIGN_SECRET_KEY` trỏ tới khoá có sẵn do
-  operator cấp từ ngoài và máy có `minisign`; khi đó sinh
-  `SHA256SUMS.minisig` và `<tarball>.sha256.minisig` (trình cài ưu tiên
-  file `.sha256`, cả hai đều phải verify được). Không có biến này, gói
-  **không ký** và script in
-  cảnh báo rõ. Không tự sinh khoá, không commit khoá riêng.
+- Ký đôi: chỉ khi `TUNNELLO_MINISIGN_SECRET_KEY` trỏ tới khoá
+  **Ed25519** có sẵn do operator cấp từ ngoài (sinh offline bằng
+  `minisign -G -E` — minisign 2.x `-G` không cờ mặc định sinh SLH-DSA,
+  đặt nhầm khoá SLH-DSA vào biến này bị từ chối trước khi build) và
+  máy có `minisign`; khi đó sinh `SHA256SUMS.minisig` +
+  `<tarball>.sha256.minisig` (trình cài ưu tiên file `.sha256`, cả hai
+  đều phải verify được) và in `signed=1`. Thêm
+  `TUNNELLO_MINISIGN2_SECRET_KEY` trỏ tới khoá **SLH-DSA** (minisign
+  ≥ 2.0 phía ký) thì sinh thêm `SHA256SUMS.minisig2` +
+  `<tarball>.sha256.minisig2`, in `signed2=1`; biến này đặt một mình
+  (không có chân Ed25519) bị từ chối. Không có biến Ed25519, gói
+  **không ký** (`signed=0 signed2=0`) và script in cảnh báo rõ. Chữ ký
+  cũ trong thư mục đầu ra dùng lại bị xoá trước khi ký. Không tự sinh
+  khoá, không commit khoá riêng.
 
 ## Cài đặt
 
@@ -112,12 +135,19 @@ non-loopback vẫn là lựa chọn rủi ro tường minh của operator, khôn
 mặc định. `file://`/file local không qua mạng nên không chịu các giới hạn
 này.
 
-Ký số khi đã có khoá:
+Ký số khi đã có khoá (ký đôi: ghim cả hai pubkey):
 
 ```bash
 bash install.sh --version <version> --repo <owner>/<repo> \
-  --minisign-pubkey <pubkey-file|RW...> --require-signature
+  --minisign-pubkey <pubkey-file|RW...> \
+  --minisign2-pubkey <pubkey2-file|U0...> --require-signature2
 ```
+
+Bản chính thức (khi hết BLOCK) ký bằng minisign 2.0.1 phía phát hành;
+người dùng verify chân Ed25519 bằng minisign ≥ 0.11, chân SLH-DSA cần
+minisign ≥ 2.0. Gói ký đôi cài bằng trình cài này mà chỉ ghim pubkey
+Ed25519 sẽ bị từ chối (`.minisig2` không verify được không bị bỏ qua)
+— ghim thêm pubkey SLH-DSA như trên.
 
 ### Bố cục thư mục
 
@@ -260,11 +290,11 @@ trong sandbox mỗi lần chạy.
 ## Test staging
 
 ```bash
-bash scripts/test-packaging.sh            # 13 check, thư mục tạm, tự dọn
+bash scripts/test-packaging.sh            # 14 check, thư mục tạm, tự dọn
 bash scripts/test-packaging.sh --keep-work  # giữ evidence để xem
 ```
 
-13 check: (1) package tạo tarball+`SHA256SUMS`, `MANIFEST` không tự liệt
+14 check: (1) package tạo tarball+`SHA256SUMS`, `MANIFEST` không tự liệt
 kê chính nó; (2) checksum đúng verify OK; (3) checksum sai bị từ chối,
 không ghi prefix; (4) thiếu checksum bị từ chối; (5) cài từ http loopback
 vào prefix tạm, đo thời gian cài; (6) doctor PASS; (7) config mode 600 +
@@ -278,9 +308,16 @@ lại; (12) `--require-signature` thiếu chữ ký bị từ chối (và verify
 bằng khoá test dùng một lần trong sandbox nếu máy có `minisign`);
 (13) hồi quy QC Wave 2: redirect https→http bị từ chối, tarball có file
 thừa/`MANIFEST` chứa đường dẫn `..`/tuyệt đối bị từ chối, build-lock bị
-giữ thì `package.sh` báo lỗi timeout rõ thay vì treo. In bảng PASS/FAIL +
-tổng, exit khác 0 nếu bất kỳ FAIL. Token/store test bị xoá khi dọn, kể cả
-với `--keep-work`.
+giữ thì `package.sh` báo lỗi timeout rõ thay vì treo; (14) ký đôi
+lab.8 bằng khoá TEST (minisign ≥ 2.0): `signed=1 signed2=1`, cài
+`--require-signature2` verify cả hai chân, 9 ca âm tính (sửa
+`.minisig2`/checksum, sai pubkey Ed25519/SLH-DSA, thiếu
+`.minisig`/`.minisig2`, có `.minisig2` mà không ghim pubkey SLH-DSA,
+hoán đổi hai chân, pubkey Ed25519 đặt vào chân SLH-DSA) + 3 ca
+`package.sh` từ chối khoá sai chân đều bị từ chối không ghi prefix;
+thiếu minisign hoặc minisign < 2.0 thì check ghi rõ bỏ qua. In bảng
+PASS/FAIL + tổng, exit khác 0 nếu bất kỳ FAIL. Token/store test bị xoá
+và khoá TEST bị shred khi dọn, kể cả với `--keep-work`.
 
 ## Bằng chứng và giới hạn chưa chứng minh
 
@@ -292,9 +329,12 @@ WSS loopback bằng binary đã cài + uninstall/purge + các đường từ ch�
 
 Chưa chứng minh / BLOCK:
 
-1. **Ký số production BLOCK** — chưa khoá minisign offline của operator;
-   gói hiện không ký, `--require-signature` sẽ từ chối cho tới khi có
-   khoá + pubkey ghim. Hook verify đã sẵn và được test khi có công cụ.
+1. **Ký số production BLOCK** — chưa khoá minisign offline của operator
+   (cả hai chân Ed25519 + SLH-DSA); gói hiện không ký,
+   `--require-signature`/`--require-signature2` sẽ từ chối cho tới khi
+   có khoá + pubkey ghim. Hook ký đôi/verify fail-closed đã sẵn (lab.8)
+   và được test bằng khoá TEST shred sau; ceremony khoá thật là việc
+   tay của operator, chưa làm.
 2. **Systemd thật chưa cài** trên máy sạch: unit mới copy vào thư mục
    sandbox trong test + `systemd-analyze verify` tư vấn. Chưa chứng minh
    enable/start/restart, `LoadCredential`, capability bind 443, hay

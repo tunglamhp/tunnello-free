@@ -3077,7 +3077,7 @@ fn security_page(
     };
     let mfa_enabled = matches!(status, Some(s) if s.enabled);
     let passkey_section = passkey_section_html(state, dash, customer, mfa_enabled);
-    let has_passkey_script = !passkey_section.is_empty();
+    let has_passkey_script = passkey_section.contains("navigator.credentials");
     let content = format!(
         "{}{}{extra_html}{body}{passkey_section}",
         page_head(
@@ -4139,16 +4139,12 @@ async fn passkey_revoke_post(
     theme: &str,
     customer: &Customer,
 ) -> Response {
-    if dash.portal_webauthn().is_none() {
-        return security_page(
-            state,
-            dash,
-            theme,
-            customer,
-            Some((503, "Passkey chưa được nhà vận hành cấu hình.".into())),
-            "",
-        );
-    }
+    // Lab.8: revocation intentionally does NOT require the
+    // operator webauthn configuration. Unconfiguring the RP
+    // disables enrol/auth (503 there), but existing credentials
+    // must remain revocable by their owner (password + fresh
+    // step-up, tenant-scoped in the store) instead of silently
+    // reviving if the RP is configured again later.
     if !passkey_fresh_step_up(customer) {
         return security_page(
             state,
@@ -4227,21 +4223,28 @@ async fn passkey_revoke_post(
     }
 }
 
-/// Passkey section for the security page. Empty when passkey is not
-/// configured or TOTP MFA is off (enrolment requires TOTP first).
+/// Passkey section for the security page. Empty when TOTP MFA is
+/// off (enrolment requires TOTP first), or when passkey is not
+/// configured and the customer has none. When unconfigured but
+/// credentials exist, list + revoke still render (no enrol form,
+/// no ceremony script) so revocation never depends on RP config.
 fn passkey_section_html(
     state: &Arc<BrokerState>,
     dash: &DashboardState,
     customer: &Customer,
     mfa_enabled: bool,
 ) -> String {
-    if dash.portal_webauthn().is_none() || !mfa_enabled {
+    if !mfa_enabled {
         return String::new();
     }
+    let configured = dash.portal_webauthn().is_some();
     let infos = state
         .store()
         .and_then(|s| portal_webauthn::list_info(s, &customer.username, &customer.account_id).ok())
         .unwrap_or_default();
+    if !configured && infos.is_empty() {
+        return String::new();
+    }
     let csrf = &customer.csrf;
     let mut rows = String::new();
     for info in &infos {
@@ -4274,6 +4277,15 @@ fn passkey_section_html(
              autocomplete=\"current-password\" required></form>"
         )
     };
+    if !configured {
+        return format!(
+            "<section class=\"card narrow\"><h2>Passkey</h2>{list}\
+             <p class=\"muted\">Nhà vận hành hiện chưa cấu hình passkey nên chưa \
+             thêm hoặc dùng passkey được; bạn vẫn thu hồi được passkey đã đăng \
+             ký ở trên (cần mật khẩu và lần xác thực gần nhất trong {} phút).</p></section>",
+            PORTAL_MFA_STEP_UP_SECS / 60,
+        );
+    }
     format!(
         "<section class=\"card narrow\"><h2>Passkey</h2>{list}\
          <p class=\"alert danger\" id=\"passkey_error\" role=\"alert\" hidden></p>\
@@ -4315,7 +4327,7 @@ fn passkey_auth_block(
         "<p class=\"alert danger\" id=\"passkey_error\" role=\"alert\" hidden></p>\
          <input type=\"hidden\" name=\"csrf\" value=\"{}\">\
          <button class=\"btn block\" id=\"passkey_auth\" type=\"button\" \
-         data-next=\"{}\">Dùng passkey</button>{PASSKEY_JS}",
+         style=\"margin-top:12px\" data-next=\"{}\">Dùng passkey</button>{PASSKEY_JS}",
         customer.csrf,
         esc(next),
     )

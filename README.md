@@ -18,12 +18,14 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.7`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 501 test workspace đạt 3 lần chạy QC
-> độc lập liên tiếp (lab.7), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest nhanh
-> parser/auth đợt lab, đóng gói 13/13, SBOM kèm bản lab, quét OSV
-> 177 package ngoài 0 advisory tại thời điểm đóng gói. Nhưng gói
-> **chưa ký số** (`signed=0`), ACME mới cấp wildcard qua Pebble lab
+> **Trạng thái: lab/preview `v0.1.0-lab.8`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 504 test workspace đạt 3 lần chạy QC
+> độc lập liên tiếp (lab.8), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
+> parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 336
+> package registry, Cargo.lock 343 mục. Quét OSV 177 package ngoài
+> 0 advisory là số cũ đợt lab.1, chưa quét lại toàn bộ tập hiện tại.
+> Nhưng gói
+> **chưa ký số** (`signed=0 signed2=0`), ACME mới cấp wildcard qua Pebble lab
 > local (chứng chỉ không được tin công khai, chưa cấp thật), chưa
 > kiểm chứng WSS qua Internet thật. Đừng dùng cho production quan
 > trọng. Mọi tuyên bố gắn bằng chứng ở
@@ -51,7 +53,7 @@ router, không cần IP tĩnh phía client.
   24h/ân hạn 72h/đóng băng định tuyến), **observability + doctor** —
   [docs/abuse.md](docs/abuse.md), [docs/custom-domain.md](docs/custom-domain.md),
   [docs/observability.md](docs/observability.md).
-- **Cổng khách hàng tự phục vụ staging** (lab.5–lab.7, mặc định
+- **Cổng khách hàng tự phục vụ staging** (lab.5–lab.8, mặc định
   tắt, `--portal`): khách tự đăng ký/đăng nhập, token/quota/tên
   miền/báo cáo lạm dụng của riêng mình, tách quyền admin tuyệt
   đối, chống enumeration/IDOR/CSRF; lab.6 thêm xác minh email +
@@ -59,8 +61,9 @@ router, không cần IP tĩnh phía client.
   thư ra ngoài) và MFA TOTP cho khách (mã khôi phục dùng một lần,
   step-up cho thao tác nhạy cảm); lab.7 thêm passkey/WebAuthn làm
   yếu tố thứ hai thay thế TOTP khi operator khoá RP ID + origin
-  (chưa thử trình duyệt/thiết bị thật, chỉ authenticator ảo ký
-  thật trong test); chưa thu tiền/SMTP thật/điều khoản —
+  (lab.8 đã chạy Chrome headless thật với authenticator ảo CDP:
+  enrol + thử thách đăng nhập + step-up; chưa thiết bị/platform/
+  synced passkey thật); chưa thu tiền/SMTP thật/điều khoản —
   [docs/portal.md](docs/portal.md).
 - Client đích local cố định — broker không ép nối host/port tuỳ ý.
   ACME DNS-01 tách quyền, broker không thấy DNS token
@@ -73,6 +76,16 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
+- **Kiểm tra xác định + SBOM validator (lab.8)**:
+  số package trong README tính lại từ `Cargo.lock`, claim cấm,
+  guard thương mại và ngân sách size binary bị máy chặn trong CI;
+  SBOM CycloneDX/SPDX qua validator chính thức của CycloneDX/SPDX —
+  [docs/deterministic-checks.md](docs/deterministic-checks.md).
+- **Ký đôi gói cài (lab.8, khoá TEST)**: chân Ed25519 `.minisig`
+  bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
+  phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
+  chối); gói lab.8 vẫn chưa ký (`signed=0 signed2=0`, chưa khoá
+  thật) — [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
   gỡ/rollback một lệnh (staging sandbox; chưa VPS/Internet thật) —
   [docs/install.md](docs/install.md).
@@ -83,8 +96,8 @@ Loopback cùng máy, WebSocket không TLS, đóng cổng Wave 6 load1
 ~2,9–4,7: độ trễ thêm p95 trung vị 0,143 ms; throughput 3.024,7
 Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream); 1.000 stream theo
 đợt không rò fd; reconnect sau restart trung vị 0,58s. Binary
-stripped đợt lab: broker 5.584.472 B lab.7 (trần 6 MiB; lab.6 là
-4.676.568 B, passkey/webauthn-rs cộng ~908 KB), client 2.228.528 B
+stripped đợt lab: broker 5.584.344 B lab.8 (trần 6 MiB; lab.7 là
+5.584.472 B, lab.6 là 4.676.568 B, passkey/webauthn-rs cộng ~908 KB), client 2.228.528 B
 (trần 3 MiB), acme 2.863.752 B. Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS

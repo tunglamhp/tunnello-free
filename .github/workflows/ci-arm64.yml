@@ -15,6 +15,7 @@ name: CI ARM64
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/ci-arm64.sh"
+      - "scripts/check-deterministic.py"
       - ".github/workflows/ci-arm64.yml"
   pull_request:
     paths:
@@ -22,6 +23,7 @@ name: CI ARM64
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/ci-arm64.sh"
+      - "scripts/check-deterministic.py"
       - ".github/workflows/ci-arm64.yml"
   workflow_dispatch:
 
@@ -77,6 +79,9 @@ jobs:
       - name: Cross build, size budgets, qemu smoke + tests
         # zig is downloaded pinned + SHA-256-verified by the script.
         run: scripts/ci-arm64.sh --test --require-qemu --out-dir dist/arm64
+
+      - name: Binary size budgets (deterministic checks, lab.8)
+        run: python3 scripts/check-deterministic.py --bin-dir dist/arm64
 
       - name: Upload stripped ARM64 binaries
         uses: actions/upload-artifact@v4

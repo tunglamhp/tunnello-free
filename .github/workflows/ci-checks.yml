@@ -1,0 +1,77 @@
+# Deterministic checks + SBOM official validation (lab.8 Lane B).
+#
+# All real work lives in scripts/ so the same commands run locally:
+#   scripts/check-deterministic.py --self-test   (planted-mistake proof)
+#   scripts/generate-sbom.py --out-dir dist/sbom
+#   scripts/check-deterministic.py --sbom-dir dist/sbom
+#   scripts/validate-sbom.sh dist/sbom           (official validators)
+# Binary size budgets on real binaries run in ci-arm64.yml after the
+# cross build (check-deterministic.py --bin-dir dist/arm64); this
+# workflow needs no Rust build. See docs/deterministic-checks.md.
+name: CI checks (claims, SBOM, guard)
+
+"on":
+  push:
+    paths:
+      - "README.md"
+      - "README.en.md"
+      - "docs/**"
+      - "scripts/**"
+      - "Cargo.lock"
+      - ".github/workflows/ci-checks.yml"
+  pull_request:
+    paths:
+      - "README.md"
+      - "README.en.md"
+      - "docs/**"
+      - "scripts/**"
+      - "Cargo.lock"
+      - ".github/workflows/ci-checks.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deterministic-checks:
+    name: deterministic checks + SBOM validators
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python version
+        run: python3 --version
+
+      - name: Deterministic checks self-test (planted mistakes must be caught)
+        run: python3 scripts/check-deterministic.py --self-test
+
+      - name: Generate SBOMs from Cargo.lock
+        run: |
+          python3 scripts/generate-sbom.py \
+            --version "0.1.0-ci" --out-dir dist/sbom
+
+      - name: Deterministic checks on tree + SBOM (incl. commercial guard)
+        run: python3 scripts/check-deterministic.py --sbom-dir dist/sbom
+
+      - name: Cache SBOM validator tools
+        uses: actions/cache@v4
+        with:
+          path: target/sbom-tools
+          key: sbom-tools-${{ hashFiles('scripts/validate-sbom.sh') }}
+
+      - name: Validate SBOMs with official CycloneDX + SPDX validators
+        run: scripts/validate-sbom.sh dist/sbom
+
+      - name: Upload SBOMs
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnello-sbom
+          path: dist/sbom/
+          if-no-files-found: error
+          retention-days: 14

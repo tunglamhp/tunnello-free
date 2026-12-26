@@ -18,13 +18,15 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.7`, not an official release.**
-> Internal verification: 501 workspace tests passed three consecutive
-> independent-QC full runs (lab.7), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA and lab.7 passkey pentests, plus a
-> quick parser/auth pentest in the lab round, packaging 13/13, SBOM
-> shipped with the lab build, OSV scan of 177 external packages with
-> 0 advisories at packaging time. But packages are **unsigned**
-> (`signed=0`), ACME has issued a wildcard only through a local
+> **Status: lab/preview `v0.1.0-lab.8`, not an official release.**
+> Internal verification: 504 workspace tests passed three consecutive
+> independent-QC full runs (lab.8), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
+> quick parser/auth pentest in the lab round, packaging 14/14. SBOM
+> shipped with the lab build: 336 registry packages, 343 entries in
+> Cargo.lock. The OSV scan of 177 external packages with 0 advisories
+> is a historical lab.1 number, not yet re-run over the full current
+> set. But packages are **unsigned**
+> (`signed=0 signed2=0`), ACME has issued a wildcard only through a local
 > Pebble lab (not publicly trusted, no real certificate yet), and
 > WSS over the real Internet is unverified. Do not rely on it for
 > important production traffic. Every claim is tied to evidence in
@@ -55,7 +57,7 @@ is configured). No inbound router ports, no static IP client-side.
   doctor** — [docs/abuse.md](docs/abuse.md),
   [docs/custom-domain.md](docs/custom-domain.md),
   [docs/observability.md](docs/observability.md).
-- **Customer self-service portal, staging** (lab.5–lab.7, off by
+- **Customer self-service portal, staging** (lab.5–lab.8, off by
   default, `--portal`): customers sign up/sign in and manage only
   their own tokens/quota/domains/abuse reports, strictly separated
   from admin rights, anti-enumeration/IDOR/CSRF; lab.6 adds email
@@ -63,8 +65,9 @@ is configured). No inbound router ports, no static IP client-side.
   nothing is sent anywhere) and customer TOTP MFA (single-use
   recovery codes, step-up for sensitive actions); lab.7 adds
   passkey/WebAuthn as an alternative second factor when the
-  operator locks an RP ID + origin (virtual-authenticator tests
-  only, no real browser/device yet); no payment, real SMTP or
+  operator locks an RP ID + origin (lab.8: real headless Chrome
+  with a CDP virtual authenticator — enrol, login challenge and
+  step-up; no real device/platform/synced passkey yet); no payment, real SMTP or
   terms yet — [docs/portal.md](docs/portal.md) (Vietnamese).
 - Fixed local client target — the broker cannot make it dial
   arbitrary hosts/ports. Privilege-separated ACME DNS-01; the broker
@@ -78,6 +81,18 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
+- **Deterministic checks + SBOM validators (lab.8)**:
+  package counts in the README are recomputed from `Cargo.lock`,
+  forbidden claims, the commercial guard and binary size budgets
+  are machine-enforced in CI; CycloneDX/SPDX SBOMs pass the
+  official CycloneDX/SPDX validators —
+  [docs/deterministic-checks.md](docs/deterministic-checks.md).
+- **Dual-signed install packages (lab.8, TEST keys)**: mandatory
+  Ed25519 `.minisig` leg plus optional SLH-DSA post-quantum
+  `.minisig2` leg at publish time, fail-closed at install time
+  (downgrade/leg-swap refused); the lab.8 package itself is still
+  unsigned (`signed=0 signed2=0`, no real key yet) —
+  [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
   extraction, doctor, one-command uninstall/rollback (staging
   sandbox; real VPS/Internet unproven) — [docs/install.md](docs/install.md).
@@ -88,8 +103,8 @@ Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
 load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
 3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
 streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab binaries: broker 5,584,472 B in lab.7 (6 MiB budget;
-lab.6 was 4,676,568 B, passkey/webauthn-rs adds ~908 KB), client
+median. Stripped lab binaries: broker 5,584,344 B in lab.8 (6 MiB budget;
+lab.7 was 5,584,472 B, lab.6 was 4,676,568 B, passkey/webauthn-rs adds ~908 KB), client
 2,228,528 B (3 MiB budget), acme 2,863,752 B. Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
