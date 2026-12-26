@@ -1,9 +1,9 @@
 # Cài đặt Tunnello (một lệnh, verify checksum trước)
 
-> **Trạng thái: chưa phát hành.** Tài liệu này mô tả cơ chế đóng gói/cài đặt
-> đã có trong repo và đã test staging trong sandbox (xem mục "Bằng chứng").
-> Chưa có GitHub release thật, chưa ký số production, chưa cài systemd thật
-> trên máy sạch. Những phần chưa chứng minh ghi rõ ở cuối — không suy diễn
+> **Trạng thái: lab/preview `v0.1.0-lab.2`, chưa phát hành chính thức.**
+> Tài liệu này mô tả cơ chế đóng gói/cài đặt đã test staging trong sandbox
+> (xem mục "Bằng chứng"). Đã có GitHub prerelease lab (gói chưa ký số
+> `signed=0`), chưa ký số production, chưa cài systemd thật trên máy sạch. Những phần chưa chứng minh ghi rõ ở cuối — không suy diễn
 > thành "đã production".
 
 ## Nguyên tắc an toàn của trình cài
@@ -76,7 +76,7 @@ bash scripts/package.sh --include-echo  # gói test/playbook (có tunnello-echo)
 
 ## Cài đặt
 
-### Từ GitHub release (khi đã có release thật)
+### Từ GitHub release (bản lab `v0.1.0-lab.2` đã có; bản chính thức chưa)
 
 ```bash
 # Tải installer + checksum, verify installer trước khi chạy:
@@ -299,8 +299,10 @@ Chưa chứng minh / BLOCK:
    sandbox trong test + `systemd-analyze verify` tư vấn. Chưa chứng minh
    enable/start/restart, `LoadCredential`, capability bind 443, hay
    `StateDirectory` trên hệ thống đích.
-3. **GitHub release thật chưa có**: URL `--version/--repo` đúng dạng
-   nhưng chưa tải từ release thật nào.
+3. **Mới có GitHub prerelease lab `v0.1.0-lab.1`** (tarball 4.724.487 B,
+   sha256 `38cde337408ebe4e5946919c3fa693fd9ce323f0c068d277b81cf78d6479bb3c`,
+   `signed=0`): chưa có bản phát hành chính thức/ký số; cài từ release lab
+   trên VPS/Internet thật chưa được kiểm chứng đầu-cuối.
 4. **WSS qua Internet chưa đo**: tunnel test là WSS loopback cùng máy
    với cert tự ký test; hiệu năng/độ ổn định qua mạng thật, ACME thật
    (staging/production/Pebble), và DNS wildcard thật đều chưa chạy.

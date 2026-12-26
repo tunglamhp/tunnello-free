@@ -10,7 +10,8 @@
 #   packaging/acme-export-cert.sh
 #   scripts/install.sh|uninstall.sh|doctor.sh
 #   docs/install.md|dashboard.md|token-quota.md|observability.md|
-#        custom-domain.md|quic-benchmark.md|abuse.md
+#        custom-domain.md|quic-benchmark.md|abuse.md|
+#        getting-started(.en).md|faq(.en).md|security-plain(.en).md
 #   README.md  LICENSE  MANIFEST
 # MANIFEST records version/target and the SHA-256 of every file;
 # install.sh re-verifies it after extraction, before switching the
@@ -150,6 +151,7 @@ for f in packaging/systemd/tunnello-broker.service \
          docs/install.md docs/dashboard.md docs/token-quota.md \
          docs/observability.md docs/custom-domain.md \
          docs/quic-benchmark.md docs/abuse.md \
+         docs/getting-started.md docs/getting-started.en.md docs/faq.md docs/faq.en.md docs/security-plain.md docs/security-plain.en.md \
          scripts/check-public-snapshot.sh README.md LICENSE; do
   [ -f "$f" ] || die "missing packaging input: $f"
 done
@@ -188,6 +190,12 @@ install -m 0644 docs/observability.md "$STAGE/docs/"
 install -m 0644 docs/custom-domain.md "$STAGE/docs/"
 install -m 0644 docs/quic-benchmark.md "$STAGE/docs/"
 install -m 0644 docs/abuse.md "$STAGE/docs/"
+install -m 0644 docs/getting-started.md "$STAGE/docs/"
+install -m 0644 docs/getting-started.en.md "$STAGE/docs/"
+install -m 0644 docs/faq.md "$STAGE/docs/"
+install -m 0644 docs/faq.en.md "$STAGE/docs/"
+install -m 0644 docs/security-plain.md "$STAGE/docs/"
+install -m 0644 docs/security-plain.en.md "$STAGE/docs/"
 install -m 0644 README.md "$STAGE/"
 install -m 0644 LICENSE "$STAGE/"
 

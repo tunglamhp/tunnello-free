@@ -17,6 +17,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 rand.workspace = true
+# Certificate validity for doctor; same version tunnello-acme already
+# uses, so no new package enters the lockfile.
+x509-parser = "0.18"
 
 [dev-dependencies]
 tunnello-proto.workspace = true
