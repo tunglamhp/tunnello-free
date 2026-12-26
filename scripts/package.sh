@@ -18,11 +18,19 @@
 # install.sh re-verifies it after extraction, before switching the
 # `current` symlink or running any binary.
 #
-# Signing: if TUNNELLO_MINISIGN_SECRET_KEY points at an existing
-# minisign secret key file (created offline by the operator — this
-# script never generates a key) and minisign is installed, SHA256SUMS
-# is signed to SHA256SUMS.minisig. Without it the package is unsigned
-# and says so loudly; see docs/install.md (signing BLOCK).
+# Signing (dual-sign, lab.8): if TUNNELLO_MINISIGN_SECRET_KEY points
+# at an existing Ed25519 minisign secret key file (created offline by
+# the operator — this script never generates a key) and minisign is
+# installed, both checksum files are signed to `.minisig`. The
+# Ed25519 leg is mandatory: minisign 2.x `-G` defaults to SLH-DSA, so
+# the Ed25519 key must be generated with `-E`; a wrong-algorithm key
+# in either variable refuses before anything is built. Optionally,
+# TUNNELLO_MINISIGN2_SECRET_KEY points at an SLH-DSA (minisign2,
+# minisign >= 2.0) secret key and adds `.minisig2` signatures next to
+# both checksum files — the post-quantum leg install.sh verifies
+# fail-closed when present. SLH-DSA never signs alone. Without the
+# Ed25519 variable the package is unsigned and says so loudly; see
+# docs/install.md (signing BLOCK).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,8 +59,15 @@ Usage: scripts/package.sh [options]
   --wait-load <sec>  wait this long for load1 < 6 before building (default 600)
   -h, --help         this help
 Environment:
-  TUNNELLO_MINISIGN_SECRET_KEY  path to an existing minisign secret key;
-                                when set, SHA256SUMS is signed (never generated)
+  TUNNELLO_MINISIGN_SECRET_KEY  path to an existing Ed25519 minisign
+                                secret key (RW...); when set, both
+                                checksum files are signed to .minisig
+                                (never generated)
+  TUNNELLO_MINISIGN2_SECRET_KEY path to an existing SLH-DSA minisign2
+                                secret key (U0..., minisign >= 2.0);
+                                optional second leg, adds .minisig2
+                                next to both checksum files; requires
+                                TUNNELLO_MINISIGN_SECRET_KEY
   TUNNELLO_BUILD_LOCK_WAIT_SECS seconds to wait for the build lock
                                 /tmp/tunnello-build.lock (default 600);
                                 on timeout the script fails with a clear
@@ -76,6 +91,32 @@ while [ $# -gt 0 ]; do
 done
 
 die() { echo "package.sh: error: $*" >&2; exit 1; }
+
+# Signing keys are validated before any build/staging so a
+# wrong-algorithm or half-configured dual-sign setup fails fast and
+# produces nothing. Algorithm pinning uses the base64 prefix of the
+# secret-key line: Ed25519 RW..., SLH-DSA (minisign2) U0...
+if [ -n "${TUNNELLO_MINISIGN2_SECRET_KEY:-}" ] && [ -z "${TUNNELLO_MINISIGN_SECRET_KEY:-}" ]; then
+  die "TUNNELLO_MINISIGN2_SECRET_KEY (SLH-DSA) set without TUNNELLO_MINISIGN_SECRET_KEY (Ed25519): the Ed25519 leg is mandatory and SLH-DSA never signs alone; refusing"
+fi
+if [ -n "${TUNNELLO_MINISIGN_SECRET_KEY:-}" ]; then
+  [ -f "$TUNNELLO_MINISIGN_SECRET_KEY" ] \
+    || die "TUNNELLO_MINISIGN_SECRET_KEY is set but not a file: $TUNNELLO_MINISIGN_SECRET_KEY"
+  command -v minisign >/dev/null 2>&1 \
+    || die "TUNNELLO_MINISIGN_SECRET_KEY is set but minisign is not installed; refusing to ship unsigned silently"
+  case "$(sed -n '2p' "$TUNNELLO_MINISIGN_SECRET_KEY")" in
+    RW*) ;;
+    *) die "TUNNELLO_MINISIGN_SECRET_KEY is not an Ed25519 minisign key (base64 RW...); minisign 2.x -G defaults to SLH-DSA — generate the Ed25519 leg with -E. Refusing to sign." ;;
+  esac
+fi
+if [ -n "${TUNNELLO_MINISIGN2_SECRET_KEY:-}" ]; then
+  [ -f "$TUNNELLO_MINISIGN2_SECRET_KEY" ] \
+    || die "TUNNELLO_MINISIGN2_SECRET_KEY is set but not a file: $TUNNELLO_MINISIGN2_SECRET_KEY"
+  case "$(sed -n '2p' "$TUNNELLO_MINISIGN2_SECRET_KEY")" in
+    U0*) ;;
+    *) die "TUNNELLO_MINISIGN2_SECRET_KEY is not an SLH-DSA minisign2 key (base64 U0...); refusing to sign" ;;
+  esac
+fi
 
 CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
 [ -n "$CARGO_VERSION" ] || die "cannot read workspace version from Cargo.toml"
@@ -241,22 +282,36 @@ install -m 0755 scripts/uninstall.sh "$OUT_DIR/uninstall.sh"
 (cd "$OUT_DIR" && sha256sum "$PKG_NAME.tar.gz" install.sh uninstall.sh >SHA256SUMS)
 (cd "$OUT_DIR" && sha256sum "$PKG_NAME.tar.gz" >"$PKG_NAME.tar.gz.sha256")
 
+# Drop stale signatures from a reused out-dir first: a leftover
+# .minisig/.minisig2 from an earlier run must never ride along with
+# fresh checksums (install.sh refuses unverifiable signatures).
+rm -f "$OUT_DIR/SHA256SUMS.minisig" "$OUT_DIR/SHA256SUMS.minisig2" \
+      "$OUT_DIR/$PKG_NAME.tar.gz.sha256.minisig" \
+      "$OUT_DIR/$PKG_NAME.tar.gz.sha256.minisig2"
+
 SIGNED=0
+SIGNED2=0
 if [ -n "${TUNNELLO_MINISIGN_SECRET_KEY:-}" ]; then
-  [ -f "$TUNNELLO_MINISIGN_SECRET_KEY" ] \
-    || die "TUNNELLO_MINISIGN_SECRET_KEY is set but not a file: $TUNNELLO_MINISIGN_SECRET_KEY"
-  command -v minisign >/dev/null 2>&1 \
-    || die "TUNNELLO_MINISIGN_SECRET_KEY is set but minisign is not installed; refusing to ship unsigned silently"
   # Sign both checksum files: install.sh prefers <tarball>.sha256 and
   # falls back to SHA256SUMS, and either must be verifiable.
   minisign -S -s "$TUNNELLO_MINISIGN_SECRET_KEY" \
     -m "$OUT_DIR/SHA256SUMS" -x "$OUT_DIR/SHA256SUMS.minisig" \
-    || die "minisign signing of SHA256SUMS failed"
+    || die "minisign Ed25519 signing of SHA256SUMS failed"
   minisign -S -s "$TUNNELLO_MINISIGN_SECRET_KEY" \
     -m "$OUT_DIR/$PKG_NAME.tar.gz.sha256" \
     -x "$OUT_DIR/$PKG_NAME.tar.gz.sha256.minisig" \
-    || die "minisign signing of .sha256 file failed"
+    || die "minisign Ed25519 signing of .sha256 file failed"
   SIGNED=1
+  if [ -n "${TUNNELLO_MINISIGN2_SECRET_KEY:-}" ]; then
+    minisign -S -s "$TUNNELLO_MINISIGN2_SECRET_KEY" \
+      -m "$OUT_DIR/SHA256SUMS" -x "$OUT_DIR/SHA256SUMS.minisig2" \
+      || die "minisign SLH-DSA signing of SHA256SUMS failed (SLH-DSA needs minisign >= 2.0)"
+    minisign -S -s "$TUNNELLO_MINISIGN2_SECRET_KEY" \
+      -m "$OUT_DIR/$PKG_NAME.tar.gz.sha256" \
+      -x "$OUT_DIR/$PKG_NAME.tar.gz.sha256.minisig2" \
+      || die "minisign SLH-DSA signing of .sha256 file failed (SLH-DSA needs minisign >= 2.0)"
+    SIGNED2=1
+  fi
 else
   echo "package.sh: WARNING: package is UNSIGNED (no TUNNELLO_MINISIGN_SECRET_KEY)." >&2
   echo "package.sh: signing is BLOCKED on the operator creating a minisign key offline; see docs/install.md." >&2
@@ -270,4 +325,5 @@ echo "tarball_size_bytes=$SIZE"
 echo "tarball_sha256=$SHA"
 echo "sha256sums=$OUT_DIR/SHA256SUMS"
 echo "signed=$SIGNED"
+echo "signed2=$SIGNED2"
 echo "include_echo=$INCLUDE_ECHO"

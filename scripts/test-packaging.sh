@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tunnello packaging staging test — 13 checks, sandbox only.
+# Tunnello packaging staging test — 14 checks, sandbox only.
 #
 # Runs entirely in a temp directory: packages release binaries
 # (broker+client+acme+echo), installs from a loopback http server and
@@ -11,9 +11,11 @@
 #
 # Execution order note: check 11 (rollback) runs before check 10
 # (uninstall) because uninstall removes the versions rollback needs;
-# the final table is printed in numeric order 1..13. Check 13 covers
+# the final table is printed in numeric order 1..14. Check 13 covers
 # the QC Wave 2 SL-1/SL-3/SL-5 regressions (https redirect downgrade,
-# MANIFEST extra/unsafe entries, build-lock timeout).
+# MANIFEST extra/unsafe entries, build-lock timeout). Check 14 covers
+# dual-sign (lab.8): Ed25519 `.minisig` mandatory + SLH-DSA
+# `.minisig2` optional leg, fail-closed both ways, TEST keys only.
 # Exit code is nonzero if any check FAILs. Tokens are never printed
 # and token/store files are deleted during cleanup.
 set -uo pipefail
@@ -70,7 +72,9 @@ kill_procs() {
 
 cleanup() {
   kill_procs
-  # Secrets never survive the test, even with --keep-work.
+  # Secrets never survive the test, even with --keep-work. TEST
+  # minisign secret keys (checks 12/14) are shredded, not just removed.
+  shred -u "$WORK"/minisign-test/*.key "$WORK"/dual-sign/*.key 2>/dev/null || true
   rm -f "$WORK/token.txt" "$WORK/store.json" "$WORK/tls-ca-key.pem" "$WORK/tls-key.pem" \
         "$PREFIX/var/lib/tunnello/tokens.json" \
         "$PREFIX"/var/lib/tunnello/tokens.json.slug-freeze.json 2>/dev/null || true
@@ -552,10 +556,15 @@ check12() {
   fi
   local extra="minisign tool absent on this host, positive verify sub-check skipped (signing BLOCK)"
   if command -v minisign >/dev/null 2>&1; then
-    # One-time test key inside the sandbox only; deleted with the work dir.
-    local kdir="$WORK/minisign-test"
+    # One-time TEST Ed25519 key inside the sandbox only; shredded in
+    # cleanup. minisign 2.x -G defaults to SLH-DSA, so the Ed25519
+    # leg needs -E there (older minisign has no -E and is Ed25519-only).
+    local kdir="$WORK/minisign-test" gen_args=()
     mkdir -p "$kdir"
-    if minisign -G -p "$kdir/test.pub" -s "$kdir/test.key" -W >>"$LOG" 2>&1 \
+    case "$(minisign -v 2>&1 | awk '{print $2}')" in
+      [2-9].*|[1-9][0-9].*) gen_args=(-E) ;;
+    esac
+    if minisign -G "${gen_args[@]}" -p "$kdir/test.pub" -s "$kdir/test.key" -W >>"$LOG" 2>&1 \
        && cp "$DIST/SHA256SUMS" "$kdir/SHA256SUMS" \
        && minisign -S -s "$kdir/test.key" -m "$kdir/SHA256SUMS" \
             -x "$kdir/SHA256SUMS.minisig" >>"$LOG" 2>&1; then
@@ -564,7 +573,7 @@ check12() {
            --minisign-pubkey "$kdir/test.pub" --require-signature \
            --prefix "$WORK/prefix-sig-ok" >"$WORK/check12-ok.log" 2>&1 \
          && [ -x "$WORK/prefix-sig-ok/bin/tunnello-broker" ]; then
-        extra="minisign hook verified with one-time sandbox test key (deleted after run)"
+        extra="minisign Ed25519 hook verified with one-time sandbox TEST key (shredded after run)"
       else
         record 12 FAIL "minisign positive verify path failed; see check12-ok.log"
         return 1
@@ -714,6 +723,147 @@ PY
   return 0
 }
 
+# -------------------------------------------------------------- check 14
+# Dual-sign (lab.8): package.sh signs Ed25519 `.minisig` (mandatory
+# leg) + SLH-DSA `.minisig2` (optional leg) with TEST keys only;
+# install.sh --require-signature2 verifies both, and every negative
+# (tamper / wrong key / missing leg / swapped legs / unverifiable
+# .minisig2) refuses without creating the prefix.
+check14() {
+  if ! command -v minisign >/dev/null 2>&1; then
+    record 14 PASS "minisign tool absent on this host, dual-sign sub-checks skipped (signing BLOCK)"
+    return 0
+  fi
+  local ver major
+  ver="$(minisign -v 2>&1 | awk '{print $2}')"
+  major="${ver%%.*}"
+  if [ "$major" -lt 2 ] 2>/dev/null; then
+    record 14 PASS "minisign $ver < 2.0 has no SLH-DSA, dual-sign sub-checks skipped (Ed25519 leg covered by check 12)"
+    return 0
+  fi
+  local kdir="$WORK/dual-sign" dist="$WORK/dist-dual" fail=""
+  mkdir -p "$kdir"
+  # TEST keys only, no password, sandbox-only; shredded in cleanup.
+  minisign -G -E -W -f -p "$kdir/ed.pub" -s "$kdir/ed.key" >>"$LOG" 2>&1 \
+    && minisign -G -W -f -p "$kdir/pq.pub" -s "$kdir/pq.key" >>"$LOG" 2>&1 \
+    && minisign -G -E -W -f -p "$kdir/ed-wrong.pub" -s "$kdir/ed-wrong.key" >>"$LOG" 2>&1 \
+    && minisign -G -W -f -p "$kdir/pq-wrong.pub" -s "$kdir/pq-wrong.key" >>"$LOG" 2>&1 \
+    || { record 14 FAIL "TEST key generation failed (minisign $ver)"; return 1; }
+  chmod 600 "$kdir"/*.key
+
+  # package.sh algorithm pinning refuses before producing anything:
+  # SLH-DSA alone, SLH key in the Ed25519 slot, Ed key in the SLH slot.
+  local bad_env
+  for bad_env in pq-only pq-in-ed-slot ed-in-pq-slot; do
+    case "$bad_env" in
+      pq-only)       env TUNNELLO_MINISIGN2_SECRET_KEY="$kdir/pq.key" \
+                       bash scripts/package.sh --skip-build --include-echo \
+                       --out-dir "$WORK/dist-$bad_env" >"$WORK/check14-$bad_env.log" 2>&1 ;;
+      pq-in-ed-slot) env TUNNELLO_MINISIGN_SECRET_KEY="$kdir/pq.key" \
+                       bash scripts/package.sh --skip-build --include-echo \
+                       --out-dir "$WORK/dist-$bad_env" >"$WORK/check14-$bad_env.log" 2>&1 ;;
+      ed-in-pq-slot) env TUNNELLO_MINISIGN_SECRET_KEY="$kdir/ed.key" \
+                       TUNNELLO_MINISIGN2_SECRET_KEY="$kdir/ed.key" \
+                       bash scripts/package.sh --skip-build --include-echo \
+                       --out-dir "$WORK/dist-$bad_env" >"$WORK/check14-$bad_env.log" 2>&1 ;;
+    esac
+    if [ $? -eq 0 ]; then
+      fail="$fail package.sh accepted $bad_env;"
+    elif [ -e "$WORK/dist-$bad_env" ]; then
+      fail="$fail package.sh $bad_env refused but produced output;"
+    fi
+  done
+
+  # Dual-signed package (existing release binaries, --skip-build).
+  if ! TUNNELLO_MINISIGN_SECRET_KEY="$kdir/ed.key" \
+       TUNNELLO_MINISIGN2_SECRET_KEY="$kdir/pq.key" \
+       bash scripts/package.sh --skip-build --include-echo \
+       --out-dir "$dist" >"$WORK/check14-package.log" 2>&1; then
+    record 14 FAIL "dual-sign package.sh failed; see check14-package.log"
+    tail -n 20 "$WORK/check14-package.log" | tee -a "$LOG"
+    return 1
+  fi
+  local dtarball dname
+  dtarball="$(sed -n 's/^tarball=//p' "$WORK/check14-package.log" | head -n1)"
+  dname="$(basename "$dtarball")"
+  grep -qx 'signed=1' "$WORK/check14-package.log" || fail="$fail signed!=1;"
+  grep -qx 'signed2=1' "$WORK/check14-package.log" || fail="$fail signed2!=1;"
+  local f
+  for f in SHA256SUMS.minisig SHA256SUMS.minisig2 \
+           "$dname.sha256.minisig" "$dname.sha256.minisig2"; do
+    [ -f "$dist/$f" ] || fail="$fail missing $f;"
+  done
+  local ed_sig_size pq_sig_size
+  ed_sig_size="$(stat -c %s "$dist/SHA256SUMS.minisig" 2>/dev/null || echo 0)"
+  pq_sig_size="$(stat -c %s "$dist/SHA256SUMS.minisig2" 2>/dev/null || echo 0)"
+  [ "$ed_sig_size" -lt 1024 ] || fail="$fail Ed25519 sig ${ed_sig_size}B not <1KiB;"
+  [ "$pq_sig_size" -gt 5120 ] || fail="$fail SLH-DSA sig ${pq_sig_size}B not >5KiB;"
+
+  # Positive: both legs verify (default <tarball>.sha256 path).
+  if bash scripts/install.sh --tarball "$dtarball" \
+       --minisign-pubkey "$kdir/ed.pub" --minisign2-pubkey "$kdir/pq.pub" \
+       --require-signature2 --prefix "$WORK/prefix-dual-ok" \
+       >"$WORK/check14-ok.log" 2>&1 \
+     && grep -q 'minisign Ed25519 signature verified' "$WORK/check14-ok.log" \
+     && grep -q 'minisign SLH-DSA signature verified' "$WORK/check14-ok.log" \
+     && [ -x "$WORK/prefix-dual-ok/bin/tunnello-broker" ]; then
+    :
+  else
+    fail="$fail dual-sign positive install failed (see check14-ok.log);"
+  fi
+
+  # Negatives on copies of the dual-signed dist (explicit SHA256SUMS
+  # path): each must refuse and must not create the prefix.
+  local case_name vdir
+  for case_name in tamper-sig2 tamper-sums wrong-pqpub wrong-edpub \
+                   missing-sig2 missing-sig sig2-no-pubkey swapped-legs \
+                   edpub-as-pqpub; do
+    vdir="$WORK/dual-$case_name"
+    mkdir -p "$vdir"
+    cp "$dist/$dname" "$dist/SHA256SUMS" "$dist/SHA256SUMS.minisig" \
+       "$dist/SHA256SUMS.minisig2" "$vdir/"
+    local pub_args=(--minisign-pubkey "$kdir/ed.pub" --minisign2-pubkey "$kdir/pq.pub")
+    case "$case_name" in
+      tamper-sig2)  python3 - "$vdir/SHA256SUMS.minisig2" <<'PY'
+import sys
+path = sys.argv[1]
+lines = open(path).read().splitlines(True)
+sig = list(lines[1].rstrip('\n'))
+sig[200] = 'A' if sig[200] != 'A' else 'B'  # keep U0 prefix: crypto must catch it
+lines[1] = ''.join(sig) + '\n'
+open(path, 'w').write(''.join(lines))
+PY
+        ;;
+      tamper-sums)  printf 'x' >>"$vdir/SHA256SUMS" ;;
+      wrong-pqpub)  pub_args=(--minisign-pubkey "$kdir/ed.pub" --minisign2-pubkey "$kdir/pq-wrong.pub") ;;
+      wrong-edpub)  pub_args=(--minisign-pubkey "$kdir/ed-wrong.pub" --minisign2-pubkey "$kdir/pq.pub") ;;
+      missing-sig2) rm -f "$vdir/SHA256SUMS.minisig2" ;;
+      missing-sig)  rm -f "$vdir/SHA256SUMS.minisig" ;;
+      sig2-no-pubkey) pub_args=(--minisign-pubkey "$kdir/ed.pub") ;;
+      swapped-legs)
+        mv "$vdir/SHA256SUMS.minisig" "$vdir/swap.tmp"
+        mv "$vdir/SHA256SUMS.minisig2" "$vdir/SHA256SUMS.minisig"
+        mv "$vdir/swap.tmp" "$vdir/SHA256SUMS.minisig2" ;;
+      edpub-as-pqpub) pub_args=(--minisign-pubkey "$kdir/ed.pub" --minisign2-pubkey "$kdir/ed.pub") ;;
+    esac
+    if bash scripts/install.sh --tarball "$vdir/$dname" \
+         --checksum "$vdir/SHA256SUMS" "${pub_args[@]}" \
+         --require-signature --prefix "$WORK/prefix-dual-$case_name" \
+         >"$WORK/check14-$case_name.log" 2>&1; then
+      fail="$fail $case_name unexpectedly installed;"
+    elif [ -e "$WORK/prefix-dual-$case_name" ]; then
+      fail="$fail $case_name refused but prefix was created;"
+    fi
+  done
+
+  if [ -n "$fail" ]; then
+    record 14 FAIL "dual-sign (minisign $ver):$fail"
+    return 1
+  fi
+  record 14 PASS "dual-sign minisign $ver TEST keys: signed=1 signed2=1, Ed25519 sig ${ed_sig_size}B + SLH-DSA sig ${pq_sig_size}B, both legs verified on install; 9 negatives (tamper-sig2/sums, wrong ed/pq pubkey, missing sig/sig2, sig2 without pubkey, swapped legs, ed pubkey as pq) + 3 package.sh key-slot refusals all refused, prefixes not created; TEST keys shredded in cleanup"
+  return 0
+}
+
 # -------------------------------------------------------------------- run
 log "test-packaging: work=$WORK load=$(cat /proc/loadavg)"
 check1 || true
@@ -739,15 +889,16 @@ if [ "${RESULT[1]:-FAIL}" = "PASS" ]; then
   fi
   check12 || true
   check13 || true
+  check14 || true
 else
-  for n in 2 3 4 5 6 7 8 9 10 11 12 13; do record "$n" FAIL "skipped: package (check 1) failed"; done
+  for n in 2 3 4 5 6 7 8 9 10 11 12 13 14; do record "$n" FAIL "skipped: package (check 1) failed"; done
 fi
 
 PASS_COUNT=0
 FAIL_COUNT=0
 echo
 echo "================ test-packaging results ================"
-for n in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
+for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
   printf 'check %-2s %-4s %s\n' "$n" "${RESULT[$n]:-FAIL}" "${DETAIL[$n]:-not run}"
   if [ "${RESULT[$n]:-FAIL}" = "PASS" ]; then
     PASS_COUNT=$((PASS_COUNT + 1))
@@ -756,7 +907,7 @@ for n in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
   fi
 done
 echo "========================================================="
-echo "total: $PASS_COUNT PASS / $FAIL_COUNT FAIL (of 13)"
+echo "total: $PASS_COUNT PASS / $FAIL_COUNT FAIL (of 14)"
 [ -n "$INSTALL_SECS" ] && echo "install_time_seconds=$INSTALL_SECS"
 [ -n "$UPGRADE_SECS" ] && echo "upgrade_time_seconds=$UPGRADE_SECS"
 echo "work_dir=$WORK"

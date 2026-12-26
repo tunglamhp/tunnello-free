@@ -12,6 +12,16 @@
 #     the key, signature, or minisign tool is missing. Production
 #     signing is BLOCKED until the operator creates a key offline;
 #     this script never generates one.
+#   * Dual-sign (lab.8): the Ed25519 `.minisig` leg is mandatory; the
+#     SLH-DSA post-quantum `.minisig2` leg (minisign >= 2.0) is
+#     optional to publish but fail-closed to consume — a configured
+#     SLH-DSA pubkey makes `.minisig2` mandatory (missing or
+#     unverifiable, including a minisign too old for SLH-DSA, refuses:
+#     no silent downgrade), a present `.minisig2` with no SLH-DSA
+#     pubkey configured refuses (an unverifiable signature is never
+#     ignored), and the SLH-DSA leg never stands alone without the
+#     Ed25519 leg. Algorithm prefixes are pinned (Ed25519 pubkey RW /
+#     signature R[UW]; SLH-DSA U0) so swapped legs refuse.
 #   * Tarball entries with absolute paths, "..", symlinks, hardlinks,
 #     or device/fifo nodes are refused. MANIFEST per-file hashes are
 #     re-verified after extraction, before the `current` symlink moves;
@@ -39,8 +49,11 @@ REPO="${TUNNELLO_REPO:-}"
 TARGET=""
 CHECKSUM_SRC=""
 SIGNATURE_SRC=""
+SIGNATURE2_SRC=""
 MINISIGN_PUBKEY="${TUNNELLO_MINISIGN_PUBKEY:-}"
+MINISIGN2_PUBKEY="${TUNNELLO_MINISIGN2_PUBKEY:-}"
 REQUIRE_SIGNATURE=0
+REQUIRE_SIGNATURE2=0
 PREFIX=""
 PREFIX_GIVEN=0
 CONFIG_DIR=""
@@ -69,11 +82,20 @@ Source (exactly one):
   --target <triple>   target triple for --version (default: this host)
   --checksum <src>    SHA256SUMS or .sha256 file/URL
                       (default: <tarball>.sha256, then sibling SHA256SUMS)
-  --signature <src>   minisign signature of SHA256SUMS
+  --signature <src>   Ed25519 minisign signature of the checksum file
                       (default: <checksum>.minisig / SHA256SUMS.minisig)
-  --minisign-pubkey <file|key>  verify signature before trusting checksums
+  --signature2 <src>  SLH-DSA minisign signature of the checksum file
+                      (default: <checksum>.minisig2 / SHA256SUMS.minisig2)
+  --minisign-pubkey <file|key>  Ed25519 public key (RW...); verify the
+                      .minisig leg before trusting checksums
                       (or env TUNNELLO_MINISIGN_PUBKEY)
-  --require-signature refuse to install without a verified signature
+  --minisign2-pubkey <file|key> SLH-DSA public key (U0..., minisign
+                      >= 2.0); when set, the .minisig2 leg is mandatory
+                      (or env TUNNELLO_MINISIGN2_PUBKEY)
+  --require-signature refuse to install without a verified Ed25519
+                      signature
+  --require-signature2 refuse unless BOTH legs verify (implies
+                      --require-signature; needs --minisign2-pubkey)
   --allow-insecure-http  allow http:// for non-loopback (not recommended)
 
 Destination:
@@ -109,8 +131,11 @@ while [ $# -gt 0 ]; do
     --target) TARGET="${2:?--target needs a value}"; shift 2 ;;
     --checksum) CHECKSUM_SRC="${2:?--checksum needs a value}"; shift 2 ;;
     --signature) SIGNATURE_SRC="${2:?--signature needs a value}"; shift 2 ;;
+    --signature2) SIGNATURE2_SRC="${2:?--signature2 needs a value}"; shift 2 ;;
     --minisign-pubkey) MINISIGN_PUBKEY="${2:?--minisign-pubkey needs a value}"; shift 2 ;;
+    --minisign2-pubkey) MINISIGN2_PUBKEY="${2:?--minisign2-pubkey needs a value}"; shift 2 ;;
     --require-signature) REQUIRE_SIGNATURE=1; shift ;;
+    --require-signature2) REQUIRE_SIGNATURE2=1; REQUIRE_SIGNATURE=1; shift ;;
     --allow-insecure-http) ALLOW_INSECURE_HTTP=1; shift ;;
     --prefix) PREFIX="${2:?--prefix needs a value}"; PREFIX_GIVEN=1; shift 2 ;;
     --config-dir) CONFIG_DIR="${2:?--config-dir needs a value}"; shift 2 ;;
@@ -463,12 +488,42 @@ if [ -z "$CHECKSUM_KIND" ]; then
 fi
 
 # ------------------------------------------- signature (before trusting sums)
+# Dual-sign (lab.8): Ed25519 `.minisig` mandatory leg + SLH-DSA
+# `.minisig2` optional leg, fail-closed both ways (see header).
+pubkey_b64() { # <pubkey-file|raw-key> -> base64 key line
+  if [ -f "$1" ]; then sed -n '2p' "$1" | tr -d ' \r'; else printf '%s' "$1"; fi
+}
+sig_b64() { sed -n '2p' "$1" | tr -d ' \r'; } # <signature-file>
+verify_minisig() { # <pubkey-file|raw-key> <sig-file> <label>
+  if [ -f "$1" ]; then
+    minisign -V -p "$1" -m "$CHECKSUM_FILE" -x "$2" >/dev/null
+  else
+    minisign -V -P "$1" -m "$CHECKSUM_FILE" -x "$2" >/dev/null
+  fi || die "minisign $3 signature verification FAILED for checksum file (wrong key, tampered checksum/signature, or minisign too old for the algorithm); refusing. Nothing was written to $PREFIX."
+}
+
+if [ -n "$SIGNATURE_SRC" ] && [ -z "$MINISIGN_PUBKEY" ]; then
+  die "--signature given but no Ed25519 public key (--minisign-pubkey / TUNNELLO_MINISIGN_PUBKEY) to verify it with; refusing to ignore an unverifiable signature. Nothing was written to $PREFIX."
+fi
+if [ -n "$SIGNATURE2_SRC" ] && [ -z "$MINISIGN2_PUBKEY" ]; then
+  die "--signature2 given but no SLH-DSA public key (--minisign2-pubkey / TUNNELLO_MINISIGN2_PUBKEY) to verify it with; refusing to ignore an unverifiable signature. Nothing was written to $PREFIX."
+fi
+if [ -n "$MINISIGN2_PUBKEY" ] && [ -z "$MINISIGN_PUBKEY" ]; then
+  die "SLH-DSA public key configured without the Ed25519 public key; the Ed25519 leg is mandatory and SLH-DSA never stands alone. Nothing was written to $PREFIX."
+fi
 if [ "$REQUIRE_SIGNATURE" = "1" ] && [ -z "$MINISIGN_PUBKEY" ]; then
   die "--require-signature given but no minisign public key (--minisign-pubkey / TUNNELLO_MINISIGN_PUBKEY); refusing. Production signing is BLOCKED until the operator creates a key offline. Nothing was written to $PREFIX."
+fi
+if [ "$REQUIRE_SIGNATURE2" = "1" ] && [ -z "$MINISIGN2_PUBKEY" ]; then
+  die "--require-signature2 given but no SLH-DSA public key (--minisign2-pubkey / TUNNELLO_MINISIGN2_PUBKEY); refusing. Nothing was written to $PREFIX."
 fi
 if [ -n "$MINISIGN_PUBKEY" ]; then
   command -v minisign >/dev/null 2>&1 \
     || die "minisign public key given but minisign tool is not installed; refusing to skip signature verification. Nothing was written to $PREFIX."
+  case "$(pubkey_b64 "$MINISIGN_PUBKEY")" in
+    RW*) ;;
+    *) die "Ed25519 public key expected for --minisign-pubkey (base64 RW...); refusing a wrong-algorithm key. Nothing was written to $PREFIX." ;;
+  esac
   SIG_FILE="$WORK/checksum.minisig"
   if [ -n "$SIGNATURE_SRC" ]; then
     fetch "$SIGNATURE_SRC" "$SIG_FILE" || die "cannot fetch signature: $SIGNATURE_SRC"
@@ -476,17 +531,42 @@ if [ -n "$MINISIGN_PUBKEY" ]; then
     # SHA256SUMS.minisig next to the checksum source; for a .sha256
     # checksum the signature covers that file (<checksum>.minisig).
     if ! try_fetch "${CHECKSUM_SRC}.minisig" "$SIG_FILE"; then
-      die "no signature found at ${CHECKSUM_SRC}.minisig; refusing. Nothing was written to $PREFIX."
+      die "no Ed25519 signature found at ${CHECKSUM_SRC}.minisig; refusing. Nothing was written to $PREFIX."
     fi
   fi
-  if [ -f "$MINISIGN_PUBKEY" ]; then
-    minisign -V -p "$MINISIGN_PUBKEY" -m "$CHECKSUM_FILE" -x "$SIG_FILE" >/dev/null \
-      || die "minisign signature verification FAILED for checksum file; refusing. Nothing was written to $PREFIX."
-  else
-    minisign -V -P "$MINISIGN_PUBKEY" -m "$CHECKSUM_FILE" -x "$SIG_FILE" >/dev/null \
-      || die "minisign signature verification FAILED for checksum file; refusing. Nothing was written to $PREFIX."
+  case "$(sig_b64 "$SIG_FILE")" in
+    R[UW]*) ;;
+    *) die "signature at ${SIGNATURE_SRC:-${CHECKSUM_SRC}.minisig} is not an Ed25519 minisign signature (base64 R[UW]...); refusing. Nothing was written to $PREFIX." ;;
+  esac
+  verify_minisig "$MINISIGN_PUBKEY" "$SIG_FILE" "Ed25519"
+  note "minisign Ed25519 signature verified"
+  # SLH-DSA leg: probe the default location next to the checksum
+  # source (one extra request on https; a 404 means Ed25519-only).
+  SIG2_FILE="$WORK/checksum.minisig2"
+  HAVE_SIG2=0
+  if [ -n "$SIGNATURE2_SRC" ]; then
+    fetch "$SIGNATURE2_SRC" "$SIG2_FILE" || die "cannot fetch signature2: $SIGNATURE2_SRC"
+    HAVE_SIG2=1
+  elif try_fetch "${CHECKSUM_SRC}.minisig2" "$SIG2_FILE"; then
+    HAVE_SIG2=1
   fi
-  note "minisign signature verified"
+  if [ -n "$MINISIGN2_PUBKEY" ]; then
+    case "$(pubkey_b64 "$MINISIGN2_PUBKEY")" in
+      U0*) ;;
+      *) die "SLH-DSA public key expected for --minisign2-pubkey (base64 U0..., minisign >= 2.0); refusing a wrong-algorithm key. Nothing was written to $PREFIX." ;;
+    esac
+    if [ "$HAVE_SIG2" != "1" ]; then
+      die "SLH-DSA public key configured but no .minisig2 signature found at ${CHECKSUM_SRC}.minisig2; refusing to downgrade to Ed25519-only. Nothing was written to $PREFIX."
+    fi
+    case "$(sig_b64 "$SIG2_FILE")" in
+      U0*) ;;
+      *) die "signature2 at ${SIGNATURE2_SRC:-${CHECKSUM_SRC}.minisig2} is not an SLH-DSA minisign signature (base64 U0...); refusing. Nothing was written to $PREFIX." ;;
+    esac
+    verify_minisig "$MINISIGN2_PUBKEY" "$SIG2_FILE" "SLH-DSA"
+    note "minisign SLH-DSA signature verified (dual-sign)"
+  elif [ "$HAVE_SIG2" = "1" ]; then
+    die "package carries an SLH-DSA signature (.minisig2) but no SLH-DSA public key is configured (--minisign2-pubkey / TUNNELLO_MINISIGN2_PUBKEY); refusing to ignore an unverifiable signature. Nothing was written to $PREFIX."
+  fi
 elif [ "$REQUIRE_SIGNATURE" = "1" ]; then
   die "--require-signature given but signature verification did not run; refusing"
 else
