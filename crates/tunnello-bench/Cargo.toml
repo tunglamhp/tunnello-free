@@ -1,0 +1,17 @@
+[package]
+name = "tunnello-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Tunnello integration harness + loopback benchmark (Wave 1): real broker + client + echo in-process"
+
+[dependencies]
+tunnello-proto.workspace = true
+tunnello-broker = { path = "../tunnello-broker" }
+tunnello-client = { path = "../tunnello-client" }
+tunnello-echo = { path = "../tunnello-echo" }
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true

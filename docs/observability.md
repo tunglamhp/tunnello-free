@@ -1,0 +1,191 @@
+# Tunnello — Observability (metrics, health, log, doctor)
+
+Trạng thái: Wave 3, đang xây lại, **chưa phát hành**. Tài liệu này mô tả
+crate `tunnello-obs` và cách broker/dashboard đã gắn nó: `/metrics`,
+`/healthz`, `/readyz` chạy trên cổng quản trị của broker (xem
+`docs/dashboard.md`). Crate không tự mở cổng mạng.
+
+## Nguyên tắc riêng tư (không thương lượng)
+
+- **Không danh tính tenant trong bất kỳ đầu ra nào**: metrics, health,
+  log và doctor không chứa slug, token, địa chỉ IP, hostname khách,
+  e-mail hay nội dung traffic.
+- Số liệu theo từng tài khoản chỉ nằm sau xác thực của dashboard.
+  Metrics/doctor chỉ có số tổng hợp (đếm, tỉ lệ, phần trăm).
+- Không tuyên bố "no-log" tuyệt đối. Tuyên bố trung thực là: log sự
+  kiện vận hành đã redact, không log nội dung; log phiên của broker
+  không chứa slug/session id/token id/IP nguồn. Audit trong kho
+  SQLite (sự kiện + token id, chi tiết không danh tính) có retention
+  cấu hình được, **mặc định 90 ngày** (`--audit-retention-days`,
+  prune lúc khởi động + hằng ngày + `audit prune` thủ công; xem
+  `docs/token-quota.md` mục 5). Thời gian giữ log file của hệ thống
+  do operator cấu hình và phải khớp tuyên bố công khai.
+- Endpoint metrics/health là **quản trị**: chỉ bind loopback hoặc sau
+  xác thực + allowlist, không bao giờ public cùng cổng tunnel.
+
+## Metrics
+
+Định dạng text exposition của Prometheus (0.0.4), render bằng
+`Metrics::render_prometheus()`. Mọi giá trị label lấy từ enum đóng
+trong code — không có API nhận label tự do — nên số series bị chặn cứng
+ở `MAX_SERIES = 79` bất kể số tenant/phiên. Label duy nhất không phải
+enum là `version` trên `tunnello_build_info`, lấy từ hằng số biên dịch
+và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn.
+
+| Metric | Loại | Label (giá trị cố định) | Ý nghĩa |
+|---|---|---|---|
+| `tunnello_build_info` | gauge | `component`, `version` | Thông tin bản dựng |
+| `tunnello_up` | gauge | `component` | Tiến trình đang chạy |
+| `tunnello_ready` | gauge | `component` | Sẵn sàng nhận việc mới (theo readiness) |
+| `tunnello_sessions_total` | counter | `result`: accepted/auth_failed/quota_exceeded/slug_unavailable/rate_limited/internal_error | Lượt phiên control-channel |
+| `tunnello_streams_total` | counter | `protocol`: http/tcp × `result`: ok/upstream_error/timeout/quota_exceeded/internal_error | Stream đã kết thúc |
+| `tunnello_bytes_total` | counter | `direction`: in/out × `protocol` | Byte payload đã chuyển |
+| `tunnello_auth_failures_total` | counter | `reason`: invalid/expired/revoked/rate_limited | Lý do nội bộ tổng hợp; client vẫn nhận lỗi đồng nhất |
+| `tunnello_active_sessions` | gauge | — | Phiên đang nối |
+| `tunnello_active_streams` | gauge | `protocol` | Stream đang mở |
+| `tunnello_cert_expiry_seconds` | gauge | — | Giây tới khi cert phục vụ hết hạn (âm khi đã hết); vắng mặt tới lần set đầu để cảnh báo `absent()` hoạt động |
+| `tunnello_quota_accounts` | gauge | `state`: ok/warning/exhausted | Số tài khoản theo trạng thái quota tổng hợp |
+| `tunnello_request_duration_seconds` | histogram | `protocol` | Thời lượng stream/request, bucket cố định 1ms…10s + `+Inf` |
+| `tunnello_handshake_duration_seconds` | histogram | — | Thời lượng bắt tay control-channel |
+
+Dashboard dùng `Metrics::snapshot()` (JSON tổng hợp, cùng hợp đồng
+không-danh-tính) thay vì parse exposition.
+
+### Quy tắc cảnh báo mẫu
+
+`crates/tunnello-obs/alerts/prometheus-rules.yml`: not-ready, metrics
+vắng mặt, cert hết hạn <30 ngày (warn) / <7 ngày (critical) / không
+báo cáo, quota cạn / sắp cạn, tỉ lệ lỗi stream >5%, auth failure
+>1/giây, p95 thời lượng >1 giây. Annotation không chứa danh tính
+tenant nên gửi được vào kênh chung.
+
+## Health / readiness
+
+`Health` là máy trạng thái vòng đời `Starting → Running → Draining →
+Stopped`, cộng `Failed` (terminal). Chuyển trạng thái sai (ví dụ
+`Draining → Running`) trả lỗi: tiến trình đã drain phải restart, không
+tự nhập lại.
+
+- **Liveness** (`GET /healthz`): xanh khi Starting/Running/Draining —
+  vẫn xanh lúc drain để hệ điều phối không giết tiến trình đang tắt
+  sạch; đỏ (503) chỉ khi Failed/Stopped.
+- **Readiness** (`GET /readyz`): xanh chỉ khi Running **và** mọi check
+  critical (`store`, `listener`, `cert`, `disk`, `clock`) là
+  Pass/Warn. Critical Fail hoặc Unknown (chưa probe = fail-closed) là
+  503. Check `quota` là advisory: tài khoản cạn quota không bao giờ
+  làm cả broker not-ready, chỉ đánh dấu `degraded`.
+- Thân JSON chỉ gồm tên check cố định + trạng thái enum
+  (`status`/`lifecycle`/`live`/`ready`/`checks`), không có chuỗi chi
+  tiết do caller truyền vào nên không rò đường dẫn/hostname/lỗi chứa
+  bí mật.
+
+## Log cấu trúc + redaction
+
+`LogEvent` render một dòng JSON: `ts_unix_ms`, `level`
+(debug/info/warn/error), `event` (tên cố định dạng snake_case `session_accepted`, bắt buộc
+có dấu `_` nên slug/hostname không thể đội lốt tên sự kiện; tên sai
+dạng render thành `invalid_event`), `msg` tuỳ chọn và các
+field có kiểu (`field_str/u64/i64/bool`, khoá `&'static str`).
+
+Redaction hai lớp, áp dụng luôn cả khi caller lỡ đưa bí mật vào:
+
+1. Khoá nhạy cảm (chứa token/authorization/cookie/password/secret/
+   api-key/credential/session-id/slug/hostname/remote-addr/client-ip/
+   x-forwarded-for/e-mail/username, hoặc đúng `ip`/`host`/`url`/
+   `query`/`referer`/`session`) bị thay toàn bộ giá trị bằng
+   `[REDACTED]`, bất kể kiểu.
+2. Mọi chuỗi còn lại (msg + field) được quét: `Bearer`/`Basic`,
+   token tiền tố `tnl_`, chuỗi dạng JWT, cặp `key=value`/`key: value`
+   nhạy cảm (kể cả JSON và query string), e-mail, IPv4 (kèm cổng),
+   IPv6/MAC, hostname tunnel `<label>.localhost` /
+   `<label>.tunnello.top`. Giờ `12:34:56` và phiên bản `0.1.0` không
+   bị xoá nhầm.
+
+`redact_json(&Value)` áp cùng quy tắc đệ quy cho JSON tuỳ ý trước khi
+log. Redaction là lưới an toàn, không phải giấy phép log bí mật:
+caller vẫn phải log sự kiện cố định + số tổng hợp, không log payload
+hay danh tính từng tenant.
+
+## Doctor mở rộng
+
+`run_doctor(&DoctorInputs)` trong crate và `scripts/doctor.sh` trên
+host dùng **cùng ngưỡng**:
+
+| Check | PASS | WARN | FAIL |
+|---|---|---|---|
+| cert | còn ≥30 ngày | còn 7–29 ngày, hoặc không có cert khi không kỳ vọng TLS | còn <7 ngày, đã hết hạn, chưa tới ngày hiệu lực, hoặc thiếu cert khi kỳ vọng TLS |
+| quota | mọi tài khoản <80% | có tài khoản ≥80% (kể cả cạn 100% — advisory, không làm doctor unhealthy) | có tài khoản lưu limit `0` (cấu hình sai) |
+| store | probe ok | degraded | unavailable hoặc chưa probe (fail-closed) |
+| clock | lệch ≤2 giây | lệch 3–30 giây hoặc không có mốc tin cậy | lệch >30 giây |
+| disk | trống ≥20% và ≥512 MiB | trống 10–19% hoặc chưa probe | trống <10% hoặc <512 MiB |
+
+Quota vào doctor qua trait `QuotaSource` trả `Vec<QuotaUsage>`
+(`used_bytes`, `limit_bytes`) — struct **không có trường danh tính**
+nên báo cáo không thể lộ tài khoản nào sắp cạn, chỉ có số đếm và phần
+trăm xấu nhất. `quota_counts()` dùng cùng ngưỡng để dashboard set
+gauge `tunnello_quota_accounts` khớp doctor.
+
+`scripts/doctor.sh` (chỉ đọc, không in nội dung file/hostname):
+
+```bash
+bash scripts/doctor.sh --data-dir /var/lib/tunnello \
+  --store /var/lib/tunnello/store.json \
+  --cert /var/lib/tunnello/certs/fullchain.pem \
+  --quota-file /var/lib/tunnello/quota-aggregate.json
+bash scripts/doctor.sh --self-test   # fixture tự kiểm, gồm kiểm rò danh tính
+```
+
+File quota là JSON không danh tính do bước tích hợp broker/dashboard
+ghi ra, ví dụ `[{"used_bytes": 85, "limit_bytes": 100}]`; trường thừa
+bị bỏ qua và không bao giờ được in. Exit 0 khi không FAIL (WARN vẫn 0,
+`--strict` thì WARN cũng exit 1).
+
+## Hợp đồng tích hợp (bước sau, ngoài Track C)
+
+Broker (không sửa trong Track C vì Track A đang làm song song):
+
+1. Thêm dependency `tunnello-obs`, tạo một `Arc<Metrics>` +
+   `Health` lúc khởi động; `mark_running()` sau khi listener/store
+   sẵn sàng, `begin_drain()` khi nhận tín hiệu tắt,
+   `mark_stopped()`/`mark_failed()` ở cuối đường tắt/lỗi.
+2. Gắn `GET /metrics` (text exposition), `GET /healthz`,
+   `GET /readyz` (JSON + mã 200/503 từ `Health`) lên listener quản
+   trị loopback/xác thực — không gắn lên cổng tunnel public.
+3. Tại các điểm sự kiện hiện có: session accept/reject →
+   `inc_session` + `inc_auth_failure` (lý do nội bộ, lỗi trả client
+   giữ đồng nhất); stream mở/đóng → `stream_opened/closed` +
+   `inc_stream` + `observe_request_duration`; byte chuyển →
+   `add_bytes`; handshake → `observe_handshake_duration`; mỗi vòng
+   probe → `set_check` cho store/listener/cert/disk/clock và
+   `set_ready(health.ready())`.
+4. Cert: sau khi nạp/renew cert, `set_cert_expiry_seconds(not_after -
+   now)`; không set hostname/SAN vào metrics/log.
+5. Log: thay log tự do bằng `LogEvent` với tên sự kiện cố định; bỏ
+   slug/IP khỏi câu log (redaction sẽ xoá, nhưng đừng dựa vào nó).
+
+Dashboard:
+
+1. Implement `QuotaSource` trên store tài khoản (chỉ trả
+   used/limit), định kỳ `quota_counts()` → `set_quota_accounts()`,
+   ghi file quota tổng hợp cho `scripts/doctor.sh`, và hiển thị
+   `Metrics::snapshot()` sau xác thực.
+2. Cảnh báo quota cho từng tài khoản đi qua kênh riêng của tài khoản
+   đó (dashboard/e-mail của chủ tài khoản), không qua metrics/alert
+   chung.
+
+Đóng gói: `scripts/doctor.sh` cùng `docs/dashboard.md`,
+`docs/token-quota.md`, `docs/observability.md` đã nằm trong gói phát
+hành (có hash trong `MANIFEST`, test đóng gói assert có mặt).
+Unit/timer chạy doctor định kỳ chưa có.
+
+## Chưa chứng minh / giới hạn
+
+- Endpoint đã gắn vào broker thật và kiểm bằng test/staging loopback;
+  chưa scrape bằng hệ giám sát thật, alert rules mới kiểm cú pháp +
+  test không-danh-tính, chưa chạy promtool. Kiểm tra cert/disk/clock
+  trong broker vẫn là cảnh báo trung thực (chưa probe thật).
+- Redaction theo mẫu không bắt được bí mật không có tiền tố/dạng quen
+  thuộc nằm trong field khoá lành tính; kỷ luật caller (sự kiện cố
+  định, không payload) vẫn là tuyến đầu.
+- Doctor script kiểm đồng bộ giờ qua `timedatectl` khi có; độ lệch
+  giây chính xác là đầu vào của bản Rust (`clock_offset_seconds`).

@@ -1,0 +1,59 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/tunnello-lockup-dark.svg">
+    <img src="assets/logo/tunnello-lockup-light.svg" alt="Tunnello" width="320">
+  </picture>
+</p>
+
+# Tunnello
+
+[Tiếng Việt](README.md) · [English](README.en.md)
+
+**Expose a service running on your own machine to the Internet through an encrypted tunnel, on a server you control.**
+
+Tunnello is a self-hosted tunnel broker: install the broker on your VPS, the client on your home/office machine dials out over a single encrypted WebSocket connection (WSS, port 443), and your local service gets a stable hostname (HTTPS once a certificate is configured; ACME is mock-verified only so far). No inbound router ports, no static IP on the client side.
+
+> **Status: in development, not released yet.** The current build passes internal verification (249 automated tests, three consecutive full runs) but has no signed release (`signed=0`), has not run production ACME, and has not been verified over the real Internet. Do not rely on it for important production traffic until a release is announced. Every claim on this page is tied to evidence in [docs/claim-register.md](docs/claim-register.md).
+
+## What works today (internally verified)
+
+- **HTTP and raw TCP** tunnels over one WSS connection on port 443, multiplexed streams with credit flow-control and hard caps.
+- Stable hostnames from high-entropy random slugs (~80 bit); reserved names blocked; expired slugs frozen for 30 days before reuse (best-effort persistence, no fsync yet).
+- **Per-token quotas** ([docs/token-quota.md](docs/token-quota.md)): a versioned SQLite store with migration backup and rollback on migration failure, storing only SHA-256 token hashes; one bandwidth bucket shared across all sessions of a token, session/stream counting, monthly (UTC) byte metering that fails closed, per-kind scopes, token-guessing defences, and a redacted audit log with a 90-day default retention. Revoking a token closes its live sessions immediately.
+- **Embedded admin dashboard** ([docs/dashboard.md](docs/dashboard.md)): five server-rendered screens (Overview, Tunnels, Tokens, Quota, Logs/Doctor) with no JavaScript required; Argon2id password hashing, server-side sessions, CSRF protection on every write, and new tokens shown only once. Plain HTTP listens on loopback only; real dashboard TLS and MFA are not done yet (see Not done yet).
+- **Observability** ([docs/observability.md](docs/observability.md)): metrics/health/readiness on the admin port with fixed labels that never contain slugs, tokens, IPs, or hostnames; redacted JSON logs; a `doctor` check for certificates, quota, store, clock, and disk (doctor self-test passes 12/12).
+- The client only connects to the fixed local target in its own config — the broker cannot make it dial arbitrary hosts/ports.
+- ACME DNS-01 module for wildcard certificates, privilege-separated from the broker: the broker never sees the DNS token. **Verified against mocks only**; no real certificate issued yet ([docs/acme.md](docs/acme.md)).
+- One-command install (verified in a staging sandbox, not yet on a real VPS/Internet) with mandatory SHA-256 checksum verification before extraction; a bad checksum is refused. Includes a post-install `doctor` and one-command uninstall/rollback; packaging checks pass 13/13 ([docs/install.md](docs/install.md)).
+
+## Measured numbers (with conditions)
+
+Loopback on one machine, plain WebSocket without TLS — **not Internet numbers**:
+
+- Added p95 latency through the tunnel: 0.145 ms.
+- Throughput: 3,133.5 Mbit/s (1 stream), 4,851.6 Mbit/s (100 streams).
+- 1,000 streams opened/closed in batches: no file-descriptor leak.
+- Reconnect after broker restart: 0.12 s median from restart to connected.
+
+## Security, plainly
+
+- The broker terminates TLS: traffic is plaintext at the broker, and since the broker runs on your VPS, that plaintext sits on your VPS provider's infrastructure. Tunnello does not claim end-to-end encryption or "no logs" — the broker holds operational metadata (sessions, byte counts).
+- Tokens never travel via command-line arguments; use environment, a 0600 file, or stdin.
+- Install packages are **not signed yet** (`signed=0`, offline signing key pending); checksums protect package integrity, they do not replace a signature.
+
+## Not done yet (open gates)
+
+- Not released; no billing or multi-user hosting (single admin only).
+- Real ACME has not run (mock only); the DNS token must live in a delegated challenge zone.
+- Package signing is not in place; website/CMS copy is not updated to match this build.
+- Trademark clearance before commercial use is pending; legal/accounting review is pending.
+- The dashboard has no real TLS or MFA yet; the UI has not been accepted on real devices.
+- Multiple broker processes do not fully share quota state yet.
+
+## Logo
+
+Logo files live in [`assets/logo/`](assets/logo/): dark variant for dark backgrounds, light variant for light backgrounds, two mono variants, and an SVG favicon. Only the SVG files are on GitHub; the PNG/ICO favicons are kept locally, awaiting the packaged release. At 16px, use only the dark variant/favicon. Lockup text uses a system font and is not outlined — keep each variant on its intended background in public use.
+
+## License
+
+MIT core ([LICENSE](LICENSE)). Commercial features, if any, live outside the MIT core.
