@@ -8,7 +8,7 @@
 #   packaging/systemd/*.service|*.timer
 #   packaging/config/*.env.example
 #   packaging/acme-export-cert.sh
-#   scripts/install.sh|uninstall.sh|doctor.sh
+#   scripts/install.sh|uninstall.sh|doctor.sh|ci-arm64.sh
 #   docs/install.md|dashboard.md|token-quota.md|observability.md|
 #        custom-domain.md|quic-benchmark.md|abuse.md|arm64.md|
 #        resource-budget.md|
@@ -148,7 +148,7 @@ for f in packaging/systemd/tunnello-broker.service \
          packaging/config/client.env.example \
          packaging/config/acme.env.example \
          packaging/acme-export-cert.sh \
-         scripts/install.sh scripts/uninstall.sh scripts/doctor.sh \
+         scripts/install.sh scripts/uninstall.sh scripts/doctor.sh scripts/ci-arm64.sh \
          docs/install.md docs/dashboard.md docs/token-quota.md \
          docs/observability.md docs/custom-domain.md \
          docs/quic-benchmark.md docs/abuse.md docs/arm64.md \
@@ -185,6 +185,7 @@ install -m 0755 packaging/acme-export-cert.sh "$STAGE/packaging/"
 install -m 0755 scripts/install.sh "$STAGE/scripts/"
 install -m 0755 scripts/uninstall.sh "$STAGE/scripts/"
 install -m 0755 scripts/doctor.sh "$STAGE/scripts/"
+install -m 0755 scripts/ci-arm64.sh "$STAGE/scripts/"
 install -m 0644 docs/install.md "$STAGE/docs/"
 install -m 0644 docs/dashboard.md "$STAGE/docs/"
 install -m 0644 docs/token-quota.md "$STAGE/docs/"

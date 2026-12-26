@@ -461,6 +461,64 @@ async fn login_brute_force_locks_even_correct_password() {
 }
 
 #[tokio::test]
+async fn concurrent_login_flood_is_bounded_and_recovers() {
+    // Lab.4 Argon2 gate: 2 concurrent + 4 queued, excess fails
+    // closed with 429 + Retry-After instead of allocating another
+    // ~19 MiB Argon2 working set. Exact busy count depends on
+    // arrival stagger, so assert the invariant: every attempt is
+    // 303 or 429 (never 5xx), at least the 6 admitted succeed,
+    // and a normal login right after still works — a busy
+    // rejection must not count as a password failure (6 busy
+    // would otherwise trip the 5-failure lockout) nor wedge
+    // the gate.
+    let fx = start().await;
+    let mut attempts = Vec::new();
+    for _ in 0..12 {
+        let page = http(fx.admin, "GET", "/login", None, None).await;
+        assert_eq!(page.status, 200);
+        let anon = page.cookie("tunnello_login_csrf").expect("anon csrf");
+        attempts.push((anon, csrf_from(&page.body)));
+    }
+    let mut tasks = Vec::new();
+    for (anon, csrf) in attempts {
+        let admin = fx.admin;
+        tasks.push(tokio::spawn(async move {
+            http(
+                admin,
+                "POST",
+                "/login",
+                Some(&format!("tunnello_login_csrf={anon}")),
+                Some(&form_encode(&[
+                    ("csrf", &csrf),
+                    ("password", ADMIN_PASSWORD),
+                ])),
+            )
+            .await
+        }));
+    }
+    let (mut ok, mut busy) = (0, 0);
+    for task in tasks {
+        let resp = task.await.unwrap();
+        match resp.status {
+            303 => {
+                assert!(resp.cookie("tunnello_admin").is_some());
+                ok += 1;
+            }
+            429 => {
+                assert_eq!(resp.header("retry-after"), Some("2"));
+                assert!(resp.cookie("tunnello_admin").is_none());
+                busy += 1;
+            }
+            other => panic!("unexpected login flood status {other}: {}", resp.body),
+        }
+    }
+    assert_eq!(ok + busy, 12);
+    assert!(ok >= 6, "admitted logins succeed: ok={ok} busy={busy}");
+    let (_cookie, _csrf) = login(&fx).await;
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn password_in_url_never_authenticates() {
     let fx = start().await;
     let resp = http(

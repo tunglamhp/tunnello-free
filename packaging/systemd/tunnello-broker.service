@@ -18,6 +18,30 @@ Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=15s
 LimitNOFILE=65536
+# Memory budget (docs/resource-budget.md, measured lab.3+lab.4):
+# idle ~7.8 MiB RSS, ~0.19 MiB per tunnel session, and Argon2
+# login peak bounded by the in-process gate (max 2 concurrent
+# x ~19.6 MiB = ~39 MiB delta; 8 concurrent logins measured
+# ~159 MiB peak before the gate, ~45.6 MiB after). Planned peak
+# at 50 sessions is ~56 MiB, so MemoryHigh=64M only applies
+# reclaim pressure beyond the planned envelope and MemoryMax=96M
+# is a hard host-protection cap ~1.5x the 64 MiB peak budget --
+# never the old 16 MiB idea, which would OOM-kill the broker
+# mid-login. Running >~190 sessions: raise both, sizing
+# MemoryMax >= 48 MiB + 0.25 MiB x sessions. MemorySwapMax=0
+# keeps credential-handling memory off swap.
+MemoryHigh=64M
+MemoryMax=96M
+MemorySwapMax=0
+# glibc only (ignored by musl builds): without this, glibc's
+# dynamic mmap threshold grows after the first Argon2 burst and
+# the ~39 MiB working set stays resident in malloc arenas
+# (measured RSS settled at peak ~46 MiB after 4-8 concurrent
+# logins). Pinning the threshold at 1 MiB keeps Argon2's 19 MiB
+# allocation mmap-backed and returned to the OS on free
+# (settled back to ~7.8 MiB, login latency unchanged), while
+# sub-1 MiB tunnel buffers stay on the heap as before.
+Environment=MALLOC_MMAP_THRESHOLD_=1048576
 # Bind 80/443 without running as root: only this one capability.
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
