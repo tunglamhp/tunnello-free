@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate CycloneDX 1.5 + SPDX 2.3 SBOMs from Cargo.lock (lab.8 Lane B).
+"""Generate CycloneDX 1.5 + SPDX 2.3 SBOMs from Cargo.lock (lab.8/9).
 
 Scope (deterministic, checked by scripts/check-deterministic.py):
   * CycloneDX: one component per Cargo.lock package (registry +
@@ -15,9 +15,16 @@ Scope (deterministic, checked by scripts/check-deterministic.py):
     (spdx-tools/pyspdxtools): "there must be at least one
     relationship SPDXRef-DOCUMENT DESCRIBES ...".
 
-Licences are NOT asserted here: Cargo.lock carries no licence data,
-so SPDX uses NOASSERTION and CycloneDX omits licences rather than
-inventing them. Checksums come from Cargo.lock (registry packages).
+Licences (lab.9): Cargo.lock carries no licence data, so expressions
+come from scripts/sbom-licences.json -- the licence each crate
+declares in its manifest, extracted from `cargo metadata` by
+scripts/refresh-sbom-licences.py. The manifest must cover the lock
+exactly (missing/extra entry = hard error, never a silent
+NOASSERTION); --allow-noassertion exists only for fixtures and says
+so loudly. Legacy Cargo slash expressions ("MIT/Apache-2.0") are
+normalised to SPDX "MIT OR Apache-2.0" (Cargo's historical meaning
+of "/"); unknown licence ids are refused rather than emitted for a
+validator or a lawyer to trip over. Checksums come from Cargo.lock.
 
 Timestamp: $SOURCE_DATE_EPOCH if set, else current UTC. The
 serialNumber / documentNamespace derive from the lockfile hash and
@@ -25,8 +32,10 @@ version, so regenerating from the same lock is byte-stable apart
 from the timestamp.
 
 Usage:
-  scripts/generate-sbom.py [--lock Cargo.lock] [--version 0.1.0-lab.8]
+  scripts/generate-sbom.py [--lock Cargo.lock] [--version 0.1.0-lab.9]
                            [--out-dir dist/sbom]
+                           [--licences scripts/sbom-licences.json]
+                           [--allow-noassertion]
 Prints machine-readable counts; exit 0 on success, 2 on usage/IO error.
 """
 import argparse
@@ -39,6 +48,62 @@ import sys
 import tomllib
 
 ROOT_NAME = "tunnello"
+ROOT_LICENCE = "MIT"
+
+# SPDX licence/exception ids this workspace actually uses. A new id
+# appearing after a dependency bump must be added here consciously
+# (and eyeballed in the claim register), not flow through unchecked.
+KNOWN_LICENCE_IDS = {
+    "Apache-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause",
+    "CDLA-Permissive-2.0", "ISC", "LGPL-2.1-or-later", "MIT",
+    "MPL-2.0", "Unicode-3.0", "Unlicense", "Zlib",
+    "LLVM-exception",  # exception id, after WITH
+}
+
+
+def normalise_licence(expr, key):
+    """Cargo manifest licence -> SPDX expression, or refuse."""
+    if not expr or not isinstance(expr, str):
+        raise ValueError(f"no licence for {key}")
+    # Legacy Cargo syntax: "/" meant OR ("MIT/Apache-2.0").
+    norm = expr.replace("/", " OR ")
+    norm = " ".join(norm.split())
+    for token in norm.replace("(", " ").replace(")", " ").split():
+        if token in ("AND", "OR", "WITH"):
+            continue
+        if token not in KNOWN_LICENCE_IDS:
+            raise ValueError(
+                f"unknown licence id {token!r} in {expr!r} for {key}; "
+                f"verify it is a real SPDX id, then add it to "
+                f"KNOWN_LICENCE_IDS")
+    return norm
+
+
+def load_licences(path, pkgs, allow_noassertion):
+    """name@version -> normalised SPDX expression for every lock pkg."""
+    keys = {f"{p['name']}@{p['version']}" for p in pkgs}
+    if allow_noassertion:
+        print("generate-sbom: WARNING --allow-noassertion: licences "
+              "NOT asserted (fixture/emergency only)", file=sys.stderr)
+        return {k: "NOASSERTION" for k in keys}
+    lic_path = pathlib.Path(path)
+    if not lic_path.is_file():
+        raise ValueError(
+            f"licence manifest not found: {lic_path} "
+            f"(refresh it with scripts/refresh-sbom-licences.py)")
+    try:
+        data = json.loads(lic_path.read_text())
+        manifest = data["packages"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"bad licence manifest {lic_path}: {exc}")
+    have = set(manifest)
+    if have != keys:
+        raise ValueError(
+            "licence manifest does not match Cargo.lock: "
+            f"missing={sorted(keys - have)[:5]} "
+            f"extra={sorted(have - keys)[:5]}; refresh it with "
+            "scripts/refresh-sbom-licences.py")
+    return {k: normalise_licence(manifest[k], k) for k in keys}
 
 
 def purl(pkg):
@@ -92,7 +157,7 @@ def timestamp():
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts):
+def build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts, licences):
     root_ref = f"pkg:cargo/{ROOT_NAME}@{version}"
     components = []
     for p in sorted(pkgs, key=lambda x: (x["name"], x["version"])):
@@ -102,6 +167,8 @@ def build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts):
             "name": p["name"],
             "version": p["version"],
             "purl": purl(p),
+            "licenses": [{"expression":
+                          licences[f"{p['name']}@{p['version']}"]}],
             "properties": [
                 {"name": "tunnello:workspace", "value": str("source" not in p).lower()}
             ],
@@ -128,7 +195,7 @@ def build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts):
                 {
                     "vendor": "Tunnello",
                     "name": "scripts/generate-sbom.py (Cargo.lock parser)",
-                    "version": "2",
+                    "version": "3",
                 }
             ],
             "component": {
@@ -136,6 +203,7 @@ def build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts):
                 "bom-ref": root_ref,
                 "name": ROOT_NAME,
                 "version": version,
+                "licenses": [{"expression": ROOT_LICENCE}],
             },
             "properties": [{"name": "tunnello:cargo-lock-sha256", "value": lock_hash}],
         },
@@ -144,7 +212,7 @@ def build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts):
     }
 
 
-def build_spdx(pkgs, workspace, graph, version, lock_hash, ts):
+def build_spdx(pkgs, workspace, graph, version, lock_hash, ts, licences):
     def spdx_id(pkg):
         # SPDX IDs allow only [a-zA-Z0-9.-]: sanitise "_" in names
         # and "+" build metadata in versions (wasi 0.11.1+wasi-...,
@@ -165,7 +233,8 @@ def build_spdx(pkgs, workspace, graph, version, lock_hash, ts):
             "versionInfo": version,
             "downloadLocation": "NOASSERTION",
             "filesAnalyzed": False,
-            "licenseConcluded": "NOASSERTION",
+            "licenseConcluded": ROOT_LICENCE,
+            "licenseDeclared": ROOT_LICENCE,
             "supplier": "NOASSERTION",
         }
     ]
@@ -176,7 +245,8 @@ def build_spdx(pkgs, workspace, graph, version, lock_hash, ts):
             "versionInfo": p["version"],
             "downloadLocation": "NOASSERTION",
             "filesAnalyzed": False,
-            "licenseConcluded": "NOASSERTION",
+            "licenseConcluded": licences[f"{p['name']}@{p['version']}"],
+            "licenseDeclared": licences[f"{p['name']}@{p['version']}"],
             "externalRefs": [
                 {
                     "referenceCategory": "PACKAGE-MANAGER",
@@ -236,6 +306,12 @@ def main(argv=None):
     ap.add_argument("--version", default=None,
                     help="default: workspace version from Cargo.toml next to the lock")
     ap.add_argument("--out-dir", default="dist/sbom")
+    ap.add_argument("--licences",
+                    default=str(pathlib.Path(__file__).with_name(
+                        "sbom-licences.json")),
+                    help="licence manifest (default: next to this script)")
+    ap.add_argument("--allow-noassertion", action="store_true",
+                    help="assert NOASSERTION licences (fixtures only)")
     args = ap.parse_args(argv)
 
     lock_path = pathlib.Path(args.lock)
@@ -257,8 +333,16 @@ def main(argv=None):
     lock_hash = hashlib.sha256(raw).hexdigest()
     graph = resolve_deps(pkgs)
     ts = timestamp()
-    cdx = build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts)
-    spdx = build_spdx(pkgs, workspace, graph, version, lock_hash, ts)
+    try:
+        licences = load_licences(args.licences, pkgs,
+                                 args.allow_noassertion)
+    except ValueError as exc:
+        print(f"generate-sbom: {exc}", file=sys.stderr)
+        return 2
+    cdx = build_cyclonedx(pkgs, workspace, graph, version, lock_hash, ts,
+                          licences)
+    spdx = build_spdx(pkgs, workspace, graph, version, lock_hash, ts,
+                      licences)
 
     out = pathlib.Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -272,6 +356,9 @@ def main(argv=None):
           f"sha256={hashlib.sha256(cdx_path.read_bytes()).hexdigest()}")
     print(f"spdx_packages={len(spdx['packages'])} file={spdx_path} "
           f"sha256={hashlib.sha256(spdx_path.read_bytes()).hexdigest()}")
+    asserted = sum(1 for v in licences.values() if v != "NOASSERTION")
+    print(f"licences_asserted={asserted} "
+          f"licences_noassertion={len(licences) - asserted}")
     print(f"cargo_lock_sha256={lock_hash}")
     return 0
 

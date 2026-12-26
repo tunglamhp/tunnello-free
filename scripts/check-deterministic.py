@@ -15,8 +15,13 @@ Born from concrete lab.7 errors, not generic lint:
     exactly and every dependency ref must resolve.
   * forbidden marketing claims (production-ready, unlimited, no
     logs, officially released, signed packages, ...) must not appear
-    in README/docs except in a paragraph that negates/blocks them
-    (chưa/không/BLOCK/NO-GO/not/no/never/...).
+    in README/docs except in the same clause that negates/blocks
+    them (chưa/không/BLOCK/NO-GO/not/no/never/...), with the
+    negation within 200 characters of the claim. Lab.8 judged
+    negation per paragraph, so a long paragraph could launder a
+    claim with an unrelated negation sentences away; lab.9 scopes
+    it to the clause and plants that exact laundering shape in the
+    self-test.
   * the commercial guard (scripts/check-public-snapshot.sh) runs
     with its self-test, and binary size budgets (broker/acme 6 MiB,
     client 3 MiB — same numbers as scripts/ci-arm64.sh) are checked
@@ -63,7 +68,7 @@ FORBIDDEN = [
     (r"không (lưu|ghi) log", "không lưu/ghi log"),
     (r"officially released", "officially released"),
     (r"đã phát hành chính thức", "đã phát hành chính thức"),
-    (r"(?<!un)signed (packages?|releases?|binaries)", "signed packages/releases"),
+    (r"(?<![\w-])signed (packages?|releases?|binaries)", "signed packages/releases"),
     (r"gói đã ký( số)?\b", "gói đã ký số"),
     (r"end[- ]to[- ]end encrypt", "end-to-end encryption"),
     (r"mã hoá đầu[- ]cuối", "mã hoá đầu-cuối"),
@@ -71,10 +76,15 @@ FORBIDDEN = [
     (r"đang bán\b|mở bán\b", "đang/mở bán"),
 ]
 NEGATION = re.compile(
-    r"chưa|không|BLOCK|NO-GO|not\b|never|without|pending|"
-    r"chặn|đừng|must not|do not|isn'?t|aren'?t|unsigned|chưa ký|neither",
+    r"chưa|không|BLOCK|NO-GO|\bnot\b|\bno\b|never|without|pending|"
+    r"chặn|đừng|cấm|tránh|avoid|forbidden|prohibited|must not|do not|"
+    r"isn'?t|aren'?t|unsigned|chưa ký|neither|not yet",
     re.IGNORECASE,
 )
+# Negation further than this from the claim (in characters, either
+# direction, same clause) does not exempt it: in a 1,000-character
+# table-row sentence a distant "không" is not negating this claim.
+NEGATION_MAX_DISTANCE = 200
 # Tight on purpose: a vague "đợt lab" in the same long sentence must
 # NOT exempt a stale count (that is exactly how README's unlabelled
 # "OSV 177" survived to lab.7). The label must name the round or say
@@ -195,6 +205,36 @@ class Checker:
             self.ok("no workspace test count stated in READMEs (nothing to drift)")
 
     # ------------------------------------------------ forbidden claims
+    @staticmethod
+    def _clauses(text):
+        """Yield clause strings: paragraph/list-item/table-row blocks
+        split into sentences/clauses. Wrapped lines are joined first;
+        table cells are separate clauses so a BLOCK in the last cell
+        cannot exempt a claim in the first."""
+        for chunk in re.split(r"\n\s*\n", text):
+            lines = chunk.splitlines()
+            blocks = []
+            current = []
+            for line in lines:
+                if line.lstrip().startswith("|"):
+                    if current:
+                        blocks.append("\n".join(current))
+                        current = []
+                    blocks.append(line)
+                elif re.match(r"\s*([-*+]|\d+[.)])\s", line) and current:
+                    blocks.append("\n".join(current))
+                    current = [line]
+                else:
+                    current.append(line)
+            if current:
+                blocks.append("\n".join(current))
+            for block in blocks:
+                joined = re.sub(r"\n>\s?", " ", block)
+                joined = re.sub(r"\n", " ", joined)
+                for clause in re.split(r"(?<=[.!?;])\s+|\|", joined):
+                    if clause.strip():
+                        yield clause
+
     def check_forbidden_claims(self):
         files = [self.root / "README.md", self.root / "README.en.md"]
         docs = self.root / "docs"
@@ -208,33 +248,30 @@ class Checker:
             if rel in FORBIDDEN_SCAN_EXCLUDE:
                 continue
             scanned += 1
-            text = path.read_text()
-            # Paragraph = blank-line block; table rows are their own
-            # paragraph so a BLOCK in another row cannot exempt a row.
-            blocks = []
-            for chunk in re.split(r"\n\s*\n", text):
-                for line in chunk.splitlines():
-                    if line.lstrip().startswith("|"):
-                        blocks.append(line)
-                blocks.append("\n".join(
-                    l for l in chunk.splitlines()
-                    if not l.lstrip().startswith("|")))
-            for block in blocks:
-                if not block.strip():
-                    continue
+            for clause in self._clauses(path.read_text()):
                 for pat, label in FORBIDDEN:
-                    for m in re.finditer(pat, block, re.IGNORECASE):
-                        # Negation must come from OUTSIDE the claim
-                        # itself: "không giới hạn" / "no logs" contain
-                        # their own negation word and must still fail,
-                        # while "Không mã hoá đầu-cuối" passes.
-                        rest = block[:m.start()] + block[m.end():]
-                        if NEGATION.search(rest):
+                    for m in re.finditer(pat, clause, re.IGNORECASE):
+                        # Negation must sit in the SAME clause, outside
+                        # the claim itself ("không giới hạn" / "no
+                        # logs" contain their own negation word and
+                        # must still fail), within the distance cap.
+                        exempt = False
+                        for neg in NEGATION.finditer(clause):
+                            if neg.start() < m.end() and neg.end() > m.start():
+                                continue  # negation inside the claim
+                            distance = max(m.start() - neg.end(),
+                                           neg.start() - m.end(), 0)
+                            if distance <= NEGATION_MAX_DISTANCE:
+                                exempt = True
+                                break
+                        if exempt:
                             continue
-                        snippet = re.sub(r"\s+", " ", block).strip()[:140]
+                        snippet = re.sub(r"\s+", " ", clause).strip()[:140]
                         self.fail(f"{rel}: forbidden claim {label!r} without "
-                                  f"negation/BLOCK in paragraph: {snippet!r}")
-        self.ok(f"forbidden-claim scan over {scanned} README/docs files")
+                                  f"negation/BLOCK in same clause: "
+                                  f"{snippet!r}")
+        self.ok(f"forbidden-claim scan over {scanned} README/docs files "
+                f"(clause-scoped negation, <={NEGATION_MAX_DISTANCE} chars)")
 
     # --------------------------------------------------------- sizes
     def check_readme_sizes(self):
@@ -266,8 +303,34 @@ class Checker:
                 self.ok(f"{name} size {size} B within budget {budget} B")
 
     # ---------------------------------------------------------- SBOM
+    def _licence_manifest(self, counts):
+        """Normalised licence per lock package from the checked-in
+        manifest, or None (with a failure recorded) if it does not
+        cover the lock exactly."""
+        path = self.root / "scripts" / "sbom-licences.json"
+        if not path.is_file():
+            self.fail("scripts/sbom-licences.json missing: SBOM licences "
+                      "would fall back to NOASSERTION")
+            return None
+        try:
+            manifest = json.loads(path.read_text())["packages"]
+        except (ValueError, KeyError, TypeError) as exc:
+            self.fail(f"scripts/sbom-licences.json unreadable: {exc}")
+            return None
+        lock_keys = {f"{p['name']}@{p['version']}" for p in counts["pkgs"]}
+        if set(manifest) != lock_keys:
+            self.fail("licence manifest != Cargo.lock packages: "
+                      f"missing={sorted(lock_keys - set(manifest))[:5]} "
+                      f"extra={sorted(set(manifest) - lock_keys)[:5]}")
+            return None
+        self.ok(f"licence manifest covers Cargo.lock exactly "
+                f"({len(manifest)} packages)")
+        return {k: " ".join(v.replace("/", " OR ").split())
+                for k, v in manifest.items()}
+
     def check_sbom(self, sbom_dir, counts):
         sbom_dir = pathlib.Path(sbom_dir)
+        licences = self._licence_manifest(counts)
         lock_purls = {f"pkg:cargo/{p['name']}@{p['version']}"
                       for p in counts["pkgs"]}
         lock_checksum = {f"pkg:cargo/{p['name']}@{p['version']}": p.get("checksum")
@@ -298,6 +361,20 @@ class Checker:
                           f"{sorted(set(dangling))[:5]}")
             else:
                 self.ok("CycloneDX dependency refs all resolve")
+            if licences is not None:
+                bad_lic = []
+                for c in comps:
+                    key = c["bom-ref"].removeprefix("pkg:cargo/")
+                    expr = ((c.get("licenses") or [{}])[0]
+                            .get("expression"))
+                    if expr != licences.get(key):
+                        bad_lic.append(c["bom-ref"])
+                if bad_lic:
+                    self.fail(f"CycloneDX licence mismatch vs manifest "
+                              f"(missing/NOASSERTION/wrong): {bad_lic[:5]}")
+                else:
+                    self.ok(f"CycloneDX licences match manifest for all "
+                            f"{len(comps)} components (0 NOASSERTION)")
             bad_hash = [c["bom-ref"] for c in comps
                         if lock_checksum.get(c["bom-ref"])
                         and (not c.get("hashes")
@@ -335,6 +412,24 @@ class Checker:
                           "(official validator rejects this)")
             else:
                 self.ok("SPDX DESCRIBES relationship present")
+            if licences is not None:
+                bad_lic = []
+                for pkg in pkgs:
+                    purl_ref = next(
+                        (r.get("referenceLocator")
+                         for r in pkg.get("externalRefs", [])
+                         if r.get("referenceType") == "purl"), None)
+                    if purl_ref is None:
+                        continue  # root package, checked below
+                    key = purl_ref.removeprefix("pkg:cargo/")
+                    if pkg.get("licenseConcluded") != licences.get(key):
+                        bad_lic.append(purl_ref)
+                if bad_lic:
+                    self.fail(f"SPDX licence mismatch vs manifest "
+                              f"(missing/NOASSERTION/wrong): {bad_lic[:5]}")
+                else:
+                    self.ok("SPDX licences match manifest for all lock "
+                            "packages (0 NOASSERTION)")
             dangling = [r.get("relatedSpdxElement") for r in rels
                         if r.get("relatedSpdxElement") not in ids]
             dangling += [r.get("spdxElementId") for r in rels
@@ -344,6 +439,75 @@ class Checker:
                           f"{sorted(set(dangling))[:5]}")
             else:
                 self.ok("SPDX relationship IDs all resolve")
+
+    # ------------------------------------------------- OSV + pins
+    def check_osv_claim(self, counts):
+        """README must state a current OSV scan over the full registry
+        set, with either 0 advisories or the advisory id(s) named.
+        The scan itself is scripts/osv-scan.py (network); this check
+        stops the README claim going stale against the lock again."""
+        for rel, pat in (
+                ("README.md", r"OSV[^.]*?(\d[\d.]*)\s+package registry"),
+                ("README.en.md", r"OSV[^.]*?(\d[\d.]*)\s+registry packages")):
+            path = self.root / rel
+            if not path.is_file():
+                continue
+            joined = re.sub(r"\s+", " ", path.read_text())
+            m = re.search(pat, joined)
+            if not m:
+                self.fail(f"{rel}: no current OSV scan claim found "
+                          f"(run scripts/osv-scan.py and state it)")
+                continue
+            num = int(m.group(1).replace(".", ""))
+            if num != counts["registry"]:
+                self.fail(f"{rel}: OSV claim covers {num} registry "
+                          f"packages but Cargo.lock has "
+                          f"{counts['registry']}")
+                continue
+            window = joined[m.start():m.start() + 400]
+            if "0 advisory" in window or "RUSTSEC-" in window:
+                self.ok(f"{rel}: OSV claim covers all {num} registry "
+                        f"packages with advisory outcome stated")
+            else:
+                self.fail(f"{rel}: OSV claim states no advisory outcome "
+                          f"(0 advisory or RUSTSEC id) near the claim")
+
+    def check_pinned_validator(self):
+        """spdx-tools transitive deps must stay exact-pinned + hashed
+        (lab.9). Only applies where validate-sbom.sh exists."""
+        validate = self.root / "scripts" / "validate-sbom.sh"
+        if not validate.is_file():
+            return
+        req = self.root / "scripts" / "spdx-tools-requirements.txt"
+        if not req.is_file():
+            self.fail("scripts/spdx-tools-requirements.txt missing: "
+                      "spdx-tools transitive deps unpinned")
+            return
+        text = req.read_text()
+        pins = re.findall(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)", text, re.M)
+        if not pins:
+            self.fail("spdx-tools-requirements.txt has no pinned packages")
+            return
+        # Each pin block must carry at least one sha256 hash.
+        blocks = re.split(r"\n(?=[A-Za-z0-9_.-]+==)", text)
+        unhashed = [b.split("==")[0] for b in blocks
+                    if "==" in b and "--hash=sha256:" not in b]
+        if unhashed:
+            self.fail(f"spdx-tools requirements without hashes: {unhashed}")
+            return
+        vtext = validate.read_text()
+        m = re.search(r'SPDX_TOOLS_VERSION="([^"]+)"', vtext)
+        pin_map = {name.lower(): ver for name, ver in pins}
+        if not m or pin_map.get("spdx-tools") != m.group(1):
+            self.fail("spdx-tools pin in requirements != "
+                      "SPDX_TOOLS_VERSION in validate-sbom.sh")
+            return
+        if "--require-hashes" not in vtext:
+            self.fail("validate-sbom.sh does not install with "
+                      "--require-hashes")
+            return
+        self.ok(f"spdx-tools transitive deps pinned+hashed "
+                f"({len(pins)} packages, spdx-tools {m.group(1)})")
 
     # --------------------------------------------------------- guard
     def check_guard(self):
@@ -364,8 +528,10 @@ class Checker:
         counts = self.lock_counts()
         if counts:
             self.check_doc_numbers(counts)
+            self.check_osv_claim(counts)
             if sbom_dir:
                 self.check_sbom(sbom_dir, counts)
+        self.check_pinned_validator()
         self.check_test_count_consistency()
         self.check_forbidden_claims()
         self.check_readme_sizes()
@@ -395,11 +561,14 @@ def _fixture(root, readme_vi, readme_en, docs=None):
 
 
 GOOD_VI = ("# T\n501 test workspace. SBOM: 1 package registry trong "
-           "Cargo.lock 2 mục. broker 5.000.000 B. "
+           "Cargo.lock 2 mục. Quét OSV 1 package registry: 0 advisory. "
+           "broker 5.000.000 B. "
            "Chưa phát hành chính thức, gói chưa ký số.\n")
 GOOD_EN = ("# T\n501 workspace tests. SBOM: 1 registry packages, "
-           "2 entries in Cargo.lock. Not officially released; "
-           "unsigned packages.\n")
+           "2 entries in Cargo.lock. OSV scan of 1 registry packages: "
+           "0 advisory. Not officially released; "
+           "unsigned packages. Dual-signed package rehearsed with "
+           "TEST keys only.\n")
 
 
 def self_test():
@@ -444,6 +613,31 @@ def self_test():
              lambda r: _fixture(r, GOOD_VI,
                                 GOOD_EN + "\nNot production-ready; no unlimited "
                                           "claim is made.\n"))
+    run_case("long-paragraph negation laundering caught (lab.9)",
+             lambda r: _fixture(
+                 r, GOOD_VI,
+                 GOOD_EN + "\nTunnello is production-ready with "
+                           "unlimited bandwidth for everyone. "
+                           "Separately, the lab build is not signed "
+                           "and never will be sold this way.\n"),
+             "forbidden claim")
+    run_case("distant negation in same long sentence caught (lab.9)",
+             lambda r: _fixture(
+                 r, GOOD_VI,
+                 GOOD_EN + "\nNot signed, " + "and " * 80 +
+                           "production-ready for everyone.\n"),
+             "forbidden claim")
+    run_case("table-cell BLOCK cannot exempt claim cell (lab.9)",
+             lambda r: _fixture(
+                 r, GOOD_VI, GOOD_EN,
+                 docs={"x.md": "| Production-ready unlimited | "
+                               "BLOCK: not sold |\n"}),
+             "forbidden claim")
+    run_case("stale OSV claim caught (lab.9)",
+             lambda r: _fixture(
+                 r, GOOD_VI.replace("OSV 1 package", "OSV 177 package"),
+                 GOOD_EN),
+             "OSV claim covers 177")
     run_case("vi/en test count drift caught",
              lambda r: _fixture(r, GOOD_VI, GOOD_EN.replace("501", "499")),
              "drift")
@@ -474,9 +668,15 @@ def self_test():
         _fixture(root, GOOD_VI, GOOD_EN)
         gen = pathlib.Path(__file__).with_name("generate-sbom.py")
         sbom_dir = root / "sbom"
+        (root / "scripts").mkdir(exist_ok=True)
+        (root / "scripts" / "sbom-licences.json").write_text(json.dumps(
+            {"schema": 1, "source": "fixture",
+             "packages": {"tunnello-broker@0.1.0": "MIT",
+                          "serde@1.0.0": "MIT/Apache-2.0"}}))
         proc = subprocess.run(
             [sys.executable, str(gen), "--lock", str(root / "Cargo.lock"),
-             "--version", "0.1.0-test", "--out-dir", str(sbom_dir)],
+             "--version", "0.1.0-test", "--out-dir", str(sbom_dir),
+             "--licences", str(root / "scripts" / "sbom-licences.json")],
             capture_output=True, text=True)
         if proc.returncode != 0:
             cases.append(("sbom fixture generation", False, proc.stderr))
@@ -502,6 +702,45 @@ def self_test():
                   and any("DESCRIBES" in f for f in checker.failures))
             cases.append(("tampered SBOM caught", ok, "; ".join(checker.failures)))
             print(f"self-test {'PASS' if ok else 'FAIL'}: tampered SBOM caught")
+            # Licence tamper: regenerate clean, then NOASSERTION one
+            # package in each format -- must be caught (lab.9).
+            subprocess.run(
+                [sys.executable, str(gen), "--lock",
+                 str(root / "Cargo.lock"), "--version", "0.1.0-test",
+                 "--out-dir", str(sbom_dir), "--licences",
+                 str(root / "scripts" / "sbom-licences.json")],
+                capture_output=True, text=True)
+            cdx = json.loads((sbom_dir / "sbom.cyclonedx.json").read_text())
+            cdx["components"][0]["licenses"] = [
+                {"expression": "NOASSERTION"}]
+            (sbom_dir / "sbom.cyclonedx.json").write_text(json.dumps(cdx))
+            spdx = json.loads((sbom_dir / "sbom.spdx.json").read_text())
+            spdx["packages"][1]["licenseConcluded"] = "NOASSERTION"
+            (sbom_dir / "sbom.spdx.json").write_text(json.dumps(spdx))
+            checker = Checker(root).run(sbom_dir=sbom_dir, skip_guard=True)
+            ok = (any("CycloneDX licence mismatch" in f
+                      for f in checker.failures)
+                  and any("SPDX licence mismatch" in f
+                          for f in checker.failures))
+            cases.append(("SBOM licence NOASSERTION tamper caught", ok,
+                          "; ".join(checker.failures)))
+            print(f"self-test {'PASS' if ok else 'FAIL'}: "
+                  f"SBOM licence NOASSERTION tamper caught")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        _fixture(root, GOOD_VI, GOOD_EN)
+        (root / "scripts").mkdir(exist_ok=True)
+        (root / "scripts" / "validate-sbom.sh").write_text(
+            'SPDX_TOOLS_VERSION="0.8.5"\npip install --require-hashes\n')
+        (root / "scripts" / "spdx-tools-requirements.txt").write_text(
+            "spdx-tools==0.8.5\nrdflib>=7\n")  # unpinned + unhashed
+        checker = Checker(root).run(skip_guard=True)
+        ok = any("without hashes" in f for f in checker.failures)
+        cases.append(("unhashed validator requirements caught", ok,
+                      "; ".join(checker.failures)))
+        print(f"self-test {'PASS' if ok else 'FAIL'}: "
+              f"unhashed validator requirements caught")
 
     failed = [c for c in cases if not c[1]]
     print(f"check-deterministic self-test: "

@@ -18,14 +18,19 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.8`, not an official release.**
+> **Status: lab/preview `v0.1.0-lab.9`, not an official release.**
 > Internal verification: 504 workspace tests passed three consecutive
-> independent-QC full runs (lab.8), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
+> independent-QC full runs (lab.8; lab.9 changes no Rust code), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
 > quick parser/auth pentest in the lab round, packaging 14/14. SBOM
 > shipped with the lab build: 336 registry packages, 343 entries in
-> Cargo.lock. The OSV scan of 177 external packages with 0 advisories
-> is a historical lab.1 number, not yet re-run over the full current
-> set. But packages are **unsigned**
+> Cargo.lock, real licences for all 343 entries (no more
+> NOASSERTION). OSV scan of 336 registry packages on 2026-12-27
+> (`scripts/osv-scan.py`): 1 informational advisory
+> RUSTSEC-2026-0543 (chrono 0.4.46 unmaintained, in the lock via
+> serde_with's optional dependency with the chrono feature off, so
+> not compiled into the broker — see the claim register). The old
+> 177-package 0-advisory figure is historical lab.1. But packages
+> are **unsigned**
 > (`signed=0 signed2=0`), ACME has issued a wildcard only through a local
 > Pebble lab (not publicly trusted, no real certificate yet), and
 > WSS over the real Internet is unverified. Do not rely on it for
@@ -81,17 +86,24 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.9)**:
   package counts in the README are recomputed from `Cargo.lock`,
-  forbidden claims, the commercial guard and binary size budgets
-  are machine-enforced in CI; CycloneDX/SPDX SBOMs pass the
-  official CycloneDX/SPDX validators —
-  [docs/deterministic-checks.md](docs/deterministic-checks.md).
+  forbidden claims (lab.9: negation must share the claim's clause
+  within 200 characters — a long paragraph can no longer launder a
+  claim with an unrelated negation), the commercial guard and
+  binary size budgets are machine-enforced in CI; CycloneDX/SPDX
+  SBOMs carry real licences from crate metadata and pass the
+  official CycloneDX/SPDX validators, with spdx-tools' transitive
+  dependencies pinned by version and hash —
+  [docs/deterministic-checks.md](docs/deterministic-checks.md)
+  (Vietnamese).
 - **Dual-signed install packages (lab.8, TEST keys)**: mandatory
   Ed25519 `.minisig` leg plus optional SLH-DSA post-quantum
   `.minisig2` leg at publish time, fail-closed at install time
-  (downgrade/leg-swap refused); the lab.8 package itself is still
-  unsigned (`signed=0 signed2=0`, no real key yet) —
+  (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
+  dual-signed package with old minisign 0.11 (≤0.12), tamper
+  rejected; the lab.9 package itself is still unsigned
+  (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
   extraction, doctor, one-command uninstall/rollback (staging
@@ -103,7 +115,7 @@ Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
 load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
 3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
 streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab binaries: broker 5,584,344 B in lab.8 (6 MiB budget;
+median. Stripped lab binaries: broker 5,584,344 B in lab.9 (6 MiB budget; lab.8 was also 5,584,344 B,
 lab.7 was 5,584,472 B, lab.6 was 4,676,568 B, passkey/webauthn-rs adds ~908 KB), client
 2,228,528 B (3 MiB budget), acme 2,863,752 B. Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
