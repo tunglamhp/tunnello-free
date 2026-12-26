@@ -20,7 +20,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use tunnello_broker::{
-    create_token_record, start_broker, BrokerConfig, BrokerHandle, TokenRecord, TunnelKind,
+    create_token_record, start_broker, AbusePolicy, BrokerConfig, BrokerHandle, TokenRecord,
+    TunnelKind,
 };
 use tunnello_client::{
     run_client_with_events, CancellationToken, ClientConfig, ClientEvent, SessionInfo,
@@ -107,6 +108,15 @@ pub async fn start_broker_on(
         http_bind,
         base_domain: "localhost".to_string(),
         tokens: vec![record.clone()],
+        // The bench measures the tunnel, not the Wave 5 anti-abuse
+        // limiter (which has its own tests): the default public
+        // per-IP ceiling (1,200/min) would cut the 1,000-stream
+        // churn stage from a single loopback source.
+        abuse_policy: AbusePolicy {
+            public_per_ip: 1_000_000,
+            public_per_token: 1_000_000,
+            ..AbusePolicy::default()
+        },
         ..BrokerConfig::default()
     };
     Ok(start_broker(config).await?)

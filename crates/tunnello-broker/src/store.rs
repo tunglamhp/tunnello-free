@@ -36,7 +36,7 @@ use crate::domain::{
 use crate::{now_unix_secs, validate_fixed_slug_policy, BrokerError, FrozenSlug, TokenRecord};
 
 /// Current schema version this build migrates to.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Default audit-log retention: entries older than this many days are
 /// pruned (broker startup + daily while running, or `audit prune`).
@@ -155,11 +155,35 @@ CREATE TABLE abuse_reports (
 CREATE INDEX abuse_reports_status ON abuse_reports(status, created_at);
 ";
 
+/// Wave 6 Track B: dashboard RBAC users, per-user audit attribution
+/// and token creator (operator ownership guard). Existing tokens keep
+/// `created_by NULL` (legacy/CLI tokens: only admin/owner may modify
+/// them from the dashboard); existing audit rows keep `actor NULL`
+/// (system/CLI). The pre-migration backup + rollback machinery above
+/// covers v4→v5 like every earlier step, and a v5 database opened by
+/// an older build is refused by the newer-schema check.
+const MIGRATION_V5: &str = "
+CREATE TABLE dashboard_users (
+    username TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL,
+    disabled_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    created_by TEXT,
+    session_generation INTEGER NOT NULL DEFAULT 1
+);
+ALTER TABLE audit_log ADD COLUMN actor TEXT;
+ALTER TABLE audit_log ADD COLUMN actor_role TEXT;
+ALTER TABLE tokens ADD COLUMN created_by TEXT;
+";
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
+    (5, MIGRATION_V5),
 ];
 
 /// Hard cap on simultaneously open abuse reports. Intake in this
@@ -197,6 +221,10 @@ pub struct NewToken {
     /// Owning hosted account, if any. The account must exist and be
     /// active; its aggregate caps then apply on top of this token's.
     pub account_id: Option<String>,
+    /// Dashboard username that created this token, if any. `None`
+    /// for CLI/legacy tokens, which only admin/owner may modify
+    /// from the dashboard (see `rbac::can_modify_token`).
+    pub created_by: Option<String>,
 }
 
 impl Default for NewToken {
@@ -212,6 +240,7 @@ impl Default for NewToken {
             max_sessions: Some(8),
             expires_at: None,
             account_id: None,
+            created_by: None,
         }
     }
 }
@@ -250,6 +279,33 @@ pub struct AuditEntry {
     pub event: String,
     pub token_id: Option<String>,
     pub detail: String,
+    /// Dashboard username that performed the action; `None` for
+    /// system/CLI events and rows written before schema v5.
+    pub actor: Option<String>,
+    /// Role of `actor` at the time of the action.
+    pub actor_role: Option<String>,
+}
+
+/// One dashboard user (RBAC). `password_hash` is an Argon2id PHC
+/// string, never a password; it is skipped in JSON output so a
+/// user listing can never leak hashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DashboardUser {
+    pub username: String,
+    #[serde(skip_serializing)]
+    pub password_hash: String,
+    pub role: crate::rbac::Role,
+    pub disabled_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub created_by: Option<String>,
+    /// Bumped on every role/disable/password change. Dashboard
+    /// sessions carry the generation they were minted under and are
+    /// refused once it moves, so a CLI change (separate process)
+    /// revokes live sessions on the next request, on every broker
+    /// sharing this store (Wave 6 QC F-CLI-DEMOTE).
+    #[serde(skip_serializing)]
+    pub session_generation: i64,
 }
 
 /// Outcome of a legacy JSON import.
@@ -498,7 +554,9 @@ fn is_ipv4(value: &str) -> bool {
 /// through one connection; the broker, CLI and dashboard share this type.
 #[derive(Clone)]
 pub struct TokenStore {
-    conn: Arc<Mutex<Connection>>,
+    /// `pub(crate)` so `ha.rs` can run lease transactions on the same
+    /// connection; never exposed outside the broker crate.
+    pub(crate) conn: Arc<Mutex<Connection>>,
     path: Option<PathBuf>,
     /// Operator allowlist of exact ordinary slugs; set by the CLI /
     /// serve startup from `--allowed-slug-file`. Empty by default.
@@ -526,6 +584,7 @@ impl TokenStore {
         let conn = Connection::open_in_memory().map_err(store_err)?;
         Self::init_conn(&conn)?;
         migrate(&conn, MIGRATIONS)?;
+        Self::ensure_session_generation_column(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
@@ -564,7 +623,8 @@ impl TokenStore {
         let conn = Connection::open(path).map_err(store_err)?;
         let result = (|| -> Result<(), BrokerError> {
             Self::init_conn(&conn)?;
-            migrate(&conn, migrations)
+            migrate(&conn, migrations)?;
+            Self::ensure_session_generation_column(&conn)
         })();
         if let Err(e) = result {
             drop(conn);
@@ -595,6 +655,29 @@ impl TokenStore {
             path: Some(path.to_path_buf()),
             allowed_slugs: Arc::new(RwLock::new(Vec::new())),
         })
+    }
+
+    /// Schema v5 shipped only in unreleased Wave 6 builds; a store
+    /// migrated by an early build lacks `session_generation`. Add it
+    /// idempotently instead of refusing to open such a store.
+    fn ensure_session_generation_column(conn: &Connection) -> Result<(), BrokerError> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(dashboard_users)")
+            .map_err(store_err)?;
+        let columns = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        if !columns.is_empty() && !columns.iter().any(|c| c == "session_generation") {
+            conn.execute(
+                "ALTER TABLE dashboard_users ADD COLUMN \
+                 session_generation INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .map_err(store_err)?;
+        }
+        Ok(())
     }
 
     fn init_conn(conn: &Connection) -> Result<(), BrokerError> {
@@ -670,9 +753,17 @@ impl TokenStore {
         }
         // Retry on the astronomically unlikely id collision.
         for _ in 0..8 {
-            match self.insert_record_inner(&record) {
+            match self.insert_record_inner(&record, new.created_by.as_deref()) {
                 Ok(()) => {
-                    self.audit("token_create", Some(&record.id), &describe(&record))?;
+                    match &new.created_by {
+                        Some(actor) => self.audit_as(
+                            "token_create",
+                            Some(&record.id),
+                            &describe(&record),
+                            Some((actor, "")),
+                        )?,
+                        None => self.audit("token_create", Some(&record.id), &describe(&record))?,
+                    }
                     return Ok((record, token));
                 }
                 Err(BrokerError::Store(msg))
@@ -689,12 +780,35 @@ impl TokenStore {
     /// Insert an existing record (legacy import, tests). Strictly validated.
     pub fn insert_record(&self, record: &TokenRecord) -> Result<(), BrokerError> {
         validate_token_record_with_allowlist(record, &self.allowed_slugs())?;
-        self.insert_record_inner(record)
+        self.insert_record_inner(record, None)
     }
 
-    fn insert_record_inner(&self, record: &TokenRecord) -> Result<(), BrokerError> {
+    fn insert_record_inner(
+        &self,
+        record: &TokenRecord,
+        created_by: Option<&str>,
+    ) -> Result<(), BrokerError> {
         let conn = self.conn.lock().unwrap();
-        insert_record_conn(&conn, record)
+        insert_record_conn(&conn, record, created_by)
+    }
+
+    /// Dashboard username that created a token (`None` = legacy/CLI
+    /// token or unknown id). The RBAC ownership guard reads this;
+    /// knowing a token id alone never grants modification rights.
+    pub fn token_created_by(
+        &self,
+        id_or_hash: &str,
+    ) -> Result<Option<Option<String>>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT created_by FROM tokens WHERE id=?1 OR token_hash=?1",
+                params![id_or_hash],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(store_err)?;
+        Ok(row)
     }
 
     pub fn get_token(&self, id_or_hash: &str) -> Result<Option<TokenRecord>, BrokerError> {
@@ -888,6 +1002,42 @@ impl TokenStore {
         )
         .map_err(store_err)?;
         Ok(())
+    }
+
+    /// Like [`Self::record_usage`] but returns the authoritative
+    /// post-increment totals (`RETURNING`), so a broker sharing the
+    /// store with a peer (Wave 6 HA) syncs its in-memory month meter
+    /// to the combined total instead of its stale local base. The
+    /// increment itself is one atomic upsert: concurrent writers on
+    /// two brokers serialise on the SQLite writer lock and no bytes
+    /// are lost or double-counted.
+    pub fn record_usage_total(
+        &self,
+        token_id: &str,
+        period: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) -> Result<Usage, BrokerError> {
+        validate_period(period)?;
+        if bytes_in == 0 && bytes_out == 0 {
+            return self.usage(token_id, period);
+        }
+        let conn = self.conn.lock().unwrap();
+        let (total_in, total_out) = conn
+            .query_row(
+                "INSERT INTO usage_monthly(token_id, period, bytes_in, bytes_out) VALUES(?1,?2,?3,?4) \
+                 ON CONFLICT(token_id, period) DO UPDATE SET \
+                 bytes_in = bytes_in + excluded.bytes_in, \
+                 bytes_out = bytes_out + excluded.bytes_out \
+                 RETURNING bytes_in, bytes_out",
+                params![token_id, period, bytes_in as i64, bytes_out as i64],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .map_err(store_err)?;
+        Ok(Usage {
+            bytes_in: total_in.max(0) as u64,
+            bytes_out: total_out.max(0) as u64,
+        })
     }
 
     pub fn usage(&self, token_id: &str, period: &str) -> Result<Usage, BrokerError> {
@@ -1360,8 +1510,23 @@ impl TokenStore {
         token_id: Option<&str>,
         detail: &str,
     ) -> Result<(), BrokerError> {
+        self.audit_as(event, token_id, detail, None)
+    }
+
+    /// Append an audit entry attributed to a dashboard user.
+    /// `actor` is `(username, role)`; an empty role stores NULL.
+    /// Usernames are validated by the caller against
+    /// `rbac::valid_username` (or the reserved bootstrap owner), so
+    /// the actor column can never carry free-form identity text.
+    pub fn audit_as(
+        &self,
+        event: &str,
+        token_id: Option<&str>,
+        detail: &str,
+        actor: Option<(&str, &str)>,
+    ) -> Result<(), BrokerError> {
         let conn = self.conn.lock().unwrap();
-        audit_conn(&conn, event, token_id, detail)
+        audit_conn_as(&conn, event, token_id, detail, actor)
     }
 
     /// Newest audit entries first, at most `limit`.
@@ -1369,7 +1534,7 @@ impl TokenStore {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, ts, event, token_id, detail FROM audit_log \
+                "SELECT id, ts, event, token_id, detail, actor, actor_role FROM audit_log \
                  ORDER BY id DESC LIMIT ?1",
             )
             .map_err(store_err)?;
@@ -1381,12 +1546,185 @@ impl TokenStore {
                     event: r.get(2)?,
                     token_id: r.get(3)?,
                     detail: r.get(4)?,
+                    actor: r.get(5)?,
+                    actor_role: r.get(6)?,
                 })
             })
             .map_err(store_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(store_err)?;
         Ok(rows)
+    }
+
+    // -- Dashboard users (RBAC, Wave 6 Track B) -------------------------
+    //
+    // Passwords are stored only as Argon2id PHC hashes (hashed by the
+    // caller via `dashboard::hash_admin_password`). Role strings are
+    // validated on write and parsed fail-closed on read: a hand-edited
+    // row with an unknown role makes the user unusable, never
+    // privileged. The bootstrap owner (`rbac::BOOTSTRAP_OWNER`) is not
+    // a row here and the name is reserved.
+
+    fn validate_dashboard_user(username: &str, password_hash: &str) -> Result<(), BrokerError> {
+        if !crate::rbac::valid_username(username) || username == crate::rbac::BOOTSTRAP_OWNER {
+            return Err(BrokerError::Store(format!(
+                "username must be 3..=32 chars of [a-z0-9._-] and not {:?}",
+                crate::rbac::BOOTSTRAP_OWNER
+            )));
+        }
+        if !password_hash.starts_with("$argon2") {
+            return Err(BrokerError::Store(
+                "dashboard user password must be an Argon2id PHC hash".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn create_dashboard_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: crate::rbac::Role,
+        created_by: Option<&str>,
+    ) -> Result<DashboardUser, BrokerError> {
+        Self::validate_dashboard_user(username, password_hash)?;
+        let now = now_unix_secs();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO dashboard_users(username, password_hash, role, disabled_at, \
+                 created_at, updated_at, created_by) VALUES(?1,?2,?3,NULL,?4,?4,?5)",
+                params![username, password_hash, role.as_str(), now, created_by],
+            )
+            .map_err(|e| {
+                if e.to_string().contains("UNIQUE constraint failed") {
+                    BrokerError::Store(format!("dashboard user {username:?} already exists"))
+                } else {
+                    store_err(e)
+                }
+            })?;
+        }
+        self.audit_as(
+            "dashboard_user_create",
+            None,
+            &format!("role={}", role.as_str()),
+            created_by.map(|a| (a, "")),
+        )?;
+        self.get_dashboard_user(username)?
+            .ok_or_else(|| BrokerError::Store("dashboard user vanished after create".into()))
+    }
+
+    pub fn get_dashboard_user(&self, username: &str) -> Result<Option<DashboardUser>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT username, password_hash, role, disabled_at, created_at, \
+                 updated_at, created_by, session_generation FROM dashboard_users \
+                 WHERE username=?1",
+                params![username],
+                row_to_dashboard_user,
+            )
+            .optional()
+            .map_err(store_err)?;
+        // Fail-closed: an unparseable stored role means no user
+        // (row_to_dashboard_user blanks the hash in that case).
+        Ok(row.filter(|u| !u.password_hash.is_empty()))
+    }
+
+    pub fn list_dashboard_users(&self) -> Result<Vec<DashboardUser>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT username, password_hash, role, disabled_at, created_at, \
+                 updated_at, created_by, session_generation FROM dashboard_users \
+                 ORDER BY username",
+            )
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map([], row_to_dashboard_user)
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    pub fn set_dashboard_user_role(
+        &self,
+        username: &str,
+        role: crate::rbac::Role,
+        actor: Option<(&str, &str)>,
+    ) -> Result<bool, BrokerError> {
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE dashboard_users SET role=?1, updated_at=?2, \
+                 session_generation=session_generation+1 WHERE username=?3",
+                params![role.as_str(), now_unix_secs(), username],
+            )
+            .map_err(store_err)?
+        };
+        if changed > 0 {
+            self.audit_as(
+                "dashboard_user_role",
+                None,
+                &format!("role={}", role.as_str()),
+                actor,
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn set_dashboard_user_disabled(
+        &self,
+        username: &str,
+        disabled: bool,
+        actor: Option<(&str, &str)>,
+    ) -> Result<bool, BrokerError> {
+        let now = now_unix_secs();
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE dashboard_users SET disabled_at=?1, updated_at=?2, \
+                 session_generation=session_generation+1 WHERE username=?3",
+                params![disabled.then_some(now), now, username],
+            )
+            .map_err(store_err)?
+        };
+        if changed > 0 {
+            self.audit_as(
+                if disabled {
+                    "dashboard_user_disable"
+                } else {
+                    "dashboard_user_enable"
+                },
+                None,
+                "",
+                actor,
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn set_dashboard_user_password(
+        &self,
+        username: &str,
+        password_hash: &str,
+        actor: Option<(&str, &str)>,
+    ) -> Result<bool, BrokerError> {
+        Self::validate_dashboard_user(username, password_hash)?;
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE dashboard_users SET password_hash=?1, updated_at=?2, \
+                 session_generation=session_generation+1 WHERE username=?3",
+                params![password_hash, now_unix_secs(), username],
+            )
+            .map_err(store_err)?
+        };
+        if changed > 0 {
+            self.audit_as("dashboard_user_password", None, "", actor)?;
+        }
+        Ok(changed > 0)
     }
 
     /// Delete audit entries strictly older than `retention_days`
@@ -1439,7 +1777,7 @@ impl TokenStore {
                     report.skipped_duplicates += 1;
                     continue;
                 }
-                insert_record_conn(&tx, record)?;
+                insert_record_conn(&tx, record, None)?;
                 report.imported += 1;
             }
             tx.commit().map_err(store_err)?;
@@ -1490,15 +1828,30 @@ impl TokenStore {
         Ok(rows)
     }
 
-    /// Replace the whole freeze table atomically (broker persist path).
-    pub fn replace_frozen_slugs(&self, entries: &[FrozenSlug]) -> Result<(), BrokerError> {
+    /// Merge freeze entries into the shared table (Wave 6 HA: two
+    /// brokers persist freezes into the same store, so a whole-table
+    /// replace by one broker would erase freezes the other just
+    /// wrote — a split-brain hole in SEC-10). Merge is upsert-keep-
+    /// latest-expiry per slug plus pruning of expired rows; a freeze
+    /// is never shortened or deleted early by a peer's snapshot.
+    /// Trade-off: a freeze consumed by a same-token reclaim stays in
+    /// the table until expiry, which only ever *extends* protection
+    /// against a different token claiming the slug.
+    pub fn merge_frozen_slugs(&self, entries: &[FrozenSlug]) -> Result<(), BrokerError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(store_err)?;
-        tx.execute("DELETE FROM slug_freezes", [])
-            .map_err(store_err)?;
+        tx.execute(
+            "DELETE FROM slug_freezes WHERE frozen_until_unix <= ?1",
+            params![now_unix_secs()],
+        )
+        .map_err(store_err)?;
         for entry in entries {
             tx.execute(
-                "INSERT INTO slug_freezes(slug, token_hash, frozen_until_unix) VALUES(?1,?2,?3)",
+                "INSERT INTO slug_freezes(slug, token_hash, frozen_until_unix) VALUES(?1,?2,?3) \
+                 ON CONFLICT(slug) DO UPDATE SET \
+                     token_hash = CASE WHEN excluded.frozen_until_unix >= slug_freezes.frozen_until_unix \
+                                       THEN excluded.token_hash ELSE slug_freezes.token_hash END, \
+                     frozen_until_unix = MAX(slug_freezes.frozen_until_unix, excluded.frozen_until_unix)",
                 params![entry.slug, entry.token_hash, entry.frozen_until_unix],
             )
             .map_err(store_err)?;
@@ -1547,13 +1900,30 @@ fn audit_conn(
     token_id: Option<&str>,
     detail: &str,
 ) -> Result<(), BrokerError> {
+    audit_conn_as(conn, event, token_id, detail, None)
+}
+
+fn audit_conn_as(
+    conn: &Connection,
+    event: &str,
+    token_id: Option<&str>,
+    detail: &str,
+    actor: Option<(&str, &str)>,
+) -> Result<(), BrokerError> {
+    let (actor_name, actor_role) = match actor {
+        Some((name, role)) => (Some(name), if role.is_empty() { None } else { Some(role) }),
+        None => (None, None),
+    };
     conn.execute(
-        "INSERT INTO audit_log(ts, event, token_id, detail) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO audit_log(ts, event, token_id, detail, actor, actor_role) \
+         VALUES(?1,?2,?3,?4,?5,?6)",
         params![
             now_unix_secs(),
             event,
             token_id,
-            redact_audit_detail(detail)
+            redact_audit_detail(detail),
+            actor_name,
+            actor_role
         ],
     )
     .map_err(store_err)?;
@@ -2063,6 +2433,26 @@ const COLUMNS: &str = "t.id, t.token_hash, t.slug, t.scopes, t.max_streams, t.ma
 const ACCOUNT_COLUMNS: &str = "id, label, status, monthly_bytes, max_sessions, \
     created_at, suspended_at, suspend_reason";
 
+fn row_to_dashboard_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<DashboardUser> {
+    let role_raw: String = row.get(2)?;
+    let (role, password_hash) = match crate::rbac::Role::parse(&role_raw) {
+        Some(role) => (role, row.get::<_, String>(1)?),
+        // Fail-closed: unknown stored role => viewer with no usable
+        // hash; login and get_dashboard_user both refuse it.
+        None => (crate::rbac::Role::Viewer, String::new()),
+    };
+    Ok(DashboardUser {
+        username: row.get(0)?,
+        password_hash,
+        role,
+        disabled_at: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+        created_by: row.get(6)?,
+        session_generation: row.get(7)?,
+    })
+}
+
 fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     Ok(Account {
         id: row.get(0)?,
@@ -2170,7 +2560,11 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<TokenRecord> {
     })
 }
 
-fn insert_record_conn(conn: &Connection, record: &TokenRecord) -> Result<(), BrokerError> {
+fn insert_record_conn(
+    conn: &Connection,
+    record: &TokenRecord,
+    created_by: Option<&str>,
+) -> Result<(), BrokerError> {
     let scopes: Vec<&str> = record
         .scopes
         .iter()
@@ -2183,8 +2577,8 @@ fn insert_record_conn(conn: &Connection, record: &TokenRecord) -> Result<(), Bro
     conn.execute(
         "INSERT INTO tokens(id, token_hash, slug, scopes, max_streams, max_tunnels, \
          bandwidth_bps, monthly_bytes, initial_window, expires_at, tenant, \
-         max_sessions, revoked_at, created_at, updated_at, account_id) \
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+         max_sessions, revoked_at, created_at, updated_at, account_id, created_by) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![
             record.id,
             record.token_hash,
@@ -2202,6 +2596,7 @@ fn insert_record_conn(conn: &Connection, record: &TokenRecord) -> Result<(), Bro
             record.created_at.unwrap_or(now),
             now,
             record.account_id,
+            created_by,
         ],
     )
     .map_err(store_err)?;
@@ -2683,7 +3078,7 @@ mod tests {
     fn frozen_slugs_roundtrip_through_store() {
         let store = TokenStore::open_in_memory().unwrap();
         store
-            .replace_frozen_slugs(&[FrozenSlug {
+            .merge_frozen_slugs(&[FrozenSlug {
                 slug: "demo-app".into(),
                 token_hash: "d".repeat(64),
                 frozen_until_unix: 1_900_000_000,
@@ -2692,8 +3087,20 @@ mod tests {
         let frozen = store.list_frozen_slugs().unwrap();
         assert_eq!(frozen.len(), 1);
         assert_eq!(frozen[0].slug, "demo-app");
-        store.replace_frozen_slugs(&[]).unwrap();
-        assert!(store.list_frozen_slugs().unwrap().is_empty());
+        // Merge semantics (HA): an empty snapshot from a peer broker
+        // must NOT erase this freeze.
+        store.merge_frozen_slugs(&[]).unwrap();
+        assert_eq!(store.list_frozen_slugs().unwrap().len(), 1);
+        // A later expiry wins; an earlier one never shortens it.
+        store
+            .merge_frozen_slugs(&[FrozenSlug {
+                slug: "demo-app".into(),
+                token_hash: "e".repeat(64),
+                frozen_until_unix: 1_800_000_000,
+            }])
+            .unwrap();
+        let frozen = store.list_frozen_slugs().unwrap();
+        assert_eq!(frozen[0].frozen_until_unix, 1_900_000_000);
     }
 
     #[test]

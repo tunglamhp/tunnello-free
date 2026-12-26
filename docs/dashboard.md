@@ -50,6 +50,11 @@ Mở `http://127.0.0.1:9090/` trên máy chủ (hoặc qua đường hầm SSH) 
   nhưng tạo/chỉnh phải dùng CLI hoặc chuyển sang `--db` bằng
   `store import-legacy`.
 
+Phân quyền bốn vai viewer/operator/admin/owner áp dụng phía máy chủ
+trên mọi route (mật khẩu quản trị ở trên là owner gốc; người dùng
+thêm cần `--db`): ma trận route × vai, giới hạn sở hữu token của
+operator và nhật ký theo người dùng ở [rbac.md](rbac.md).
+
 Đổi mật khẩu quản trị ngay trong màn hình Tổng quan; đổi xong mọi
 phiên hiện tại bị đăng xuất. Quên mật khẩu thì chạy lại
 `admin set-password` trên máy chủ rồi khởi động lại broker.

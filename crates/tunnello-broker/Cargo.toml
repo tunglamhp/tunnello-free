@@ -23,7 +23,12 @@ argon2.workspace = true
 tunnello-obs.workspace = true
 rand.workspace = true
 base64.workspace = true
+ring.workspace = true
+rustls-native-certs.workspace = true
 
 [dev-dependencies]
+# HA failover integration tests drive the real client library
+# against two real broker processes sharing one store.
+tunnello-client = { path = "../tunnello-client" }
 rcgen.workspace = true
 rusqlite.workspace = true

@@ -26,6 +26,13 @@ sha2 = "0.10"
 base64 = "0.22"
 rusqlite = { version = "0.37", features = ["bundled"] }
 argon2 = "0.5"
+# Already the rustls crypto provider in this workspace; named
+# directly for OIDC JWS verification, TOTP HMAC and AES-GCM at rest
+# (Wave 6 lane C) instead of hand-rolling any of them.
+ring = "0.17"
+# OS trust store for outbound IdP TLS (avoids embedding webpki-roots
+# in the broker binary; already in the lockfile via reqwest).
+rustls-native-certs = "0.8"
 tunnello-obs = { path = "crates/tunnello-obs" }
 
 tokio = { version = "1", features = ["full"] }
@@ -38,5 +45,10 @@ rustls-pemfile = "2"
 rcgen = "0.13"
 
 [profile.release]
-lto = "thin"
+# Wave 6: fat LTO + opt-level "s" brings the broker from
+# 6,722,424 B to ~4.36 MB stripped (6 MiB budget) and the client
+# to ~1.96 MB (3 MiB budget); loopback bench before/after in the
+# Wave 6 report. Panic semantics unchanged (unwind).
+lto = "fat"
 codegen-units = 1
+opt-level = "s"
