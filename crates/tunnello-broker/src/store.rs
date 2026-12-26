@@ -1,0 +1,2717 @@
+//! SQLite token/quota/audit store for the Tunnello broker.
+//!
+//! Design rules (fail-closed, R3 control plane):
+//! - Only SHA-256 token hashes are stored, never a raw token. The raw token
+//!   is returned exactly once by `create_token` / `rotate_token`.
+//! - Schema is versioned with `PRAGMA user_version`. Before migrating an
+//!   existing database a consistent backup file is written next to it
+//!   (`<db>.bak-v<old>-<unix>`); if any migration step fails, the backup is
+//!   restored over the database and the error is returned — the broker
+//!   never runs against a half-migrated schema.
+//! - A database from a *newer* schema than this build understands is
+//!   refused, never downgraded or guessed at.
+//! - Audit details are redacted before insert: raw-token shapes, long hex
+//!   hashes and IP addresses never land in the audit log.
+//! - Revocation is a soft delete (`revoked_at`): usage and audit history
+//!   survive, the slug becomes issuable again (subject to slug freeze),
+//!   and authentication refuses revoked records exactly like unknown ones.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::Serialize;
+use tunnello_proto::{generate_slug, generate_token, hash_token, Limits, Token, TunnelKind};
+
+use crate::abuse::{
+    valid_reason_code, AbuseReport, Account, AccountStatus, ReportStatus, ReportTargetKind,
+    TakedownOutcome,
+};
+use crate::domain::{
+    check_acme_challenge, check_ownership, generate_challenge, new_acme_challenge,
+    validate_custom_domain, AcmeChallenge, AcmeChallengeType, AcmeHttpFetcher, CertStatus,
+    CustomDomain, DnsResolver, DomainStatus, VerificationMethod, DOMAIN_REVOKE_FREEZE_SECS,
+    MAX_DOMAINS_PER_TOKEN, MOCK_CERT_TTL_SECS, PENDING_CLAIM_TTL_SECS,
+};
+use crate::{now_unix_secs, validate_fixed_slug_policy, BrokerError, FrozenSlug, TokenRecord};
+
+/// Current schema version this build migrates to.
+pub const SCHEMA_VERSION: i64 = 4;
+
+/// Default audit-log retention: entries older than this many days are
+/// pruned (broker startup + daily while running, or `audit prune`).
+/// Audit rows carry event + token id only — never slug/tenant/session
+/// identity (see [`redact_audit_detail`]) — but they are still operator
+/// metadata, so they do not accumulate forever by default.
+pub const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
+/// Accepted retention range. Zero/negative would delete everything and
+/// is refused; there is deliberately no "keep forever" value here —
+/// an operator who must keep audit longer sets a large explicit value
+/// and owns that decision in their own policy.
+pub const MAX_AUDIT_RETENTION_DAYS: i64 = 3650;
+
+const MIGRATION_V1: &str = "
+CREATE TABLE tokens (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    slug TEXT,
+    scopes TEXT NOT NULL,
+    max_streams INTEGER NOT NULL,
+    max_tunnels INTEGER NOT NULL,
+    bandwidth_bps INTEGER,
+    monthly_bytes INTEGER,
+    initial_window INTEGER NOT NULL,
+    expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+";
+
+const MIGRATION_V2: &str = "
+ALTER TABLE tokens ADD COLUMN tenant TEXT;
+ALTER TABLE tokens ADD COLUMN max_sessions INTEGER;
+ALTER TABLE tokens ADD COLUMN revoked_at INTEGER;
+CREATE UNIQUE INDEX tokens_active_slug
+    ON tokens(slug) WHERE slug IS NOT NULL AND revoked_at IS NULL;
+CREATE TABLE usage_monthly (
+    token_id TEXT NOT NULL REFERENCES tokens(id),
+    period TEXT NOT NULL,
+    bytes_in INTEGER NOT NULL DEFAULT 0,
+    bytes_out INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (token_id, period)
+);
+CREATE TABLE audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    token_id TEXT,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX audit_log_ts ON audit_log(ts);
+CREATE TABLE slug_freezes (
+    slug TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    frozen_until_unix INTEGER NOT NULL
+);
+";
+
+const MIGRATION_V3: &str = "
+CREATE TABLE custom_domains (
+    domain TEXT PRIMARY KEY,
+    token_id TEXT NOT NULL REFERENCES tokens(id),
+    status TEXT NOT NULL,
+    method TEXT NOT NULL,
+    challenge TEXT NOT NULL,
+    verified_at INTEGER,
+    last_checked_at INTEGER,
+    last_error TEXT,
+    cert_status TEXT NOT NULL DEFAULT 'none',
+    cert_challenge_type TEXT,
+    cert_not_after INTEGER,
+    acme_token TEXT,
+    acme_key_authorization TEXT,
+    acme_txt_value TEXT,
+    acme_expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+CREATE INDEX custom_domains_token ON custom_domains(token_id);
+CREATE INDEX custom_domains_status ON custom_domains(status);
+";
+
+/// Wave 5: hosted accounts (aggregate quota/isolation unit above
+/// tokens) + abuse reports. Existing tokens keep `account_id NULL`
+/// (legacy/operator tokens keep working exactly as before); the
+/// pre-migration backup + rollback machinery above covers v3→v4
+/// like every earlier step, and a v4 database opened by an older
+/// build is refused by the newer-schema check.
+const MIGRATION_V4: &str = "
+CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    monthly_bytes INTEGER,
+    max_sessions INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    suspended_at INTEGER,
+    suspend_reason TEXT
+);
+CREATE UNIQUE INDEX accounts_label_ci ON accounts(lower(label));
+ALTER TABLE tokens ADD COLUMN account_id TEXT REFERENCES accounts(id);
+CREATE INDEX tokens_account ON tokens(account_id);
+CREATE TABLE abuse_reports (
+    id TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_ref TEXT NOT NULL,
+    category TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    resolved_at INTEGER,
+    action TEXT
+);
+CREATE INDEX abuse_reports_status ON abuse_reports(status, created_at);
+";
+
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, MIGRATION_V1),
+    (2, MIGRATION_V2),
+    (3, MIGRATION_V3),
+    (4, MIGRATION_V4),
+];
+
+/// Hard cap on simultaneously open abuse reports. Intake in this
+/// core is operator-only (CLI/dashboard), but the cap keeps a future
+/// public intake from becoming an unbounded write sink; resolved
+/// reports are kept for audit until the operator prunes the DB.
+pub const MAX_OPEN_ABUSE_REPORTS: i64 = 5_000;
+/// Stored report detail is truncated to this many chars (after
+/// redaction).
+pub const MAX_REPORT_DETAIL_CHARS: usize = 500;
+
+fn store_err(e: rusqlite::Error) -> BrokerError {
+    BrokerError::Store(format!("sqlite: {e}"))
+}
+
+fn chmod_600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// Parameters for [`TokenStore::create_token`].
+#[derive(Debug, Clone)]
+pub struct NewToken {
+    pub tenant: Option<String>,
+    pub slug: Option<String>,
+    pub scopes: Vec<TunnelKind>,
+    pub limits: Limits,
+    /// Concurrent-session cap for this token; `None` = no per-token cap
+    /// (the broker-wide session cap still applies). `Some(0)` is invalid.
+    pub max_sessions: Option<u32>,
+    pub expires_at: Option<i64>,
+    /// Owning hosted account, if any. The account must exist and be
+    /// active; its aggregate caps then apply on top of this token's.
+    pub account_id: Option<String>,
+}
+
+impl Default for NewToken {
+    fn default() -> Self {
+        Self {
+            tenant: None,
+            slug: None,
+            scopes: vec![TunnelKind::Http, TunnelKind::Tcp],
+            limits: Limits {
+                max_streams: 1024,
+                ..Limits::default()
+            },
+            max_sessions: Some(8),
+            expires_at: None,
+            account_id: None,
+        }
+    }
+}
+
+/// Partial quota update for [`TokenStore::update_quota`]. For the capped
+/// fields, `Some(None)` clears the cap (explicitly unlimited) and
+/// `Some(Some(n))` sets it; `None` leaves the field unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct QuotaUpdate {
+    pub bandwidth_bps: Option<Option<u64>>,
+    pub monthly_bytes: Option<Option<u64>>,
+    pub max_sessions: Option<Option<u32>>,
+    pub max_streams: Option<u32>,
+    pub max_tunnels: Option<u32>,
+}
+
+/// Transferred bytes for one token in one UTC month (`period` = `YYYY-MM`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+impl Usage {
+    pub fn total(&self) -> u64 {
+        self.bytes_in.saturating_add(self.bytes_out)
+    }
+}
+
+/// One audit-log row. `detail` is already redacted (see
+/// [`redact_audit_detail`]); it never contains a raw token or an IP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub ts: i64,
+    pub event: String,
+    pub token_id: Option<String>,
+    pub detail: String,
+}
+
+/// Outcome of a legacy JSON import.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ImportReport {
+    pub imported: usize,
+    pub skipped_duplicates: usize,
+}
+
+/// Validate a record strictly before it enters the store. Unlike broker
+/// startup (which tolerates one bad record so other tenants still start),
+/// the store refuses anything ambiguous: empty scope, malformed hash,
+/// reserved/invalid slug, zero caps, empty tenant.
+pub fn validate_token_record(record: &TokenRecord) -> Result<(), BrokerError> {
+    validate_token_record_with_allowlist(record, &[])
+}
+
+/// As [`validate_token_record`], honouring the operator allowlist of
+/// exact ordinary slugs (never a reserved/extra-blocked name).
+pub fn validate_token_record_with_allowlist(
+    record: &TokenRecord,
+    allowed: &[String],
+) -> Result<(), BrokerError> {
+    if record.id.trim().is_empty() {
+        return Err(BrokerError::Store("token id must not be empty".into()));
+    }
+    let hash_ok = record.token_hash.len() == 64
+        && record
+            .token_hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !hash_ok {
+        return Err(BrokerError::Store(format!(
+            "token {}: token_hash must be 64-char lowercase SHA-256 hex",
+            record.id
+        )));
+    }
+    if record.scopes.is_empty() {
+        return Err(BrokerError::Store(format!(
+            "token {}: scope must include at least one of http,tcp",
+            record.id
+        )));
+    }
+    if let Some(slug) = &record.slug {
+        validate_fixed_slug_policy(slug, &[], allowed)?;
+    }
+    record
+        .limits
+        .validate()
+        .map_err(|e| BrokerError::Store(format!("token {}: {e}", record.id)))?;
+    if record.max_sessions == Some(0) {
+        return Err(BrokerError::Store(format!(
+            "token {}: max_sessions must be > 0 when set (0 is not unlimited)",
+            record.id
+        )));
+    }
+    if let Some(account_id) = &record.account_id {
+        if account_id.trim().is_empty() || account_id.len() > 128 {
+            return Err(BrokerError::Store(format!(
+                "token {}: account_id must be 1..=128 chars",
+                record.id
+            )));
+        }
+    }
+    if record.account_max_sessions == Some(0) {
+        return Err(BrokerError::Store(format!(
+            "token {}: account max_sessions must be > 0 when set",
+            record.id
+        )));
+    }
+    if let Some(tenant) = &record.tenant {
+        if tenant.trim().is_empty() || tenant.len() > 128 {
+            return Err(BrokerError::Store(format!(
+                "token {}: tenant must be 1..=128 chars",
+                record.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Redact secrets and tenant identity from an audit / abuse-report
+/// detail string: raw-token shapes (`tnl_…`), 64-char hex hashes
+/// (kept as an 8-char prefix), IPv4/IPv6 addresses, email addresses,
+/// phone numbers (grouped or compact, `0…` or `+…` form), and the
+/// value of any identity key (`slug=`, `tenant=`, `session=`,
+/// `session_id=`, `hostname=`, `email=`, `phone=`, …) so a caller
+/// cannot put tenant or reporter identity into stored detail even
+/// by mistake. Applied to every audit insert and abuse report,
+/// whoever the caller is.
+pub fn redact_audit_detail(detail: &str) -> String {
+    let detail = redact_phone_numbers(detail);
+    let detail = detail.as_str();
+    let mut out = String::with_capacity(detail.len());
+    for word in detail.split_inclusive(|c: char| c.is_whitespace()) {
+        let trimmed = word.trim_end();
+        let suffix = &word[trimmed.len()..];
+        // Split `key=value` so the value can be checked on its own.
+        let (prefix, value) = match trimmed.split_once('=') {
+            Some((k, v))
+                if !k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+            {
+                (format!("{k}="), v)
+            }
+            _ => (String::new(), trimmed),
+        };
+        let identity_key = matches!(
+            prefix.trim_end_matches('=').to_ascii_lowercase().as_str(),
+            "slug"
+                | "tenant"
+                | "session"
+                | "session_id"
+                | "hostname"
+                | "host"
+                | "domain"
+                | "challenge"
+                | "account"
+                | "target"
+                | "label"
+                | "email"
+                | "phone"
+                | "contact"
+                | "reporter"
+        );
+        out.push_str(&prefix);
+        if identity_key {
+            out.push_str("[redacted-identity]");
+        } else {
+            out.push_str(&redact_value(value));
+        }
+        out.push_str(suffix);
+    }
+    out
+}
+
+/// Replace phone-number shapes anywhere in `detail`, including
+/// grouped forms a word-at-a-time pass would miss (`090 123 4567`,
+/// `+84 901 234 567`, `090-123-4567`). A candidate must start at a
+/// word boundary with `0` (9–11 digits total) or `+` (9–15 digits);
+/// ordinary counts, dates, times and version strings do not match.
+fn redact_phone_numbers(detail: &str) -> String {
+    let chars: Vec<char> = detail.chars().collect();
+    let mut out = String::with_capacity(detail.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let boundary = i == 0
+            || matches!(
+                chars[i - 1],
+                ' ' | '\t' | '\n' | '=' | '(' | '[' | '{' | ':' | ';' | ',' | '"' | '\''
+            );
+        let starts = boundary
+            && ((chars[i] == '+' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
+                || (chars[i] == '0' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())));
+        if starts {
+            let mut digits = 0usize;
+            let mut last_digit = i;
+            let mut j = if chars[i] == '+' { i + 1 } else { i };
+            while j < chars.len()
+                && (chars[j].is_ascii_digit()
+                    || (j > i && matches!(chars[j], ' ' | '.' | '-' | '(' | ')')))
+            {
+                if chars[j].is_ascii_digit() {
+                    digits += 1;
+                    last_digit = j;
+                }
+                j += 1;
+            }
+            let valid = if chars[i] == '+' {
+                (9..=15).contains(&digits)
+            } else {
+                (9..=11).contains(&digits)
+            };
+            if valid {
+                out.push_str("[redacted-phone]");
+                i = last_digit + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && domain
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+fn redact_value(value: &str) -> String {
+    // Email, preserving surrounding punctuation: `(a@b.example),`
+    let core = value.trim_matches(|c| matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '"' | '\''));
+    let core = core.trim_end_matches(['.', ',', ';', ':']);
+    if is_email(core) {
+        let start = value.find(core).unwrap_or(0);
+        return format!(
+            "{}[redacted-email]{}",
+            &value[..start],
+            &value[start + core.len()..]
+        );
+    }
+    if value.starts_with("tnl_") && value.len() > 12 {
+        return "[redacted-token]".to_string();
+    }
+    if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return format!("{}…", &value[..8]);
+    }
+    if is_ipv4(value)
+        || (value.contains("::")
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.'))
+    {
+        return "[redacted-ip]".to_string();
+    }
+    value.to_string()
+}
+
+fn is_ipv4(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A clonable handle to the SQLite store. All operations are serialised
+/// through one connection; the broker, CLI and dashboard share this type.
+#[derive(Clone)]
+pub struct TokenStore {
+    conn: Arc<Mutex<Connection>>,
+    path: Option<PathBuf>,
+    /// Operator allowlist of exact ordinary slugs; set by the CLI /
+    /// serve startup from `--allowed-slug-file`. Empty by default.
+    allowed_slugs: Arc<RwLock<Vec<String>>>,
+}
+
+impl std::fmt::Debug for TokenStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TokenStore {
+    /// Open (creating if needed) the store at `path`, migrating the schema
+    /// with a pre-migration backup and rollback on failure. The file is
+    /// mode 600 on Unix.
+    pub fn open(path: &Path) -> Result<Self, BrokerError> {
+        Self::open_with_migrations(path, MIGRATIONS)
+    }
+
+    /// In-memory store (tests, demos). Nothing is persisted.
+    pub fn open_in_memory() -> Result<Self, BrokerError> {
+        let conn = Connection::open_in_memory().map_err(store_err)?;
+        Self::init_conn(&conn)?;
+        migrate(&conn, MIGRATIONS)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path: None,
+            allowed_slugs: Arc::new(RwLock::new(Vec::new())),
+        })
+    }
+
+    fn open_with_migrations(path: &Path, migrations: &[(i64, &str)]) -> Result<Self, BrokerError> {
+        let target = migrations.last().map(|(v, _)| *v).unwrap_or(0);
+        let exists = path.exists()
+            && std::fs::metadata(path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        let mut backup: Option<PathBuf> = None;
+        if exists {
+            // Inspect the current version before touching anything.
+            let probe = Connection::open(path).map_err(store_err)?;
+            let current = user_version(&probe)?;
+            if current > target {
+                return Err(BrokerError::Store(format!(
+                    "token store {} has schema v{current}, newer than this build (v{target}); refusing to open",
+                    path.display()
+                )));
+            }
+            if current > 0 && current < target {
+                let backup_path = backup_path_for(path, current);
+                // VACUUM INTO writes a consistent copy even under WAL.
+                probe
+                    .execute("VACUUM INTO ?1", params![backup_path.to_string_lossy()])
+                    .map_err(store_err)?;
+                chmod_600(&backup_path);
+                backup = Some(backup_path);
+            }
+            drop(probe);
+        }
+        let conn = Connection::open(path).map_err(store_err)?;
+        let result = (|| -> Result<(), BrokerError> {
+            Self::init_conn(&conn)?;
+            migrate(&conn, migrations)
+        })();
+        if let Err(e) = result {
+            drop(conn);
+            if let Some(backup_path) = &backup {
+                // Roll back: restore the pre-migration backup byte-for-byte.
+                let _ = std::fs::remove_file(path.with_extension("db-wal"));
+                for suffix in ["-wal", "-shm"] {
+                    let side = PathBuf::from(format!("{}{suffix}", path.display()));
+                    let _ = std::fs::remove_file(side);
+                }
+                std::fs::copy(backup_path, path).map_err(|io| {
+                    BrokerError::Store(format!(
+                        "migration failed ({e}) and rollback restore from {} also failed: {io}",
+                        backup_path.display()
+                    ))
+                })?;
+                chmod_600(path);
+                return Err(BrokerError::Store(format!(
+                    "migration failed, restored backup {}: {e}",
+                    backup_path.display()
+                )));
+            }
+            return Err(e);
+        }
+        chmod_600(path);
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path: Some(path.to_path_buf()),
+            allowed_slugs: Arc::new(RwLock::new(Vec::new())),
+        })
+    }
+
+    fn init_conn(conn: &Connection) -> Result<(), BrokerError> {
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(store_err)?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(store_err)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(store_err)?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Set the operator allowlist of exact ordinary slugs honoured
+    /// when validating token records in this store.
+    pub fn set_allowed_slugs(&self, allowed: Vec<String>) {
+        *self.allowed_slugs.write().unwrap() = allowed;
+    }
+
+    fn allowed_slugs(&self) -> Vec<String> {
+        self.allowed_slugs.read().unwrap().clone()
+    }
+
+    pub fn schema_version(&self) -> Result<i64, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        user_version(&conn)
+    }
+
+    /// Create a token: returns the stored record (hash only) and the raw
+    /// token, shown to the operator exactly once.
+    pub fn create_token(&self, new: NewToken) -> Result<(TokenRecord, Token), BrokerError> {
+        let token = generate_token();
+        let now = now_unix_secs();
+        let mut record = TokenRecord {
+            id: format!("tok-{}", generate_slug()),
+            token_hash: hash_token(&token),
+            slug: new.slug,
+            scopes: new.scopes,
+            limits: new.limits,
+            expires_at: new.expires_at,
+            tenant: new.tenant,
+            max_sessions: new.max_sessions,
+            revoked_at: None,
+            created_at: Some(now),
+            account_id: new.account_id.clone(),
+            account_suspended: false,
+            account_monthly_bytes: None,
+            account_max_sessions: None,
+        };
+        validate_token_record_with_allowlist(&record, &self.allowed_slugs())?;
+        if let Some(account_id) = &new.account_id {
+            match self.get_account(account_id)? {
+                Some(account) if account.status == AccountStatus::Active => {
+                    record.account_monthly_bytes = account.monthly_bytes;
+                    record.account_max_sessions = account.max_sessions;
+                }
+                Some(_) => {
+                    return Err(BrokerError::Store(
+                        "account is suspended; reactivate it before issuing tokens".into(),
+                    ));
+                }
+                None => {
+                    return Err(BrokerError::Store(format!(
+                        "account {account_id:?} does not exist"
+                    )));
+                }
+            }
+        }
+        // Retry on the astronomically unlikely id collision.
+        for _ in 0..8 {
+            match self.insert_record_inner(&record) {
+                Ok(()) => {
+                    self.audit("token_create", Some(&record.id), &describe(&record))?;
+                    return Ok((record, token));
+                }
+                Err(BrokerError::Store(msg))
+                    if msg.contains("UNIQUE constraint failed: tokens.id") =>
+                {
+                    record.id = format!("tok-{}", generate_slug());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(BrokerError::Store("could not allocate a token id".into()))
+    }
+
+    /// Insert an existing record (legacy import, tests). Strictly validated.
+    pub fn insert_record(&self, record: &TokenRecord) -> Result<(), BrokerError> {
+        validate_token_record_with_allowlist(record, &self.allowed_slugs())?;
+        self.insert_record_inner(record)
+    }
+
+    fn insert_record_inner(&self, record: &TokenRecord) -> Result<(), BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        insert_record_conn(&conn, record)
+    }
+
+    pub fn get_token(&self, id_or_hash: &str) -> Result<Option<TokenRecord>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM tokens t LEFT JOIN accounts a ON a.id = t.account_id \
+                 WHERE t.id = ?1 OR t.token_hash = ?1"
+            ))
+            .map_err(store_err)?;
+        let record = stmt
+            .query_row(params![id_or_hash], row_to_record)
+            .optional()
+            .map_err(store_err)?;
+        Ok(record)
+    }
+
+    /// All tokens, oldest first. Revoked rows are included only when
+    /// `include_revoked` is set (dashboard history); the broker loads
+    /// active rows only.
+    pub fn list_tokens(&self, include_revoked: bool) -> Result<Vec<TokenRecord>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if include_revoked {
+            format!(
+                "SELECT {COLUMNS} FROM tokens t LEFT JOIN accounts a ON a.id = t.account_id \
+                 ORDER BY t.created_at, t.id"
+            )
+        } else {
+            format!(
+                "SELECT {COLUMNS} FROM tokens t LEFT JOIN accounts a ON a.id = t.account_id \
+                 WHERE t.revoked_at IS NULL ORDER BY t.created_at, t.id"
+            )
+        };
+        let mut stmt = conn.prepare(&sql).map_err(store_err)?;
+        let rows = stmt
+            .query_map([], row_to_record)
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    /// Soft-revoke a token by id or hash. Returns false when nothing
+    /// matched an active token. Live sessions are closed by the broker
+    /// (handle call or store reload), not by this write alone.
+    pub fn revoke_token(&self, id_or_hash: &str) -> Result<bool, BrokerError> {
+        let now = now_unix_secs();
+        let id = {
+            let conn = self.conn.lock().unwrap();
+            let id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM tokens WHERE (id = ?1 OR token_hash = ?1) AND revoked_at IS NULL",
+                    params![id_or_hash],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(store_err)?;
+            let Some(id) = id else { return Ok(false) };
+            conn.execute(
+                "UPDATE tokens SET revoked_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(store_err)?;
+            // Revoking a token closes routing for its custom domains
+            // in the same write: no window where the token is dead
+            // but its domains still route. The rows stay (revoked)
+            // so the anti-takeover freeze applies to other tokens.
+            conn.execute(
+                "UPDATE custom_domains SET revoked_at = ?1, updated_at = ?1, \
+                 cert_status = 'none', cert_challenge_type = NULL, \
+                 acme_token = NULL, acme_key_authorization = NULL, \
+                 acme_txt_value = NULL, acme_expires_at = NULL \
+                 WHERE token_id = ?2 AND revoked_at IS NULL",
+                params![now, id],
+            )
+            .map_err(store_err)?;
+            id
+        };
+        self.audit("token_revoke", Some(&id), "")?;
+        Ok(true)
+    }
+
+    /// Rotate a token's secret in place: same id, slug, scope, quota and
+    /// usage history; the old secret stops authenticating immediately and
+    /// the new raw token is returned exactly once. `Ok(None)` when no
+    /// active token matched.
+    pub fn rotate_token(&self, id_or_hash: &str) -> Result<Option<Token>, BrokerError> {
+        let token = generate_token();
+        let now = now_unix_secs();
+        let id = {
+            let conn = self.conn.lock().unwrap();
+            let id: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM tokens WHERE (id = ?1 OR token_hash = ?1) AND revoked_at IS NULL",
+                    params![id_or_hash],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(store_err)?;
+            let Some(id) = id else { return Ok(None) };
+            conn.execute(
+                "UPDATE tokens SET token_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                params![hash_token(&token), now, id],
+            )
+            .map_err(store_err)?;
+            id
+        };
+        self.audit("token_rotate", Some(&id), "")?;
+        Ok(Some(token))
+    }
+
+    /// Apply a partial quota update. The resulting record is revalidated;
+    /// an invalid result (e.g. a zero cap) changes nothing.
+    pub fn update_quota(
+        &self,
+        id_or_hash: &str,
+        update: &QuotaUpdate,
+    ) -> Result<bool, BrokerError> {
+        let Some(mut record) = self.get_token(id_or_hash)? else {
+            return Ok(false);
+        };
+        if record.revoked_at.is_some() {
+            return Ok(false);
+        }
+        let mut changed: Vec<&str> = Vec::new();
+        if let Some(v) = update.bandwidth_bps {
+            record.limits.bandwidth_bps = v;
+            changed.push("bandwidth_bps");
+        }
+        if let Some(v) = update.monthly_bytes {
+            record.limits.monthly_bytes = v;
+            changed.push("monthly_bytes");
+        }
+        if let Some(v) = update.max_sessions {
+            record.max_sessions = v;
+            changed.push("max_sessions");
+        }
+        if let Some(v) = update.max_streams {
+            record.limits.max_streams = v;
+            changed.push("max_streams");
+        }
+        if let Some(v) = update.max_tunnels {
+            record.limits.max_tunnels = v;
+            changed.push("max_tunnels");
+        }
+        validate_token_record_with_allowlist(&record, &self.allowed_slugs())?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE tokens SET max_streams=?1, max_tunnels=?2, bandwidth_bps=?3, \
+                 monthly_bytes=?4, max_sessions=?5, updated_at=?6 WHERE id=?7",
+                params![
+                    record.limits.max_streams,
+                    record.limits.max_tunnels,
+                    record.limits.bandwidth_bps.map(|v| v as i64),
+                    record.limits.monthly_bytes.map(|v| v as i64),
+                    record.max_sessions,
+                    now_unix_secs(),
+                    record.id,
+                ],
+            )
+            .map_err(store_err)?;
+        }
+        self.audit(
+            "quota_set",
+            Some(&record.id),
+            &format!("fields={}", changed.join(",")),
+        )?;
+        Ok(true)
+    }
+
+    /// Add transferred bytes to a token's UTC-month meter.
+    pub fn record_usage(
+        &self,
+        token_id: &str,
+        period: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) -> Result<(), BrokerError> {
+        validate_period(period)?;
+        if bytes_in == 0 && bytes_out == 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO usage_monthly(token_id, period, bytes_in, bytes_out) VALUES(?1,?2,?3,?4) \
+             ON CONFLICT(token_id, period) DO UPDATE SET \
+             bytes_in = bytes_in + excluded.bytes_in, \
+             bytes_out = bytes_out + excluded.bytes_out",
+            params![token_id, period, bytes_in as i64, bytes_out as i64],
+        )
+        .map_err(store_err)?;
+        Ok(())
+    }
+
+    pub fn usage(&self, token_id: &str, period: &str) -> Result<Usage, BrokerError> {
+        validate_period(period)?;
+        let conn = self.conn.lock().unwrap();
+        let usage = conn
+            .query_row(
+                "SELECT bytes_in, bytes_out FROM usage_monthly WHERE token_id=?1 AND period=?2",
+                params![token_id, period],
+                |r| {
+                    Ok(Usage {
+                        bytes_in: r.get::<_, i64>(0)? as u64,
+                        bytes_out: r.get::<_, i64>(1)? as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(store_err)?
+            .unwrap_or_default();
+        Ok(usage)
+    }
+
+    /// Usage for every token in one period (dashboard overview).
+    pub fn list_usage(&self, period: &str) -> Result<Vec<(String, Usage)>, BrokerError> {
+        validate_period(period)?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT token_id, bytes_in, bytes_out FROM usage_monthly \
+                 WHERE period=?1 ORDER BY token_id",
+            )
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map(params![period], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Usage {
+                        bytes_in: r.get::<_, i64>(1)? as u64,
+                        bytes_out: r.get::<_, i64>(2)? as u64,
+                    },
+                ))
+            })
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    /// Aggregate usage of every token of one account in one period
+    /// (the account meter seed; see `quota::AccountRuntime`).
+    pub fn account_usage(&self, account_id: &str, period: &str) -> Result<Usage, BrokerError> {
+        validate_period(period)?;
+        let conn = self.conn.lock().unwrap();
+        let usage = conn
+            .query_row(
+                "SELECT COALESCE(SUM(u.bytes_in),0), COALESCE(SUM(u.bytes_out),0) \
+                 FROM usage_monthly u JOIN tokens t ON t.id = u.token_id \
+                 WHERE t.account_id = ?1 AND u.period = ?2",
+                params![account_id, period],
+                |r| {
+                    Ok(Usage {
+                        bytes_in: r.get::<_, i64>(0)? as u64,
+                        bytes_out: r.get::<_, i64>(1)? as u64,
+                    })
+                },
+            )
+            .map_err(store_err)?;
+        Ok(usage)
+    }
+
+    // -- Accounts (Wave 5) -------------------------------------------
+
+    /// Create a hosted account. Labels are unique case-insensitively
+    /// (operator-facing name); the id is the stable key tokens use.
+    pub fn create_account(
+        &self,
+        label: &str,
+        monthly_bytes: Option<u64>,
+        max_sessions: Option<u32>,
+    ) -> Result<Account, BrokerError> {
+        let label = label.trim();
+        if label.is_empty() || label.len() > 128 || label.chars().any(|c| c.is_control()) {
+            return Err(BrokerError::Store(
+                "account label must be 1..=128 chars without control characters".into(),
+            ));
+        }
+        if max_sessions == Some(0) {
+            return Err(BrokerError::Store(
+                "account max_sessions must be > 0 when set (0 is not unlimited)".into(),
+            ));
+        }
+        let now = now_unix_secs();
+        let account = Account {
+            id: format!("acct-{}", generate_slug()),
+            label: label.to_string(),
+            status: AccountStatus::Active,
+            monthly_bytes,
+            max_sessions,
+            created_at: now,
+            suspended_at: None,
+            suspend_reason: None,
+        };
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO accounts(id, label, status, monthly_bytes, max_sessions, \
+                 created_at, updated_at) VALUES(?1,?2,'active',?3,?4,?5,?5)",
+                params![
+                    account.id,
+                    account.label,
+                    monthly_bytes.map(|v| v as i64),
+                    max_sessions,
+                    now
+                ],
+            )
+            .map_err(|e| {
+                if e.to_string().contains("UNIQUE constraint failed") {
+                    BrokerError::Store(format!("account label {label:?} already exists"))
+                } else {
+                    store_err(e)
+                }
+            })?;
+        }
+        self.audit("account_create", None, "via=store")?;
+        Ok(account)
+    }
+
+    pub fn get_account(&self, id_or_label: &str) -> Result<Option<Account>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let account = conn
+            .query_row(
+                &format!(
+                    "SELECT {ACCOUNT_COLUMNS} FROM accounts \
+                     WHERE id = ?1 OR lower(label) = lower(?1)"
+                ),
+                params![id_or_label],
+                row_to_account,
+            )
+            .optional()
+            .map_err(store_err)?;
+        Ok(account)
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {ACCOUNT_COLUMNS} FROM accounts ORDER BY created_at, id"
+            ))
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map([], row_to_account)
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    /// Suspend or reactivate an account. Suspension is fail-closed
+    /// and immediate at the next store reload: every token of the
+    /// account stops authenticating and live sessions are closed by
+    /// the broker reload path (dashboard suspend closes them at
+    /// once). `reason` must be an allowlisted code.
+    pub fn set_account_status(
+        &self,
+        id_or_label: &str,
+        status: AccountStatus,
+        reason: Option<&str>,
+    ) -> Result<Option<Account>, BrokerError> {
+        if let Some(reason) = reason {
+            if !valid_reason_code(reason) {
+                return Err(BrokerError::Store(format!(
+                    "reason must be one of abuse|phishing|spam|fraud|malware|impersonation|other, got {reason:?}"
+                )));
+            }
+        }
+        let Some(account) = self.get_account(id_or_label)? else {
+            return Ok(None);
+        };
+        let now = now_unix_secs();
+        {
+            let conn = self.conn.lock().unwrap();
+            match status {
+                AccountStatus::Suspended => conn.execute(
+                    "UPDATE accounts SET status='suspended', suspended_at=?1, \
+                     suspend_reason=?2, updated_at=?1 WHERE id=?3",
+                    params![now, reason.unwrap_or("abuse"), account.id],
+                ),
+                AccountStatus::Active => conn.execute(
+                    "UPDATE accounts SET status='active', suspended_at=NULL, \
+                     suspend_reason=NULL, updated_at=?1 WHERE id=?2",
+                    params![now, account.id],
+                ),
+            }
+            .map_err(store_err)?;
+        }
+        self.audit(
+            match status {
+                AccountStatus::Suspended => "account_suspend",
+                AccountStatus::Active => "account_reactivate",
+            },
+            None,
+            &format!("reason={}", reason.unwrap_or("other")),
+        )?;
+        self.get_account(&account.id)
+    }
+
+    /// Move a token to another account (or detach with `None`).
+    /// Refuses a suspended/missing target account.
+    pub fn assign_token_account(
+        &self,
+        token_id_or_hash: &str,
+        account_id: Option<&str>,
+    ) -> Result<bool, BrokerError> {
+        let Some(record) = self.get_token(token_id_or_hash)? else {
+            return Ok(false);
+        };
+        if let Some(account_id) = account_id {
+            match self.get_account(account_id)? {
+                Some(a) if a.status == AccountStatus::Active => {}
+                Some(_) => {
+                    return Err(BrokerError::Store("account is suspended".into()));
+                }
+                None => {
+                    return Err(BrokerError::Store(format!(
+                        "account {account_id:?} does not exist"
+                    )));
+                }
+            }
+        }
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE tokens SET account_id=?1, updated_at=?2 WHERE id=?3",
+                params![account_id, now_unix_secs(), record.id],
+            )
+            .map_err(store_err)?;
+        }
+        self.audit("token_account_assign", Some(&record.id), "")?;
+        Ok(true)
+    }
+
+    // -- Abuse reports + takedown (Wave 5) ----------------------------
+
+    /// File an abuse report (operator intake: CLI/dashboard).
+    /// Category must be an allowlisted code; detail is redacted and
+    /// truncated; no reporter identity is accepted or stored.
+    pub fn create_abuse_report(
+        &self,
+        target_kind: ReportTargetKind,
+        target_ref: &str,
+        category: &str,
+        detail: &str,
+    ) -> Result<AbuseReport, BrokerError> {
+        if !valid_reason_code(category) {
+            return Err(BrokerError::Store(format!(
+                "category must be one of abuse|phishing|spam|fraud|malware|impersonation|other, got {category:?}"
+            )));
+        }
+        let target_ref = validate_report_target(target_kind, target_ref)?;
+        let detail: String = redact_audit_detail(detail)
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(MAX_REPORT_DETAIL_CHARS)
+            .collect();
+        let report = AbuseReport {
+            id: format!("rep-{}", generate_slug()),
+            created_at: now_unix_secs(),
+            target_kind,
+            target_ref,
+            category: category.to_string(),
+            detail,
+            status: ReportStatus::Open,
+            resolved_at: None,
+            action: None,
+        };
+        {
+            let conn = self.conn.lock().unwrap();
+            let open: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM abuse_reports WHERE status='open'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(store_err)?;
+            if open >= MAX_OPEN_ABUSE_REPORTS {
+                return Err(BrokerError::Store(
+                    "too many open abuse reports; resolve some before filing more".into(),
+                ));
+            }
+            conn.execute(
+                "INSERT INTO abuse_reports(id, created_at, target_kind, target_ref, \
+                 category, detail, status) VALUES(?1,?2,?3,?4,?5,?6,'open')",
+                params![
+                    report.id,
+                    report.created_at,
+                    report.target_kind.as_str(),
+                    report.target_ref,
+                    report.category,
+                    report.detail
+                ],
+            )
+            .map_err(store_err)?;
+        }
+        // Audit carries kind+category only, never the target ref.
+        self.audit(
+            "abuse_report_open",
+            None,
+            &format!(
+                "target_kind={} category={}",
+                report.target_kind.as_str(),
+                report.category
+            ),
+        )?;
+        Ok(report)
+    }
+
+    pub fn list_abuse_reports(
+        &self,
+        status: Option<ReportStatus>,
+        limit: usize,
+    ) -> Result<Vec<AbuseReport>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let (sql, filter) = match status {
+            Some(s) => (
+                format!(
+                    "SELECT {REPORT_COLUMNS} FROM abuse_reports WHERE status=?1 \
+                     ORDER BY created_at DESC, id DESC LIMIT ?2"
+                ),
+                Some(s.as_str()),
+            ),
+            None => (
+                format!(
+                    "SELECT {REPORT_COLUMNS} FROM abuse_reports \
+                     ORDER BY created_at DESC, id DESC LIMIT ?2"
+                ),
+                None,
+            ),
+        };
+        let mut stmt = conn.prepare(&sql).map_err(store_err)?;
+        let rows = stmt
+            .query_map(params![filter, limit as i64], row_to_report)
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    pub fn open_abuse_report_count(&self) -> Result<i64, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM abuse_reports WHERE status='open'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(store_err)
+    }
+
+    fn resolve_report(
+        &self,
+        report_id: &str,
+        status: ReportStatus,
+        action: &str,
+    ) -> Result<bool, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE abuse_reports SET status=?1, resolved_at=?2, action=?3 \
+                 WHERE id=?4 AND status='open'",
+                params![status.as_str(), now_unix_secs(), action, report_id],
+            )
+            .map_err(store_err)?;
+        Ok(changed > 0)
+    }
+
+    pub fn dismiss_abuse_report(&self, report_id: &str) -> Result<bool, BrokerError> {
+        let done = self.resolve_report(report_id, ReportStatus::Dismissed, "dismiss")?;
+        if done {
+            self.audit("abuse_report_dismiss", None, "")?;
+        }
+        Ok(done)
+    }
+
+    /// Takedown: revoke the token(s) behind a slug/token/domain, or
+    /// suspend an account (all its tokens stop authenticating).
+    /// Optionally marks a report actioned in the same workflow.
+    /// Live sessions are closed by the broker (dashboard/handle at
+    /// once, CLI within one serve poll reload). Idempotent: a
+    /// target that is already down reports `did_anything() == false`
+    /// for the revocation part but still resolves the report.
+    pub fn takedown(
+        &self,
+        target_kind: ReportTargetKind,
+        target_ref: &str,
+        reason: &str,
+        report_id: Option<&str>,
+    ) -> Result<TakedownOutcome, BrokerError> {
+        if !valid_reason_code(reason) {
+            return Err(BrokerError::Store(format!(
+                "reason must be an allowlisted code, got {reason:?}"
+            )));
+        }
+        let target_ref = validate_report_target(target_kind, target_ref)?;
+        let mut outcome = TakedownOutcome {
+            report_id: report_id.map(|s| s.to_string()),
+            ..TakedownOutcome::default()
+        };
+        match target_kind {
+            ReportTargetKind::Account => {
+                if let Some(account) =
+                    self.set_account_status(&target_ref, AccountStatus::Suspended, Some(reason))?
+                {
+                    outcome.suspended_account_id = Some(account.id);
+                }
+            }
+            ReportTargetKind::Slug | ReportTargetKind::Token | ReportTargetKind::Domain => {
+                let token_ids: Vec<String> = {
+                    let conn = self.conn.lock().unwrap();
+                    let (sql, key) = match target_kind {
+                        ReportTargetKind::Slug => (
+                            "SELECT id FROM tokens WHERE slug=?1 AND revoked_at IS NULL",
+                            target_ref.clone(),
+                        ),
+                        ReportTargetKind::Token => (
+                            "SELECT id FROM tokens WHERE (id=?1 OR token_hash=?1) \
+                             AND revoked_at IS NULL",
+                            target_ref.clone(),
+                        ),
+                        _ => (
+                            "SELECT token_id FROM custom_domains WHERE domain=?1 \
+                             AND revoked_at IS NULL",
+                            target_ref.clone(),
+                        ),
+                    };
+                    let mut stmt = conn.prepare(sql).map_err(store_err)?;
+                    let ids = stmt
+                        .query_map(params![key], |r| r.get::<_, String>(0))
+                        .map_err(store_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(store_err)?;
+                    ids
+                };
+                for token_id in token_ids {
+                    if self.revoke_token(&token_id)? {
+                        outcome.revoked_token_ids.push(token_id);
+                    }
+                }
+            }
+        }
+        if let Some(report_id) = report_id {
+            self.resolve_report(report_id, ReportStatus::Actioned, "takedown")?;
+        }
+        self.audit(
+            "abuse_takedown",
+            outcome.revoked_token_ids.first().map(|s| s.as_str()),
+            &format!(
+                "target_kind={} reason={} revoked={}",
+                target_kind.as_str(),
+                reason,
+                outcome.revoked_token_ids.len()
+            ),
+        )?;
+        Ok(outcome)
+    }
+
+    /// Append an audit entry. `detail` is redacted here, always.
+    pub fn audit(
+        &self,
+        event: &str,
+        token_id: Option<&str>,
+        detail: &str,
+    ) -> Result<(), BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        audit_conn(&conn, event, token_id, detail)
+    }
+
+    /// Newest audit entries first, at most `limit`.
+    pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ts, event, token_id, detail FROM audit_log \
+                 ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(AuditEntry {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    event: r.get(2)?,
+                    token_id: r.get(3)?,
+                    detail: r.get(4)?,
+                })
+            })
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    /// Delete audit entries strictly older than `retention_days`
+    /// relative to `now_unix`; returns how many rows were removed.
+    /// Only `audit_log` is touched — tokens, usage and slug freezes
+    /// are never pruned here. Retention outside
+    /// `1..=MAX_AUDIT_RETENTION_DAYS` is refused and deletes nothing,
+    /// so a misconfigured zero can never wipe the audit trail.
+    pub fn prune_audit(&self, retention_days: i64, now_unix: i64) -> Result<usize, BrokerError> {
+        if !(1..=MAX_AUDIT_RETENTION_DAYS).contains(&retention_days) {
+            return Err(BrokerError::Store(format!(
+                "audit retention must be within 1..={MAX_AUDIT_RETENTION_DAYS} days, got {retention_days}"
+            )));
+        }
+        let cutoff = now_unix.saturating_sub(retention_days.saturating_mul(86_400));
+        let conn = self.conn.lock().unwrap();
+        let removed = conn
+            .execute("DELETE FROM audit_log WHERE ts < ?1", params![cutoff])
+            .map_err(store_err)?;
+        Ok(removed)
+    }
+
+    /// Import records from a legacy JSON token store file. All-or-nothing
+    /// for invalid records (nothing is imported, error names the record);
+    /// records whose id/hash/active-slug already exist are skipped and
+    /// counted, so re-running an import is idempotent.
+    pub fn import_legacy_json(&self, path: &Path) -> Result<ImportReport, BrokerError> {
+        let records = crate::load_token_store(path)?;
+        self.import_records(&records)
+    }
+
+    pub fn import_records(&self, records: &[TokenRecord]) -> Result<ImportReport, BrokerError> {
+        for record in records {
+            validate_token_record_with_allowlist(record, &self.allowed_slugs())?;
+        }
+        let mut report = ImportReport::default();
+        {
+            let mut conn = self.conn.lock().unwrap();
+            let tx = conn.transaction().map_err(store_err)?;
+            for record in records {
+                let duplicate: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM tokens WHERE id=?1 OR token_hash=?2 \
+                         OR (?3 IS NOT NULL AND slug=?3 AND revoked_at IS NULL))",
+                        params![record.id, record.token_hash, record.slug],
+                        |r| r.get(0),
+                    )
+                    .map_err(store_err)?;
+                if duplicate {
+                    report.skipped_duplicates += 1;
+                    continue;
+                }
+                insert_record_conn(&tx, record)?;
+                report.imported += 1;
+            }
+            tx.commit().map_err(store_err)?;
+        }
+        self.audit(
+            "store_import_legacy",
+            None,
+            &format!(
+                "imported={} skipped_duplicates={}",
+                report.imported, report.skipped_duplicates
+            ),
+        )?;
+        Ok(report)
+    }
+
+    /// Write a consistent backup copy to `path` (must not exist), mode 600.
+    pub fn backup_to(&self, path: &Path) -> Result<(), BrokerError> {
+        if path.exists() {
+            return Err(BrokerError::Store(format!(
+                "backup target {} already exists; refusing to overwrite",
+                path.display()
+            )));
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute("VACUUM INTO ?1", params![path.to_string_lossy()])
+            .map_err(store_err)?;
+        chmod_600(path);
+        Ok(())
+    }
+
+    /// Persisted slug freezes (same semantics as the legacy freeze file).
+    pub fn list_frozen_slugs(&self) -> Result<Vec<FrozenSlug>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT slug, token_hash, frozen_until_unix FROM slug_freezes ORDER BY slug")
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(FrozenSlug {
+                    slug: r.get(0)?,
+                    token_hash: r.get(1)?,
+                    frozen_until_unix: r.get(2)?,
+                })
+            })
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    /// Replace the whole freeze table atomically (broker persist path).
+    pub fn replace_frozen_slugs(&self, entries: &[FrozenSlug]) -> Result<(), BrokerError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(store_err)?;
+        tx.execute("DELETE FROM slug_freezes", [])
+            .map_err(store_err)?;
+        for entry in entries {
+            tx.execute(
+                "INSERT INTO slug_freezes(slug, token_hash, frozen_until_unix) VALUES(?1,?2,?3)",
+                params![entry.slug, entry.token_hash, entry.frozen_until_unix],
+            )
+            .map_err(store_err)?;
+        }
+        tx.commit().map_err(store_err)?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom domains (Wave 4 Track B)
+// ---------------------------------------------------------------------------
+
+const DOMAIN_COLUMNS: &str = "domain, token_id, status, method, challenge, verified_at, \
+    last_checked_at, last_error, cert_status, cert_challenge_type, cert_not_after, \
+    created_at, updated_at, revoked_at";
+
+fn row_to_domain(row: &rusqlite::Row<'_>) -> rusqlite::Result<CustomDomain> {
+    let status_raw: String = row.get(2)?;
+    let method_raw: String = row.get(3)?;
+    let cert_raw: String = row.get(8)?;
+    let cert_type_raw: Option<String> = row.get(9)?;
+    Ok(CustomDomain {
+        domain: row.get(0)?,
+        token_id: row.get(1)?,
+        // Unknown stored values fail closed: never verified, never
+        // routed, until an operator re-registers the domain.
+        status: DomainStatus::parse(&status_raw).unwrap_or(DomainStatus::Failed),
+        method: VerificationMethod::parse(&method_raw).unwrap_or(VerificationMethod::Txt),
+        challenge: row.get(4)?,
+        verified_at: row.get(5)?,
+        last_checked_at: row.get(6)?,
+        last_error: row.get(7)?,
+        cert_status: CertStatus::parse(&cert_raw).unwrap_or(CertStatus::Failed),
+        cert_challenge_type: cert_type_raw.as_deref().and_then(AcmeChallengeType::parse),
+        cert_not_after: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+        revoked_at: row.get(13)?,
+    })
+}
+
+fn audit_conn(
+    conn: &Connection,
+    event: &str,
+    token_id: Option<&str>,
+    detail: &str,
+) -> Result<(), BrokerError> {
+    conn.execute(
+        "INSERT INTO audit_log(ts, event, token_id, detail) VALUES(?1,?2,?3,?4)",
+        params![
+            now_unix_secs(),
+            event,
+            token_id,
+            redact_audit_detail(detail)
+        ],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
+impl TokenStore {
+    /// Register a custom domain for a token, pending ownership proof.
+    ///
+    /// Anti-takeover, all inside one `BEGIN IMMEDIATE` transaction so
+    /// concurrent registrations (CLI vs dashboard vs another broker
+    /// process on the same DB) serialise and exactly one wins:
+    /// - a verified (or recently pending/failed) domain owned by a
+    ///   different token is refused;
+    /// - a pending/failed claim older than
+    ///   [`PENDING_CLAIM_TTL_SECS`] may be claimed by another token
+    ///   (anti-squatting), with a fresh challenge;
+    /// - a revoked domain is frozen against other tokens for
+    ///   [`DOMAIN_REVOKE_FREEZE_SECS`]; the same token may
+    ///   re-register immediately but must re-verify from scratch;
+    /// - the token must exist, be active (not revoked/expired) and
+    ///   hold the HTTP scope — custom domains route HTTP only.
+    pub fn register_domain(
+        &self,
+        token_id: &str,
+        domain_raw: &str,
+        method: VerificationMethod,
+        base_domain: &str,
+    ) -> Result<CustomDomain, BrokerError> {
+        let domain = validate_custom_domain(domain_raw, base_domain)?;
+        let now = now_unix_secs();
+        let challenge = generate_challenge();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(store_err)?;
+        // Token must be active with HTTP scope.
+        let token: Option<(String, Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT scopes, expires_at, revoked_at FROM tokens WHERE id = ?1",
+                params![token_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(store_err)?;
+        let Some((scopes, expires_at, revoked_at)) = token else {
+            return Err(BrokerError::Store(format!(
+                "custom domain: token {token_id} does not exist"
+            )));
+        };
+        if revoked_at.is_some() || matches!(expires_at, Some(exp) if now >= exp) {
+            return Err(BrokerError::Store(
+                "custom domain: token is revoked or expired".into(),
+            ));
+        }
+        if !scopes.split(',').any(|s| s == "http") {
+            return Err(BrokerError::Store(
+                "custom domain: token scope must include http".into(),
+            ));
+        }
+        let existing: Option<CustomDomain> = tx
+            .query_row(
+                &format!("SELECT {DOMAIN_COLUMNS} FROM custom_domains WHERE domain = ?1"),
+                params![domain],
+                row_to_domain,
+            )
+            .optional()
+            .map_err(store_err)?;
+        let reclaim = match &existing {
+            None => false,
+            Some(row) if row.token_id == token_id && !row.is_revoked() => {
+                return Err(BrokerError::Store(format!(
+                    "custom domain: {domain} is already registered to this token \
+                     (status {}); verify it or revoke it first",
+                    row.status.as_str()
+                )));
+            }
+            Some(row) if row.is_revoked() => {
+                let frozen_until = row.revoked_at.unwrap_or(now) + DOMAIN_REVOKE_FREEZE_SECS;
+                if row.token_id != token_id && now < frozen_until {
+                    return Err(BrokerError::Store(format!(
+                        "custom domain: {domain} was recently revoked and is frozen \
+                         against other tokens until unix {frozen_until}"
+                    )));
+                }
+                true
+            }
+            Some(row) => {
+                // Owned by a different token, not revoked.
+                let stale_pending = row.status != DomainStatus::Verified
+                    && now - row.updated_at >= PENDING_CLAIM_TTL_SECS;
+                if !stale_pending {
+                    return Err(BrokerError::Store(format!(
+                        "custom domain: {domain} is already registered to another token"
+                    )));
+                }
+                true
+            }
+        };
+        // Per-token cap (a reclaim of the token's own revoked row or
+        // a stale claim counts as a new active domain).
+        let active: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM custom_domains \
+                 WHERE token_id = ?1 AND revoked_at IS NULL",
+                params![token_id],
+                |r| r.get(0),
+            )
+            .map_err(store_err)?;
+        if active as usize >= MAX_DOMAINS_PER_TOKEN {
+            return Err(BrokerError::Store(format!(
+                "custom domain: token already holds {MAX_DOMAINS_PER_TOKEN} domains (cap)"
+            )));
+        }
+        if reclaim {
+            tx.execute(
+                "UPDATE custom_domains SET token_id=?1, status='pending', method=?2, \
+                 challenge=?3, verified_at=NULL, last_checked_at=NULL, last_error=NULL, \
+                 cert_status='none', cert_challenge_type=NULL, cert_not_after=NULL, \
+                 acme_token=NULL, acme_key_authorization=NULL, acme_txt_value=NULL, \
+                 acme_expires_at=NULL, created_at=?4, updated_at=?4, revoked_at=NULL \
+                 WHERE domain=?5",
+                params![token_id, method.as_str(), challenge, now, domain],
+            )
+            .map_err(store_err)?;
+        } else {
+            tx.execute(
+                "INSERT INTO custom_domains(domain, token_id, status, method, challenge, \
+                 cert_status, created_at, updated_at) \
+                 VALUES(?1,?2,'pending',?3,?4,'none',?5,?5)",
+                params![domain, token_id, method.as_str(), challenge, now],
+            )
+            .map_err(store_err)?;
+        }
+        // Audit detail carries method/status only — the domain and
+        // challenge are customer identity and stay out (redact would
+        // strip them anyway; not writing them is the first line).
+        audit_conn(
+            &tx,
+            "domain_register",
+            Some(token_id),
+            &format!("method={} status=pending", method.as_str()),
+        )?;
+        let row = tx
+            .query_row(
+                &format!("SELECT {DOMAIN_COLUMNS} FROM custom_domains WHERE domain = ?1"),
+                params![domain],
+                row_to_domain,
+            )
+            .map_err(store_err)?;
+        tx.commit().map_err(store_err)?;
+        Ok(row)
+    }
+
+    pub fn get_domain(&self, domain: &str) -> Result<Option<CustomDomain>, BrokerError> {
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                &format!("SELECT {DOMAIN_COLUMNS} FROM custom_domains WHERE domain = ?1"),
+                params![domain],
+                row_to_domain,
+            )
+            .optional()
+            .map_err(store_err)?;
+        Ok(row)
+    }
+
+    /// Domains newest first; `token_id` scopes the list to one token
+    /// (customer self-service view), `None` is the operator view.
+    /// Revoked rows are included only when asked.
+    pub fn list_domains(
+        &self,
+        token_id: Option<&str>,
+        include_revoked: bool,
+    ) -> Result<Vec<CustomDomain>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = format!("SELECT {DOMAIN_COLUMNS} FROM custom_domains WHERE 1=1");
+        if token_id.is_some() {
+            sql.push_str(" AND token_id = ?1");
+        }
+        if !include_revoked {
+            sql.push_str(" AND revoked_at IS NULL");
+        }
+        sql.push_str(" ORDER BY created_at DESC, domain");
+        let mut stmt = conn.prepare(&sql).map_err(store_err)?;
+        let rows = match token_id {
+            Some(id) => stmt
+                .query_map(params![id], row_to_domain)
+                .map_err(store_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(store_err)?,
+            None => stmt
+                .query_map([], row_to_domain)
+                .map_err(store_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(store_err)?,
+        };
+        Ok(rows)
+    }
+
+    /// Verified, non-revoked `(domain, token_id)` pairs for the
+    /// broker routing cache.
+    pub fn list_verified_domains(&self) -> Result<Vec<(String, String)>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT domain, token_id FROM custom_domains \
+                 WHERE status='verified' AND revoked_at IS NULL ORDER BY domain",
+            )
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    /// In-flight HTTP-01 mock challenges `(token, domain,
+    /// key_authorization, expires_at)` for the broker challenge
+    /// responder cache.
+    pub fn list_http01_challenges(
+        &self,
+    ) -> Result<Vec<(String, String, String, i64)>, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT acme_token, domain, acme_key_authorization, acme_expires_at \
+                 FROM custom_domains WHERE cert_status='challenge_pending' \
+                 AND cert_challenge_type='http-01' AND revoked_at IS NULL \
+                 AND acme_token IS NOT NULL",
+            )
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(store_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(store_err)?;
+        Ok(rows)
+    }
+
+    /// Run the ownership check for a domain owned by `token_id`.
+    /// The DNS lookup happens without the DB lock held; the result is
+    /// applied with a guard on `(domain, token_id, challenge)` so a
+    /// concurrent revoke/re-register cannot be overwritten by a stale
+    /// check. Re-checking a verified domain whose proof disappeared
+    /// demotes it to `failed` and closes routing (keep the DNS
+    /// record published).
+    pub fn verify_domain(
+        &self,
+        token_id: &str,
+        domain_raw: &str,
+        base_domain: &str,
+        resolver: &dyn DnsResolver,
+    ) -> Result<CustomDomain, BrokerError> {
+        let domain = validate_custom_domain(domain_raw, base_domain)?;
+        let row = self
+            .get_domain(&domain)?
+            .ok_or_else(|| BrokerError::Store(format!("custom domain: {domain} not found")))?;
+        if row.token_id != token_id {
+            return Err(BrokerError::Store(
+                "custom domain: domain belongs to a different token".into(),
+            ));
+        }
+        if row.is_revoked() {
+            return Err(BrokerError::Store(
+                "custom domain: domain is revoked; register it again to re-verify".into(),
+            ));
+        }
+        let outcome = check_ownership(resolver, &row, base_domain);
+        let now = now_unix_secs();
+        let (status, verified_at, last_error) = match &outcome {
+            Ok(()) => (DomainStatus::Verified, Some(now), None),
+            Err(code) => (DomainStatus::Failed, None, Some(code.to_string())),
+        };
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE custom_domains SET status=?1, verified_at=?2, \
+                 last_checked_at=?3, last_error=?4, updated_at=?3 \
+                 WHERE domain=?5 AND token_id=?6 AND challenge=?7 AND revoked_at IS NULL",
+                params![
+                    status.as_str(),
+                    verified_at,
+                    now,
+                    last_error,
+                    domain,
+                    token_id,
+                    row.challenge
+                ],
+            )
+            .map_err(store_err)?
+        };
+        if changed == 0 {
+            return Err(BrokerError::Store(
+                "custom domain: domain changed during verification; check its current state".into(),
+            ));
+        }
+        self.audit(
+            if outcome.is_ok() {
+                "domain_verify_ok"
+            } else {
+                "domain_verify_fail"
+            },
+            Some(token_id),
+            &format!("method={} status={}", row.method.as_str(), status.as_str()),
+        )?;
+        self.get_domain(&domain)?
+            .ok_or_else(|| BrokerError::Store("custom domain: vanished after verification".into()))
+    }
+
+    /// Revoke a domain owned by `token_id`: routing closes (the row
+    /// leaves the verified set), any mock challenge is cleared, and
+    /// the anti-takeover freeze starts. Returns false when no active
+    /// domain of this token matched — a wrong-token revoke changes
+    /// nothing and reveals nothing beyond "not yours".
+    pub fn revoke_domain(&self, token_id: &str, domain_raw: &str) -> Result<bool, BrokerError> {
+        let domain = domain_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        let now = now_unix_secs();
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE custom_domains SET revoked_at=?1, updated_at=?1, \
+                 cert_status='none', cert_challenge_type=NULL, cert_not_after=NULL, \
+                 acme_token=NULL, acme_key_authorization=NULL, acme_txt_value=NULL, \
+                 acme_expires_at=NULL \
+                 WHERE domain=?2 AND token_id=?3 AND revoked_at IS NULL",
+                params![now, domain, token_id],
+            )
+            .map_err(store_err)?
+        };
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.audit("domain_revoke", Some(token_id), "status=revoked")?;
+        Ok(true)
+    }
+
+    /// Begin a mock ACME challenge for a verified domain. Mock only:
+    /// no CA is contacted and completion stamps `issued_mock`.
+    pub fn begin_acme_mock(
+        &self,
+        token_id: &str,
+        domain_raw: &str,
+        challenge_type: AcmeChallengeType,
+    ) -> Result<AcmeChallenge, BrokerError> {
+        let domain = domain_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        let row = self
+            .get_domain(&domain)?
+            .ok_or_else(|| BrokerError::Store(format!("custom domain: {domain} not found")))?;
+        if row.token_id != token_id {
+            return Err(BrokerError::Store(
+                "custom domain: domain belongs to a different token".into(),
+            ));
+        }
+        if !row.routes() {
+            return Err(BrokerError::Store(
+                "custom domain: ACME challenge needs a verified, non-revoked domain".into(),
+            ));
+        }
+        let challenge = new_acme_challenge(&domain, challenge_type);
+        let now = now_unix_secs();
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE custom_domains SET cert_status='challenge_pending', \
+                 cert_challenge_type=?1, acme_token=?2, acme_key_authorization=?3, \
+                 acme_txt_value=?4, acme_expires_at=?5, updated_at=?6 \
+                 WHERE domain=?7 AND token_id=?8 AND status='verified' \
+                 AND revoked_at IS NULL",
+                params![
+                    challenge_type.as_str(),
+                    challenge.token,
+                    challenge.key_authorization,
+                    challenge.txt_value,
+                    challenge.expires_at,
+                    now,
+                    domain,
+                    token_id
+                ],
+            )
+            .map_err(store_err)?
+        };
+        if changed == 0 {
+            return Err(BrokerError::Store(
+                "custom domain: domain changed before the challenge could start".into(),
+            ));
+        }
+        self.audit(
+            "domain_acme_begin",
+            Some(token_id),
+            &format!("type={} mock=true", challenge_type.as_str()),
+        )?;
+        Ok(challenge)
+    }
+
+    /// Complete a mock ACME challenge. DNS-01 is checked through the
+    /// resolver; HTTP-01 through the injected fetcher (absent fetcher
+    /// fails honestly). Success stamps `issued_mock` — never a real
+    /// certificate.
+    pub fn complete_acme_mock(
+        &self,
+        token_id: &str,
+        domain_raw: &str,
+        resolver: &dyn DnsResolver,
+        fetcher: Option<&dyn AcmeHttpFetcher>,
+    ) -> Result<CustomDomain, BrokerError> {
+        let domain = domain_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        let challenge = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT cert_challenge_type, acme_token, acme_key_authorization, \
+                 acme_txt_value, acme_expires_at FROM custom_domains \
+                 WHERE domain=?1 AND token_id=?2 AND revoked_at IS NULL \
+                 AND cert_status='challenge_pending'",
+                params![domain, token_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(store_err)?
+        };
+        let Some((type_raw, token, key_authorization, txt_value, expires_at)) = challenge else {
+            return Err(BrokerError::Store(
+                "custom domain: no pending ACME challenge for this domain and token".into(),
+            ));
+        };
+        let challenge = AcmeChallenge {
+            domain: domain.clone(),
+            challenge_type: type_raw
+                .as_deref()
+                .and_then(AcmeChallengeType::parse)
+                .unwrap_or(AcmeChallengeType::Dns01),
+            token: token.unwrap_or_default(),
+            key_authorization: key_authorization.unwrap_or_default(),
+            txt_name: crate::domain::acme_txt_record_name(&domain),
+            txt_value: txt_value.unwrap_or_default(),
+            expires_at: expires_at.unwrap_or(0),
+        };
+        let outcome = check_acme_challenge(&challenge, resolver, fetcher);
+        let now = now_unix_secs();
+        let (cert_status, not_after) = match &outcome {
+            Ok(()) => (CertStatus::IssuedMock, Some(now + MOCK_CERT_TTL_SECS)),
+            Err(_) => (CertStatus::Failed, None),
+        };
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE custom_domains SET cert_status=?1, cert_not_after=?2, \
+                 acme_token=NULL, acme_key_authorization=NULL, acme_txt_value=NULL, \
+                 acme_expires_at=NULL, updated_at=?3 \
+                 WHERE domain=?4 AND token_id=?5 AND cert_status='challenge_pending' \
+                 AND revoked_at IS NULL",
+                params![cert_status.as_str(), not_after, now, domain, token_id],
+            )
+            .map_err(store_err)?
+        };
+        if changed == 0 {
+            return Err(BrokerError::Store(
+                "custom domain: challenge changed during completion".into(),
+            ));
+        }
+        self.audit(
+            if outcome.is_ok() {
+                "domain_acme_issued_mock"
+            } else {
+                "domain_acme_failed"
+            },
+            Some(token_id),
+            &format!(
+                "type={} mock=true cert_status={}",
+                challenge.challenge_type.as_str(),
+                cert_status.as_str()
+            ),
+        )?;
+        if let Err(code) = outcome {
+            return Err(BrokerError::Store(format!(
+                "custom domain: mock ACME validation failed ({code})"
+            )));
+        }
+        self.get_domain(&domain)?.ok_or_else(|| {
+            BrokerError::Store("custom domain: vanished after ACME completion".into())
+        })
+    }
+}
+
+const COLUMNS: &str = "t.id, t.token_hash, t.slug, t.scopes, t.max_streams, t.max_tunnels, \
+    t.bandwidth_bps, t.monthly_bytes, t.initial_window, t.expires_at, t.tenant, \
+    t.max_sessions, t.revoked_at, t.created_at, t.account_id, a.status, \
+    a.monthly_bytes, a.max_sessions";
+
+const ACCOUNT_COLUMNS: &str = "id, label, status, monthly_bytes, max_sessions, \
+    created_at, suspended_at, suspend_reason";
+
+fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: row.get(0)?,
+        label: row.get(1)?,
+        status: AccountStatus::parse(&row.get::<_, String>(2)?),
+        monthly_bytes: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+        max_sessions: row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+        created_at: row.get(5)?,
+        suspended_at: row.get(6)?,
+        suspend_reason: row.get(7)?,
+    })
+}
+
+const REPORT_COLUMNS: &str = "id, created_at, target_kind, target_ref, category, \
+    detail, status, resolved_at, action";
+
+fn row_to_report(row: &rusqlite::Row<'_>) -> rusqlite::Result<AbuseReport> {
+    Ok(AbuseReport {
+        id: row.get(0)?,
+        created_at: row.get(1)?,
+        target_kind: ReportTargetKind::parse(&row.get::<_, String>(2)?)
+            .unwrap_or(ReportTargetKind::Slug),
+        target_ref: row.get(3)?,
+        category: row.get(4)?,
+        detail: row.get(5)?,
+        status: ReportStatus::parse(&row.get::<_, String>(6)?),
+        resolved_at: row.get(7)?,
+        action: row.get(8)?,
+    })
+}
+
+/// Shape-check a report/takedown target so junk (or a raw token,
+/// or an IP) can never be stored as a target ref. Returns the
+/// normalised ref.
+fn validate_report_target(kind: ReportTargetKind, raw: &str) -> Result<String, BrokerError> {
+    let raw = raw.trim().to_ascii_lowercase();
+    let label_ok = |s: &str| {
+        (1..=63).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !s.starts_with('-')
+            && !s.ends_with('-')
+    };
+    let ok = match kind {
+        ReportTargetKind::Slug => label_ok(&raw),
+        ReportTargetKind::Domain => {
+            raw.len() <= 253 && raw.contains('.') && raw.split('.').all(label_ok)
+        }
+        ReportTargetKind::Token => {
+            (raw.starts_with("tok-") && raw.len() <= 80)
+                || (raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()))
+        }
+        ReportTargetKind::Account => {
+            (raw.starts_with("acct-") && raw.len() <= 80)
+                || (!raw.is_empty()
+                    && raw.len() <= 128
+                    && raw.chars().all(|c| !c.is_control() && !c.is_whitespace()))
+        }
+    };
+    if !ok {
+        return Err(BrokerError::Store(format!(
+            "invalid {} target reference",
+            kind.as_str()
+        )));
+    }
+    Ok(raw)
+}
+
+fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<TokenRecord> {
+    let scopes_raw: String = row.get(3)?;
+    let scopes = scopes_raw
+        .split(',')
+        .filter_map(|s| match s {
+            "http" => Some(TunnelKind::Http),
+            "tcp" => Some(TunnelKind::Tcp),
+            _ => None,
+        })
+        .collect();
+    Ok(TokenRecord {
+        id: row.get(0)?,
+        token_hash: row.get(1)?,
+        slug: row.get(2)?,
+        scopes,
+        limits: Limits {
+            max_streams: row.get::<_, i64>(4)? as u32,
+            max_tunnels: row.get::<_, i64>(5)? as u32,
+            bandwidth_bps: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+            monthly_bytes: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+            initial_window: row.get::<_, i64>(8)? as u32,
+        },
+        expires_at: row.get(9)?,
+        tenant: row.get(10)?,
+        max_sessions: row.get::<_, Option<i64>>(11)?.map(|v| v as u32),
+        revoked_at: row.get(12)?,
+        created_at: row.get(13)?,
+        account_id: row.get(14)?,
+        // A token pointing at a missing/suspended account row fails
+        // closed: account_id set but no joined status = suspended.
+        account_suspended: match row.get::<_, Option<String>>(15)? {
+            Some(status) => AccountStatus::parse(&status) == AccountStatus::Suspended,
+            None => row.get::<_, Option<String>>(14)?.is_some(),
+        },
+        account_monthly_bytes: row.get::<_, Option<i64>>(16)?.map(|v| v as u64),
+        account_max_sessions: row.get::<_, Option<i64>>(17)?.map(|v| v as u32),
+    })
+}
+
+fn insert_record_conn(conn: &Connection, record: &TokenRecord) -> Result<(), BrokerError> {
+    let scopes: Vec<&str> = record
+        .scopes
+        .iter()
+        .map(|k| match k {
+            TunnelKind::Http => "http",
+            TunnelKind::Tcp => "tcp",
+        })
+        .collect();
+    let now = now_unix_secs();
+    conn.execute(
+        "INSERT INTO tokens(id, token_hash, slug, scopes, max_streams, max_tunnels, \
+         bandwidth_bps, monthly_bytes, initial_window, expires_at, tenant, \
+         max_sessions, revoked_at, created_at, updated_at, account_id) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            record.id,
+            record.token_hash,
+            record.slug,
+            scopes.join(","),
+            record.limits.max_streams,
+            record.limits.max_tunnels,
+            record.limits.bandwidth_bps.map(|v| v as i64),
+            record.limits.monthly_bytes.map(|v| v as i64),
+            record.limits.initial_window,
+            record.expires_at,
+            record.tenant,
+            record.max_sessions,
+            record.revoked_at,
+            record.created_at.unwrap_or(now),
+            now,
+            record.account_id,
+        ],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
+fn describe(record: &TokenRecord) -> String {
+    let scopes: Vec<&str> = record
+        .scopes
+        .iter()
+        .map(|k| match k {
+            TunnelKind::Http => "http",
+            TunnelKind::Tcp => "tcp",
+        })
+        .collect();
+    // No slug/tenant in audit detail (identity-free audit contract);
+    // the token id column already links the row for the operator.
+    format!("scope={}", scopes.join(","))
+}
+
+fn validate_period(period: &str) -> Result<(), BrokerError> {
+    let ok = period.len() == 7
+        && period.as_bytes()[4] == b'-'
+        && period[..4].bytes().all(|b| b.is_ascii_digit())
+        && period[5..].bytes().all(|b| b.is_ascii_digit())
+        && (1..=12).contains(&period[5..].parse::<u32>().unwrap_or(0));
+    if ok {
+        Ok(())
+    } else {
+        Err(BrokerError::Store(format!(
+            "invalid usage period {period:?} (expected YYYY-MM, UTC)"
+        )))
+    }
+}
+
+fn user_version(conn: &Connection) -> Result<i64, BrokerError> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(store_err)
+}
+
+fn migrate(conn: &Connection, migrations: &[(i64, &str)]) -> Result<(), BrokerError> {
+    let current = user_version(conn)?;
+    for (version, sql) in migrations {
+        if *version <= current {
+            continue;
+        }
+        // One transaction per step, user_version included: a step either
+        // lands completely or not at all.
+        let tx = conn.unchecked_transaction().map_err(store_err)?;
+        tx.execute_batch(sql).map_err(store_err)?;
+        tx.pragma_update(None, "user_version", version)
+            .map_err(store_err)?;
+        tx.commit().map_err(store_err)?;
+    }
+    Ok(())
+}
+
+fn backup_path_for(path: &Path, from_version: i64) -> PathBuf {
+    PathBuf::from(format!(
+        "{}.bak-v{}-{}",
+        path.display(),
+        from_version,
+        now_unix_secs()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-store-test-{}-{}",
+            std::process::id(),
+            generate_slug()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn fresh_store_migrates_to_current_and_roundtrips_token() {
+        let path = temp_db("fresh.db");
+        let store = TokenStore::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let (record, token) = store
+            .create_token(NewToken {
+                tenant: Some("demo-a".into()),
+                slug: Some("demo-app".into()),
+                ..NewToken::default()
+            })
+            .unwrap();
+        let listed = store.list_tokens(false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, record.id);
+        assert_eq!(listed[0].tenant.as_deref(), Some("demo-a"));
+        assert_eq!(listed[0].max_sessions, Some(8));
+        // The raw token is nowhere in the database file.
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !bytes
+                .windows(token.as_str().len())
+                .any(|w| w == token.as_str().as_bytes()),
+            "raw token must never be persisted"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn v1_database_migrates_with_backup_and_preserves_tokens() {
+        let path = temp_db("v1.db");
+        // Build a genuine v1 database with only the v1 migration.
+        {
+            let store = TokenStore::open_with_migrations(&path, &MIGRATIONS[..1]).unwrap();
+            assert_eq!(store.schema_version().unwrap(), 1);
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tokens(id, token_hash, slug, scopes, max_streams, max_tunnels, \
+                 initial_window, created_at, updated_at) VALUES('tok-legacy', ?1, 'legacy-app', \
+                 'http,tcp', 128, 2, 262144, 100, 100)",
+                params!["a".repeat(64)],
+            )
+            .unwrap();
+        }
+        let store = TokenStore::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let listed = store.list_tokens(false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "tok-legacy");
+        assert_eq!(listed[0].slug.as_deref(), Some("legacy-app"));
+        // A pre-migration backup file exists next to the database.
+        let dir = path.parent().unwrap();
+        let backups: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-v1-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "exactly one pre-migration backup");
+    }
+
+    #[test]
+    fn failed_migration_restores_backup_and_errors() {
+        let path = temp_db("fail.db");
+        {
+            let store = TokenStore::open_with_migrations(&path, &MIGRATIONS[..1]).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO tokens(id, token_hash, scopes, max_streams, max_tunnels, \
+                 initial_window, created_at, updated_at) VALUES('tok-keep', ?1, 'http', \
+                 128, 2, 262144, 100, 100)",
+                params!["b".repeat(64)],
+            )
+            .unwrap();
+        }
+        let broken: &[(i64, &str)] = &[
+            MIGRATIONS[0],
+            (
+                2,
+                "ALTER TABLE tokens ADD COLUMN tenant TEXT; THIS IS NOT SQL;",
+            ),
+        ];
+        let err = TokenStore::open_with_migrations(&path, broken).unwrap_err();
+        assert!(err.to_string().contains("restored backup"), "{err}");
+        // Rolled back: still a working v1 database with the row intact.
+        let store = TokenStore::open_with_migrations(&path, &MIGRATIONS[..1]).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 1);
+        let conn = store.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tokens WHERE id='tok-keep'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn newer_schema_is_refused() {
+        let path = temp_db("newer.db");
+        {
+            let store = TokenStore::open(&path).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = TokenStore::open(&path).unwrap_err();
+        assert!(err.to_string().contains("newer than this build"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_active_slug_rejected_but_reissuable_after_revoke() {
+        let store = TokenStore::open_in_memory().unwrap();
+        let (first, _) = store
+            .create_token(NewToken {
+                slug: Some("demo-app".into()),
+                ..NewToken::default()
+            })
+            .unwrap();
+        let dup = store.create_token(NewToken {
+            slug: Some("demo-app".into()),
+            ..NewToken::default()
+        });
+        assert!(dup.is_err(), "duplicate active slug must be refused");
+        assert!(store.revoke_token(&first.id).unwrap());
+        // Revoked rows stay for history but leave the active list.
+        assert_eq!(store.list_tokens(false).unwrap().len(), 0);
+        assert_eq!(store.list_tokens(true).unwrap().len(), 1);
+        let (second, _) = store
+            .create_token(NewToken {
+                slug: Some("demo-app".into()),
+                ..NewToken::default()
+            })
+            .unwrap();
+        assert_ne!(second.id, first.id);
+        // Revoking twice / unknown ids report false, never error open.
+        assert!(!store.revoke_token(&first.id).unwrap());
+        assert!(!store.revoke_token("tok-nope").unwrap());
+    }
+
+    #[test]
+    fn rotate_replaces_hash_preserves_usage_and_quota() {
+        let store = TokenStore::open_in_memory().unwrap();
+        let (record, old_token) = store
+            .create_token(NewToken {
+                limits: Limits {
+                    monthly_bytes: Some(1_000_000),
+                    ..NewToken::default().limits
+                },
+                ..NewToken::default()
+            })
+            .unwrap();
+        store.record_usage(&record.id, "2026-12", 100, 200).unwrap();
+        let new_token = store.rotate_token(&record.id).unwrap().unwrap();
+        assert_ne!(new_token.as_str(), old_token.as_str());
+        let after = store.get_token(&record.id).unwrap().unwrap();
+        assert_eq!(after.token_hash, hash_token(&new_token));
+        assert_ne!(after.token_hash, hash_token(&old_token));
+        assert_eq!(after.limits.monthly_bytes, Some(1_000_000));
+        assert_eq!(
+            store.usage(&record.id, "2026-12").unwrap(),
+            Usage {
+                bytes_in: 100,
+                bytes_out: 200
+            }
+        );
+        assert!(store.rotate_token("tok-nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn update_quota_validates_and_audits_field_names_only() {
+        let store = TokenStore::open_in_memory().unwrap();
+        let (record, _) = store.create_token(NewToken::default()).unwrap();
+        assert!(store
+            .update_quota(
+                &record.id,
+                &QuotaUpdate {
+                    monthly_bytes: Some(Some(5000)),
+                    max_sessions: Some(Some(2)),
+                    ..QuotaUpdate::default()
+                },
+            )
+            .unwrap());
+        let after = store.get_token(&record.id).unwrap().unwrap();
+        assert_eq!(after.limits.monthly_bytes, Some(5000));
+        assert_eq!(after.max_sessions, Some(2));
+        // Zero caps are invalid, never "unlimited"; nothing changes.
+        assert!(store
+            .update_quota(
+                &record.id,
+                &QuotaUpdate {
+                    monthly_bytes: Some(Some(0)),
+                    ..QuotaUpdate::default()
+                },
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .get_token(&record.id)
+                .unwrap()
+                .unwrap()
+                .limits
+                .monthly_bytes,
+            Some(5000)
+        );
+        // Clearing a cap is explicit Some(None).
+        assert!(store
+            .update_quota(
+                &record.id,
+                &QuotaUpdate {
+                    monthly_bytes: Some(None),
+                    ..QuotaUpdate::default()
+                },
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .get_token(&record.id)
+                .unwrap()
+                .unwrap()
+                .limits
+                .monthly_bytes,
+            None
+        );
+        let audit = store.list_audit(10).unwrap();
+        assert!(audit.iter().any(|a| a.event == "quota_set"));
+    }
+
+    #[test]
+    fn import_legacy_is_idempotent_and_invalid_rolls_back() {
+        let store = TokenStore::open_in_memory().unwrap();
+        let (mut record, _) =
+            crate::create_token_record(Some("legacy-app".into()), vec![TunnelKind::Http]).unwrap();
+        record.max_sessions = None; // legacy JSON has no such field
+        let report = store.import_records(std::slice::from_ref(&record)).unwrap();
+        assert_eq!(report.imported, 1);
+        let again = store.import_records(std::slice::from_ref(&record)).unwrap();
+        assert_eq!(again.imported, 0);
+        assert_eq!(again.skipped_duplicates, 1);
+        // One invalid record poisons the whole import (all-or-nothing).
+        let (good, _) = crate::create_token_record(None, vec![TunnelKind::Tcp]).unwrap();
+        let mut bad = good.clone();
+        bad.id = "tok-bad".into();
+        bad.token_hash = "not-a-hash".into();
+        assert!(store.import_records(&[good.clone(), bad]).is_err());
+        assert!(store.get_token(&good.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn audit_redacts_token_hash_and_ips() {
+        let store = TokenStore::open_in_memory().unwrap();
+        let (_, token) = store.create_token(NewToken::default()).unwrap();
+        store
+            .audit(
+                "test_event",
+                None,
+                &format!(
+                    "presented={} from=203.0.113.7 peer=2001:db8::1 hash={}",
+                    token.as_str(),
+                    "c".repeat(64)
+                ),
+            )
+            .unwrap();
+        let entries = store.list_audit(5).unwrap();
+        let detail = &entries[0].detail;
+        assert!(!detail.contains(token.as_str()), "{detail}");
+        assert!(!detail.contains("203.0.113.7"), "{detail}");
+        assert!(!detail.contains("2001:db8::1"), "{detail}");
+        assert!(!detail.contains(&"c".repeat(64)), "{detail}");
+        assert!(detail.contains("[redacted-token]"), "{detail}");
+        assert!(detail.contains("[redacted-ip]"), "{detail}");
+        // Identity keys are redacted even if a caller passes them.
+        store
+            .audit(
+                "session_open",
+                None,
+                "slug=demo-secret-shop tenant=DemoShop session_id=sess-abc tunnels=[Http]",
+            )
+            .unwrap();
+        let entries = store.list_audit(5).unwrap();
+        let detail = &entries[0].detail;
+        assert!(!detail.contains("demo-secret-shop"), "{detail}");
+        assert!(!detail.contains("DemoShop"), "{detail}");
+        assert!(!detail.contains("sess-abc"), "{detail}");
+        assert!(detail.contains("[redacted-identity]"), "{detail}");
+        // Email + phone (compact, grouped, international) redact too.
+        store
+            .audit(
+                "abuse_report",
+                None,
+                "reporter victim@example.com phone 0901234567 alt +84 901 234 567 \
+                 grouped 090 123 4567 dashed 090-123-4567 contact=other@example.org",
+            )
+            .unwrap();
+        let entries = store.list_audit(5).unwrap();
+        let detail = &entries[0].detail;
+        for leaked in [
+            "victim@example.com",
+            "other@example.org",
+            "0901234567",
+            "901 234 567",
+            "090 123 4567",
+            "090-123-4567",
+        ] {
+            assert!(!detail.contains(leaked), "{leaked} leaked in {detail}");
+        }
+        assert!(detail.contains("[redacted-email]"), "{detail}");
+        assert!(detail.contains("[redacted-phone]"), "{detail}");
+        // Ordinary numbers/dates/versions are not phone numbers.
+        let plain =
+            redact_audit_detail("count=42 at 2026-12-26 08:30 version v0.1.0 bytes=12345678");
+        assert_eq!(
+            plain,
+            "count=42 at 2026-12-26 08:30 version v0.1.0 bytes=12345678"
+        );
+    }
+
+    #[test]
+    fn audit_retention_prunes_only_old_audit_rows() {
+        let store = TokenStore::open_in_memory().unwrap();
+        let (record, _) = store.create_token(NewToken::default()).unwrap();
+        store.record_usage(&record.id, "2026-12", 10, 20).unwrap();
+        let now: i64 = 1_800_000_000;
+        {
+            let conn = store.conn.lock().unwrap();
+            for (ts, event) in [
+                (now - 91 * 86_400, "old_event"),
+                (now - 90 * 86_400, "boundary_event"),
+                (now - 86_400, "recent_event"),
+            ] {
+                conn.execute(
+                    "INSERT INTO audit_log(ts, event, token_id, detail) VALUES(?1,?2,NULL,'')",
+                    params![ts, event],
+                )
+                .unwrap();
+            }
+        }
+        // Invalid retention deletes nothing.
+        assert!(store.prune_audit(0, now).is_err());
+        assert!(store.prune_audit(-1, now).is_err());
+        assert!(store
+            .prune_audit(MAX_AUDIT_RETENTION_DAYS + 1, now)
+            .is_err());
+        let removed = store
+            .prune_audit(DEFAULT_AUDIT_RETENTION_DAYS, now)
+            .unwrap();
+        assert_eq!(removed, 1, "only the 91-day-old row is pruned");
+        let events: Vec<String> = store
+            .list_audit(50)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event)
+            .collect();
+        assert!(!events.iter().any(|e| e == "old_event"), "{events:?}");
+        assert!(events.iter().any(|e| e == "boundary_event"), "{events:?}");
+        assert!(events.iter().any(|e| e == "recent_event"), "{events:?}");
+        // Tokens and usage are never touched by audit pruning.
+        assert!(store.get_token(&record.id).unwrap().is_some());
+        assert_eq!(store.usage(&record.id, "2026-12").unwrap().total(), 30);
+        // Pruning again is a no-op.
+        assert_eq!(
+            store
+                .prune_audit(DEFAULT_AUDIT_RETENTION_DAYS, now)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn usage_periods_are_isolated_and_validated() {
+        let store = TokenStore::open_in_memory().unwrap();
+        let (record, _) = store.create_token(NewToken::default()).unwrap();
+        store.record_usage(&record.id, "2026-12", 10, 20).unwrap();
+        store.record_usage(&record.id, "2027-01", 1, 2).unwrap();
+        store.record_usage(&record.id, "2026-12", 5, 5).unwrap();
+        assert_eq!(store.usage(&record.id, "2026-12").unwrap().total(), 40);
+        assert_eq!(store.usage(&record.id, "2027-01").unwrap().total(), 3);
+        assert!(store.record_usage(&record.id, "2026-13", 1, 1).is_err());
+        assert!(store.usage(&record.id, "Dec 2026").is_err());
+        assert_eq!(store.list_usage("2026-12").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backup_to_writes_openable_copy_and_refuses_overwrite() {
+        let path = temp_db("main.db");
+        let backup = temp_db("backup.db");
+        let store = TokenStore::open(&path).unwrap();
+        let (record, _) = store.create_token(NewToken::default()).unwrap();
+        store.backup_to(&backup).unwrap();
+        assert!(store.backup_to(&backup).is_err());
+        let restored = TokenStore::open(&backup).unwrap();
+        assert_eq!(restored.list_tokens(false).unwrap()[0].id, record.id);
+    }
+
+    #[test]
+    fn frozen_slugs_roundtrip_through_store() {
+        let store = TokenStore::open_in_memory().unwrap();
+        store
+            .replace_frozen_slugs(&[FrozenSlug {
+                slug: "demo-app".into(),
+                token_hash: "d".repeat(64),
+                frozen_until_unix: 1_900_000_000,
+            }])
+            .unwrap();
+        let frozen = store.list_frozen_slugs().unwrap();
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(frozen[0].slug, "demo-app");
+        store.replace_frozen_slugs(&[]).unwrap();
+        assert!(store.list_frozen_slugs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_records_are_refused_by_store() {
+        let store = TokenStore::open_in_memory().unwrap();
+        let (mut record, _) = crate::create_token_record(None, vec![TunnelKind::Http]).unwrap();
+        record.scopes.clear();
+        assert!(store.insert_record(&record).is_err());
+        let (mut record, _) = crate::create_token_record(None, vec![TunnelKind::Http]).unwrap();
+        record.max_sessions = Some(0);
+        assert!(store.insert_record(&record).is_err());
+        let (mut record, _) =
+            crate::create_token_record(Some("admin".into()), vec![TunnelKind::Http])
+                .unwrap_or_else(|_| {
+                    // create_token_record itself refuses reserved slugs.
+                    crate::create_token_record(None, vec![TunnelKind::Http]).unwrap()
+                });
+        record.slug = Some("admin".into());
+        assert!(store.insert_record(&record).is_err());
+    }
+}

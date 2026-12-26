@@ -1,80 +1,64 @@
 <p align="center">
-  <img src="docs/logo.svg" alt="Tunello" width="96"/>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/tunnello-lockup-dark.svg">
+    <img src="assets/logo/tunnello-lockup-light.svg" alt="Tunnello" width="320">
+  </picture>
 </p>
 
-<h1 align="center">Tunello Free</h1>
+# Tunnello
 
-<p align="center"><em>Self-hosted tunnel service. One command on your VPS, one line on your laptop.</em></p>
+[Tiếng Việt](README.md) · [English](README.en.md)
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT"/></a>
-  <a href="https://github.com/tunglamhp/tunnello-free/releases"><img src="https://img.shields.io/github/v/release/tunglamhp/tunnello-free" alt="Release"/></a>
-  <img src="https://img.shields.io/badge/version-0.11.0-6f42c1" alt="version 0.11.0"/>
-</p>
+**Đưa dịch vụ chạy trên máy của bạn ra Internet qua một đường hầm mã hoá, trên máy chủ do chính bạn kiểm soát.**
 
-```
-visitor ──https──▶ Tunello broker ◀──wss── ddns-client ──http/tcp──▶ your local app
-```
+Tunnello là broker tunnel tự host: bạn cài broker trên VPS của mình, client từ máy trong mạng nhà/văn phòng kết nối ra ngoài qua một kết nối WebSocket mã hoá (WSS, cổng 443), và dịch vụ local của bạn có một hostname ổn định (HTTPS khi chứng chỉ đã cấu hình xong; ACME hiện mới kiểm chứng bằng mock). Không cần mở cổng inbound trên router, không cần IP tĩnh ở phía client.
 
-## 1. Install the broker on a VPS (Ubuntu, 1 command)
+> **Trạng thái: đang phát triển, chưa phát hành.** Bản hiện tại (Wave 4 đóng cổng; Wave 5 chống lạm dụng hosted đóng cổng QC 2026-12-26) đã qua kiểm chứng nội bộ (313 test tự động của workspace đạt 3 lần chạy liên tiếp trong QC xác nhận độc lập) nhưng chưa có bản release ký số (`signed=0`), chưa chạy ACME production, chưa kiểm chứng WSS trên Internet thật. Tên miền riêng mới ở mức HTTP + ACME mô phỏng (mock); QUIC đã đo prototype và kết luận **NO-GO tích hợp**, WSS vẫn là transport duy nhất. Đừng dùng cho production quan trọng cho tới khi có thông báo phát hành. Mọi tuyên bố trong trang này gắn với bằng chứng ở [docs/claim-register.md](docs/claim-register.md).
 
-SSH into the VPS and run:
+## Đã làm được (có kiểm chứng nội bộ)
 
-```bash
-curl -sSL https://raw.githubusercontent.com/tunglamhp/tunnello-free/main/install-server.sh | bash
-```
+- Tunnel **HTTP và TCP thô** qua một kết nối WSS duy nhất cổng 443, nhiều stream song song có kiểm soát luồng (credit flow-control) và giới hạn cứng.
+- Hostname ổn định theo slug ngẫu nhiên entropy cao (~80 bit), tên dành riêng bị chặn, slug hết hạn được đóng băng 30 ngày trước khi cấp lại (lưu bền best-effort, chưa fsync).
+- **Token và quota gộp theo token** ([docs/token-quota.md](docs/token-quota.md)): kho SQLite có version/migration kèm backup và rollback khi migrate lỗi, chỉ lưu hash SHA-256 của token; một bucket băng thông dùng chung qua mọi phiên của cùng token, đếm phiên/stream, đo dung lượng tháng (UTC) theo hướng fail-closed, phân quyền theo loại tunnel, chống dò token, nhật ký audit đã che danh tính và có thời hạn lưu mặc định 90 ngày. Thu hồi token đóng ngay các phiên đang chạy.
+- **Dashboard quản trị nhúng** ([docs/dashboard.md](docs/dashboard.md)): 7 màn hình (Tổng quan, Tunnel, Token, Tên miền, Quota, Chống lạm dụng, Nhật ký/Doctor) render phía máy chủ, không cần JavaScript; đăng nhập bằng mật khẩu băm Argon2id, phiên phía máy chủ, chống CSRF cho mọi thao tác ghi, token mới chỉ hiện một lần. HTTP thường chỉ nghe trên loopback; TLS thật cho dashboard và MFA chưa làm (xem mục Chưa xong).
+- **Chống lạm dụng hosted** ([docs/abuse.md](docs/abuse.md)): tài khoản hosted gom nhiều token dưới hạn mức tháng/phiên tổng (cấp thêm token không nhân hạn mức), giới hạn tốc độ theo IP/token/tài khoản/khách truy cập với trần bộ nhớ cứng, chặn slug giả mạo dạng gạch nối/leet, báo cáo lạm dụng và gỡ bỏ đóng ngay phiên liên quan, bộ đếm cảnh báo bất thường không chứa danh tính. Người vận hành cấp token thủ công; chưa có cổng tự đăng ký/tự phục vụ hay tiếp nhận báo cáo công khai.
+- **Tên miền riêng của khách** ([docs/custom-domain.md](docs/custom-domain.md)): người vận hành đăng ký tên miền cho một token có phạm vi HTTP, khách chứng minh sở hữu bằng bản ghi DNS TXT/CNAME, chỉ tên miền đã xác minh mới định tuyến HTTP tới tunnel của đúng token sở hữu; thu hồi đóng định tuyến, tên miền đã thu hồi đóng băng 30 ngày với token khác. **Giới hạn thật:** chỉ HTTP thường, ACME là **mô phỏng (mock)** — không có chứng chỉ thật, không TLS theo SNI cho tên miền riêng, resolver chưa DNSSEC/DoH, chưa kiểm chứng lại tự động định kỳ, chưa có cổng tự phục vụ cho khách. Chưa đủ điều kiện production cho khách thật.
+- **QUIC: đã đo, NO-GO tích hợp** ([docs/quic-benchmark.md](docs/quic-benchmark.md)): prototype QUIC/UDP ngoài workspace được đo theo tiêu chí ghi trước; trượt ngưỡng head-of-line, throughput tương đối và handshake ở RTT mô phỏng nên **không tích hợp**, WSS/TCP 443 vẫn là transport duy nhất (kể cả khi mở lại QUIC sau này, WSS vẫn là đường bắt buộc). Không tuyên bố tốc độ Internet từ số đo loopback/mô phỏng này.
+- **Quan sát vận hành** ([docs/observability.md](docs/observability.md)): metrics/health/readiness trên cổng quản trị với nhãn cố định không chứa slug/token/IP/hostname, log JSON đã che dữ liệu nhạy cảm, `doctor` kiểm tra chứng chỉ/quota/kho/đồng hồ/đĩa (bộ tự kiểm tra của doctor đạt 12/12).
+- Client chỉ nối tới đích local cố định trong cấu hình của chính client — broker không ép được client nối host/port tuỳ ý.
+- Module ACME DNS-01 cho chứng chỉ wildcard, tách quyền khỏi broker: broker không nhìn thấy DNS token. **Hiện mới kiểm chứng bằng mock**, chưa cấp chứng chỉ thật ([docs/acme.md](docs/acme.md)).
+- Cài đặt một lệnh (đã kiểm chứng cài staging sandbox, chưa kiểm chứng trên VPS/Internet thật) với kiểm tra checksum SHA-256 bắt buộc trước khi giải nén; sai checksum là từ chối. Có `doctor` kiểm tra sau cài, gỡ/rollback một lệnh; bộ kiểm tra đóng gói đạt 13/13 ([docs/install.md](docs/install.md)).
 
-The script installs Docker when missing, clones the repo, runs `deploy.sh`, and prints the URL plus the first `/setup` steps. Open that URL in your browser → create the operator account.
+## Số đo (đọc kèm điều kiện)
 
-Later upgrades: `cd /opt/tunnello/deploy && bash deploy.sh --update`.
+Đo loopback cùng máy, WebSocket không TLS, QC Wave 4 chạy lại ở
+load1 ~4,5 — **không phải số đo Internet**:
 
-### What's new in this release (see CHANGELOG)
-- **ACME DNS-01** — set `DDNS_ACME_PROVIDER=cloudflare|porkbun` (with credentials in `deploy/.env`): the broker writes the `_acme-challenge` TXT itself and issues one Let's Encrypt certificate for the apex + `*.domain` — every tunnel hostname gets HTTPS, auto-renewed, no open ports needed.
-- **`deploy.sh` preflight** — DNS checks (apex + wildcard) and automatic firewall rules (ufw/firewalld); disable with `DDNS_SKIP_DNS_CHECK=1` / `DDNS_SKIP_FIREWALL=1`.
+- Độ trễ thêm p95 qua tunnel: 0,146 ms.
+- Throughput: 2.663,1 Mbit/s (1 stream), 4.281,5 Mbit/s (100 stream).
+- 1.000 stream mở/đóng theo đợt: không rò file descriptor.
+- Reconnect sau khi broker restart: trung vị 0,39 giây từ lúc khởi động lại tới khi kết nối.
 
-## 2. Install the client on the machine you want to expose
+## Bảo mật nói thẳng
 
-Dashboard → **Tokens** → create a token → **Quickstart** → copy the command for your machine:
+- Broker chấm dứt TLS: lưu lượng qua broker ở dạng rõ tại broker, và broker chạy trên VPS của bạn nên dữ liệu rõ nằm trên hạ tầng của nhà cung cấp VPS đó. Tunnello không tuyên bố mã hoá đầu-cuối và không tuyên bố "không log" — broker có metadata vận hành (phiên, dung lượng).
+- Token không truyền qua dòng lệnh; dùng biến môi trường/file quyền 600/stdin.
+- Gói cài hiện **chưa ký số** (`signed=0`, chờ khoá ký offline); checksum bảo vệ tính toàn vẹn của gói tải về, không thay thế chữ ký.
 
-- **Linux / macOS**:
-  ```bash
-  curl -sSL "https://<broker>/install.sh?code=sc_xxx&port=8080" | sh
-  ```
-- **Windows (PowerShell)**:
-  ```powershell
-  irm "https://<broker>/install.ps1?code=sc_xxx&port=8080" | iex
-  ```
+## Chưa xong (các cổng còn chặn)
 
-The command downloads the static `ddns` binary, installs it to PATH, and opens a tunnel to your local service (`localhost:8080`). The tunnel URL is printed at the end of the output.
+- Chưa phát hành; chưa có billing hay cổng tự phục vụ cho khách (một admin duy nhất; tài khoản hosted do người vận hành quản lý).
+- ACME thật chưa chạy (mock only); token DNS chỉ được ở zone challenge uỷ quyền.
+- Ký số gói cài chưa có; nội dung website/CMS chưa cập nhật theo bản này.
+- Nhãn hiệu chưa rà soát trước thương mại hoá; rà soát pháp lý/kế toán chưa xong.
+- Dashboard chưa có TLS thật/MFA; giao diện chưa được nghiệm thu trên thiết bị thật.
+- Nhiều broker chạy song song chưa gộp đầy đủ quota xuyên tiến trình.
+- Tên miền riêng chưa có chứng chỉ/TLS thật theo SNI, resolver DNSSEC, kiểm chứng lại tự động hay cổng tự phục vụ; QUIC chưa tích hợp (NO-GO ở Wave 4, giữ WSS).
 
----
+## Logo
 
-## What's included
+Bộ logo ở [`assets/logo/`](assets/logo/): bản dark dùng trên nền tối, bản light dùng trên nền sáng, hai bản mono và favicon SVG. Trên GitHub chỉ có bản SVG; favicon PNG/ICO được giữ ở máy local, chờ bản đóng gói. Ở cỡ 16px chỉ dùng bản dark/favicon. Chữ trong lockup là font hệ thống, chưa outline — khi dùng công khai cần giữ đúng nền theo bản đã chọn.
 
-- `ddns-proto`, `ddns-client`, `ddns-server` — protocol, tunnel client and broker
-- Self-hosted dashboard, custom domains, visitor auth (OIDC / email OTP)
-- `/connect`, `/install.sh`, `/install.ps1`, `/download/{file}` one-line client setup
+## Giấy phép
 
----
-
-## Updating
-
-```bash
-# Server
-cd /opt/tunnello/deploy && bash deploy.sh --update
-
-# Client
-ddns update           # pulls the latest binary from GitHub Releases
-```
-
-## Advanced configuration & troubleshooting
-
-See **[MANUAL.md](MANUAL.md)** — STUN port, environment variables, dashboard pages, dev mode, building from source, architecture, debugging.
-
-## Release notes
-
-See **[CHANGELOG.md](CHANGELOG.md)** and the [GitHub Releases](https://github.com/tunglamhp/tunnello-free/releases) page.
-
-## License
-
-[MIT](LICENSE)
+Lõi MIT ([LICENSE](LICENSE)). Tính năng thương mại (nếu có) nằm ngoài lõi MIT.

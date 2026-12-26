@@ -1,5 +1,0 @@
-[application]
-out_dir = "../../dist"
-
-[web.app]
-base_path = "/_assets"

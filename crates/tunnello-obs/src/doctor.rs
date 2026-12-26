@@ -1,0 +1,600 @@
+//! Extended doctor checks: certificate expiry, quota headroom, store,
+//! clock skew and disk space.
+//!
+//! Inputs are aggregates and probe results only. In particular the
+//! quota input carries **no account identity** ([`QuotaUsage`] has no
+//! id/slug/token field by construction), so a doctor report can be
+//! pasted into a support thread without leaking whose quota is nearly
+//! exhausted. Thresholds are explicit and boundary-tested.
+
+use serde::Serialize;
+
+/// One account's quota usage, identity-free by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaUsage {
+    pub used_bytes: u64,
+    /// `None` = no monthly quota configured for this account.
+    pub limit_bytes: Option<u64>,
+}
+
+impl QuotaUsage {
+    /// Used fraction in `0.0..=1.0+`; `None` when unlimited or when the
+    /// limit is zero (a stored zero limit is invalid configuration and
+    /// is reported separately, never treated as unlimited).
+    pub fn ratio(&self) -> Option<f64> {
+        match self.limit_bytes {
+            Some(limit) if limit > 0 => Some(self.used_bytes as f64 / limit as f64),
+            _ => None,
+        }
+    }
+}
+
+/// Source of identity-free quota usage. The broker/dashboard implements
+/// this over its store; doctor never sees account ids.
+pub trait QuotaSource {
+    fn quota_usage(&self) -> Vec<QuotaUsage>;
+}
+
+impl QuotaSource for [QuotaUsage] {
+    fn quota_usage(&self) -> Vec<QuotaUsage> {
+        self.to_vec()
+    }
+}
+
+impl QuotaSource for Vec<QuotaUsage> {
+    fn quota_usage(&self) -> Vec<QuotaUsage> {
+        self.clone()
+    }
+}
+
+/// Aggregate counts per quota state, for the metrics gauge. Uses the
+/// same thresholds as the doctor check so dashboard, metrics and
+/// doctor can never disagree about what "warning" means.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuotaCounts {
+    pub ok: u64,
+    pub warning: u64,
+    pub exhausted: u64,
+    /// Accounts whose stored limit is `Some(0)` (invalid config).
+    pub invalid_limit: u64,
+}
+
+pub fn quota_counts(usage: &[QuotaUsage], thresholds: &DoctorThresholds) -> QuotaCounts {
+    let mut counts = QuotaCounts::default();
+    for entry in usage {
+        match entry.limit_bytes {
+            None => counts.ok += 1,
+            Some(0) => counts.invalid_limit += 1,
+            Some(_) => {
+                let ratio = entry.ratio().unwrap_or(0.0);
+                if ratio >= 1.0 {
+                    counts.exhausted += 1;
+                } else if ratio >= thresholds.quota_warn_ratio {
+                    counts.warning += 1;
+                } else {
+                    counts.ok += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreStatus {
+    Ok,
+    Degraded,
+    Unavailable,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CertWindow {
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DoctorThresholds {
+    /// Warn when fewer than this many days of certificate remain.
+    pub cert_warn_days: i64,
+    /// Fail when fewer than this many days remain (renewal overdue).
+    pub cert_fail_days: i64,
+    /// Warn when an account reaches this fraction of its quota.
+    pub quota_warn_ratio: f64,
+    /// Warn above this absolute clock offset, seconds.
+    pub clock_warn_seconds: i64,
+    /// Fail above this absolute clock offset, seconds.
+    pub clock_fail_seconds: i64,
+    /// Warn below this free-disk fraction.
+    pub disk_warn_free_ratio: f64,
+    /// Fail below this free-disk fraction.
+    pub disk_fail_free_ratio: f64,
+    /// Fail below this absolute free space regardless of fraction.
+    pub disk_fail_free_bytes: u64,
+}
+
+impl Default for DoctorThresholds {
+    fn default() -> Self {
+        Self {
+            cert_warn_days: 30,
+            cert_fail_days: 7,
+            quota_warn_ratio: 0.80,
+            clock_warn_seconds: 2,
+            clock_fail_seconds: 30,
+            disk_warn_free_ratio: 0.20,
+            disk_fail_free_ratio: 0.10,
+            disk_fail_free_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
+pub struct DoctorInputs<'a, Q: QuotaSource + ?Sized> {
+    pub now_unix: i64,
+    /// Serving certificate window, if TLS is configured.
+    pub cert: Option<CertWindow>,
+    /// True when this deployment is expected to serve TLS; a missing
+    /// certificate is then a failure, otherwise a warning.
+    pub cert_expected: bool,
+    pub quota: &'a Q,
+    pub store: StoreStatus,
+    /// Local clock minus a trusted reference, seconds; `None` when no
+    /// reference was available (warning, never silently ok).
+    pub clock_offset_seconds: Option<i64>,
+    pub disk: Option<DiskSpace>,
+    pub thresholds: DoctorThresholds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DoctorCheck {
+    pub name: &'static str,
+    pub status: CheckStatus,
+    /// Operator-facing detail: counts, days, percents. Never identity.
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+    pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    pub fn healthy(&self) -> bool {
+        self.checks.iter().all(|c| c.status != CheckStatus::Fail)
+    }
+
+    pub fn has_warnings(&self) -> bool {
+        self.checks.iter().any(|c| c.status == CheckStatus::Warn)
+    }
+
+    /// Process exit code for a doctor CLI: 0 healthy (warnings allowed
+    /// unless `strict`), 1 on any failure.
+    pub fn exit_code(&self, strict: bool) -> i32 {
+        if !self.healthy() || (strict && self.has_warnings()) {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn check(&self, name: &str) -> Option<&DoctorCheck> {
+        self.checks.iter().find(|c| c.name == name)
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for check in &self.checks {
+            let label = match check.status {
+                CheckStatus::Pass => "PASS",
+                CheckStatus::Warn => "WARN",
+                CheckStatus::Fail => "FAIL",
+            };
+            out.push_str(&format!("[{label}] {}: {}\n", check.name, check.detail));
+        }
+        out.push_str(if self.healthy() {
+            "doctor: healthy\n"
+        } else {
+            "doctor: UNHEALTHY (see FAIL above)\n"
+        });
+        out
+    }
+
+    pub fn render_json(&self) -> String {
+        serde_json::to_string(self).expect("doctor report always serializes")
+    }
+}
+
+fn check(name: &'static str, status: CheckStatus, detail: impl Into<String>) -> DoctorCheck {
+    DoctorCheck {
+        name,
+        status,
+        detail: detail.into(),
+    }
+}
+
+const DAY_SECONDS: i64 = 86_400;
+
+pub fn run_doctor<Q: QuotaSource + ?Sized>(inputs: &DoctorInputs<'_, Q>) -> DoctorReport {
+    let t = &inputs.thresholds;
+    let mut checks = Vec::new();
+
+    // --- certificate -------------------------------------------------
+    match inputs.cert {
+        None if inputs.cert_expected => checks.push(check(
+            "cert",
+            CheckStatus::Fail,
+            "no serving certificate but TLS is expected",
+        )),
+        None => checks.push(check(
+            "cert",
+            CheckStatus::Warn,
+            "no serving certificate (TLS not configured)",
+        )),
+        Some(cert) if inputs.now_unix < cert.not_before_unix => checks.push(check(
+            "cert",
+            CheckStatus::Fail,
+            "certificate is not yet valid (check clock and issuance)",
+        )),
+        Some(cert) if inputs.now_unix >= cert.not_after_unix => checks.push(check(
+            "cert",
+            CheckStatus::Fail,
+            format!(
+                "certificate expired {} day(s) ago",
+                (inputs.now_unix - cert.not_after_unix).div_euclid(DAY_SECONDS)
+            ),
+        )),
+        Some(cert) => {
+            let remaining = cert.not_after_unix - inputs.now_unix;
+            let days = remaining.div_euclid(DAY_SECONDS);
+            if remaining < t.cert_fail_days * DAY_SECONDS {
+                checks.push(check(
+                    "cert",
+                    CheckStatus::Fail,
+                    format!("certificate expires in {days} day(s); renewal is overdue"),
+                ));
+            } else if remaining < t.cert_warn_days * DAY_SECONDS {
+                checks.push(check(
+                    "cert",
+                    CheckStatus::Warn,
+                    format!("certificate expires in {days} day(s); renewal should be scheduled"),
+                ));
+            } else {
+                checks.push(check(
+                    "cert",
+                    CheckStatus::Pass,
+                    format!("certificate valid for {days} more day(s)"),
+                ));
+            }
+        }
+    }
+
+    // --- quota --------------------------------------------------------
+    // Advisory only: an exhausted account warns, it never makes the
+    // whole deployment "unhealthy". Invalid stored limits do fail,
+    // because they mean quota enforcement cannot be trusted.
+    let usage = inputs.quota.quota_usage();
+    let counts = quota_counts(&usage, t);
+    let worst_percent = usage
+        .iter()
+        .filter_map(|u| u.ratio())
+        .fold(0.0f64, f64::max)
+        * 100.0;
+    if counts.invalid_limit > 0 {
+        checks.push(check(
+            "quota",
+            CheckStatus::Fail,
+            format!(
+                "{} account(s) have an invalid zero quota limit; fix configuration",
+                counts.invalid_limit
+            ),
+        ));
+    } else if counts.exhausted > 0 || counts.warning > 0 {
+        checks.push(check(
+            "quota",
+            CheckStatus::Warn,
+            format!(
+                "{} account(s) at/above {}% of quota ({} exhausted); worst usage {:.0}%",
+                counts.warning + counts.exhausted,
+                (t.quota_warn_ratio * 100.0).round() as i64,
+                counts.exhausted,
+                worst_percent
+            ),
+        ));
+    } else {
+        checks.push(check(
+            "quota",
+            CheckStatus::Pass,
+            format!(
+                "{} account(s) within quota; worst usage {:.0}%",
+                counts.ok, worst_percent
+            ),
+        ));
+    }
+
+    // --- store ---------------------------------------------------------
+    checks.push(match inputs.store {
+        StoreStatus::Ok => check("store", CheckStatus::Pass, "store probe ok"),
+        StoreStatus::Degraded => check(
+            "store",
+            CheckStatus::Warn,
+            "store probe degraded; investigate before it becomes unavailable",
+        ),
+        StoreStatus::Unavailable => check("store", CheckStatus::Fail, "store unavailable"),
+        StoreStatus::Unknown => check(
+            "store",
+            CheckStatus::Fail,
+            "store was not probed; refusing to report healthy",
+        ),
+    });
+
+    // --- clock ---------------------------------------------------------
+    match inputs.clock_offset_seconds {
+        None => checks.push(check(
+            "clock",
+            CheckStatus::Warn,
+            "no trusted time reference available; offset unknown",
+        )),
+        Some(offset) if offset.abs() > t.clock_fail_seconds => checks.push(check(
+            "clock",
+            CheckStatus::Fail,
+            format!(
+                "clock offset {offset}s exceeds {}s; token expiry and certificate checks are unreliable",
+                t.clock_fail_seconds
+            ),
+        )),
+        Some(offset) if offset.abs() > t.clock_warn_seconds => checks.push(check(
+            "clock",
+            CheckStatus::Warn,
+            format!("clock offset {offset}s; enable time synchronisation"),
+        )),
+        Some(offset) => checks.push(check(
+            "clock",
+            CheckStatus::Pass,
+            format!("clock offset {offset}s"),
+        )),
+    }
+
+    // --- disk ----------------------------------------------------------
+    match inputs.disk {
+        None => checks.push(check(
+            "disk",
+            CheckStatus::Warn,
+            "disk space was not probed",
+        )),
+        Some(disk) if disk.total_bytes == 0 => checks.push(check(
+            "disk",
+            CheckStatus::Warn,
+            "disk probe returned zero total space",
+        )),
+        Some(disk) => {
+            let free_ratio = disk.free_bytes as f64 / disk.total_bytes as f64;
+            let detail = format!(
+                "{} MiB free ({:.0}% of {} MiB)",
+                disk.free_bytes / (1024 * 1024),
+                free_ratio * 100.0,
+                disk.total_bytes / (1024 * 1024)
+            );
+            if free_ratio < t.disk_fail_free_ratio || disk.free_bytes < t.disk_fail_free_bytes {
+                checks.push(check("disk", CheckStatus::Fail, detail));
+            } else if free_ratio < t.disk_warn_free_ratio {
+                checks.push(check("disk", CheckStatus::Warn, detail));
+            } else {
+                checks.push(check("disk", CheckStatus::Pass, detail));
+            }
+        }
+    }
+
+    DoctorReport { checks }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn inputs<'a>(quota: &'a [QuotaUsage]) -> DoctorInputs<'a, [QuotaUsage]> {
+        DoctorInputs {
+            now_unix: NOW,
+            cert: Some(CertWindow {
+                not_before_unix: NOW - DAY_SECONDS,
+                not_after_unix: NOW + 60 * DAY_SECONDS,
+            }),
+            cert_expected: true,
+            quota,
+            store: StoreStatus::Ok,
+            clock_offset_seconds: Some(0),
+            disk: Some(DiskSpace {
+                free_bytes: 50 * 1024 * 1024 * 1024,
+                total_bytes: 100 * 1024 * 1024 * 1024,
+            }),
+            thresholds: DoctorThresholds::default(),
+        }
+    }
+
+    fn status(report: &DoctorReport, name: &str) -> CheckStatus {
+        report.check(name).unwrap().status
+    }
+
+    #[test]
+    fn healthy_baseline_passes() {
+        let quota = [QuotaUsage {
+            used_bytes: 10,
+            limit_bytes: Some(100),
+        }];
+        let report = run_doctor(&inputs(&quota));
+        assert!(report.healthy(), "{}", report.render());
+        assert_eq!(report.exit_code(true), 0);
+    }
+
+    #[test]
+    fn cert_threshold_boundaries() {
+        let quota: [QuotaUsage; 0] = [];
+        for (days, expected) in [
+            (60, CheckStatus::Pass),
+            (30, CheckStatus::Pass),
+            (29, CheckStatus::Warn),
+            (7, CheckStatus::Warn),
+            (6, CheckStatus::Fail),
+            (0, CheckStatus::Fail),
+            (-1, CheckStatus::Fail),
+        ] {
+            let mut input = inputs(&quota);
+            input.cert = Some(CertWindow {
+                not_before_unix: NOW - DAY_SECONDS,
+                not_after_unix: NOW + days * DAY_SECONDS,
+            });
+            let report = run_doctor(&input);
+            assert_eq!(status(&report, "cert"), expected, "days={days}");
+        }
+    }
+
+    #[test]
+    fn cert_missing_and_not_yet_valid() {
+        let quota: [QuotaUsage; 0] = [];
+        let mut input = inputs(&quota);
+        input.cert = None;
+        assert_eq!(status(&run_doctor(&input), "cert"), CheckStatus::Fail);
+        input.cert_expected = false;
+        assert_eq!(status(&run_doctor(&input), "cert"), CheckStatus::Warn);
+        input.cert = Some(CertWindow {
+            not_before_unix: NOW + DAY_SECONDS,
+            not_after_unix: NOW + 60 * DAY_SECONDS,
+        });
+        assert_eq!(status(&run_doctor(&input), "cert"), CheckStatus::Fail);
+    }
+
+    #[test]
+    fn quota_threshold_boundaries_warn_never_fail() {
+        for (used, expected) in [
+            (79, CheckStatus::Pass),
+            (80, CheckStatus::Warn),
+            (95, CheckStatus::Warn),
+            (100, CheckStatus::Warn),
+            (150, CheckStatus::Warn),
+        ] {
+            let quota = [QuotaUsage {
+                used_bytes: used,
+                limit_bytes: Some(100),
+            }];
+            let report = run_doctor(&inputs(&quota));
+            assert_eq!(status(&report, "quota"), expected, "used={used}");
+            assert!(report.healthy(), "quota alone must not fail doctor");
+        }
+    }
+
+    #[test]
+    fn quota_zero_limit_fails_and_unlimited_passes() {
+        let quota = [QuotaUsage {
+            used_bytes: 0,
+            limit_bytes: Some(0),
+        }];
+        let report = run_doctor(&inputs(&quota));
+        assert_eq!(status(&report, "quota"), CheckStatus::Fail);
+        let quota = [QuotaUsage {
+            used_bytes: u64::MAX / 2,
+            limit_bytes: None,
+        }];
+        assert_eq!(
+            status(&run_doctor(&inputs(&quota)), "quota"),
+            CheckStatus::Pass
+        );
+    }
+
+    #[test]
+    fn quota_counts_match_doctor_thresholds() {
+        let usage = [
+            QuotaUsage {
+                used_bytes: 10,
+                limit_bytes: Some(100),
+            },
+            QuotaUsage {
+                used_bytes: 80,
+                limit_bytes: Some(100),
+            },
+            QuotaUsage {
+                used_bytes: 100,
+                limit_bytes: Some(100),
+            },
+            QuotaUsage {
+                used_bytes: 5,
+                limit_bytes: None,
+            },
+            QuotaUsage {
+                used_bytes: 0,
+                limit_bytes: Some(0),
+            },
+        ];
+        let counts = quota_counts(&usage, &DoctorThresholds::default());
+        assert_eq!(
+            counts,
+            QuotaCounts {
+                ok: 2,
+                warning: 1,
+                exhausted: 1,
+                invalid_limit: 1
+            }
+        );
+    }
+
+    #[test]
+    fn store_clock_disk_thresholds() {
+        let quota: [QuotaUsage; 0] = [];
+        let mut input = inputs(&quota);
+        input.store = StoreStatus::Unknown;
+        assert_eq!(status(&run_doctor(&input), "store"), CheckStatus::Fail);
+        input.store = StoreStatus::Degraded;
+        assert_eq!(status(&run_doctor(&input), "store"), CheckStatus::Warn);
+        input.store = StoreStatus::Ok;
+
+        for (offset, expected) in [
+            (Some(2), CheckStatus::Pass),
+            (Some(-2), CheckStatus::Pass),
+            (Some(3), CheckStatus::Warn),
+            (Some(30), CheckStatus::Warn),
+            (Some(31), CheckStatus::Fail),
+            (Some(-31), CheckStatus::Fail),
+            (None, CheckStatus::Warn),
+        ] {
+            input.clock_offset_seconds = offset;
+            assert_eq!(status(&run_doctor(&input), "clock"), expected, "{offset:?}");
+        }
+        input.clock_offset_seconds = Some(0);
+
+        let gib = 1024 * 1024 * 1024;
+        for (free, expected) in [
+            (20 * gib, CheckStatus::Pass),
+            (19 * gib, CheckStatus::Warn),
+            (10 * gib, CheckStatus::Warn),
+            (9 * gib, CheckStatus::Fail),
+        ] {
+            input.disk = Some(DiskSpace {
+                free_bytes: free,
+                total_bytes: 100 * gib,
+            });
+            assert_eq!(status(&run_doctor(&input), "disk"), expected, "free={free}");
+        }
+        // Absolute floor fails even on a huge disk.
+        input.disk = Some(DiskSpace {
+            free_bytes: 100 * 1024 * 1024,
+            total_bytes: 10_000 * gib,
+        });
+        assert_eq!(status(&run_doctor(&input), "disk"), CheckStatus::Fail);
+        input.disk = None;
+        assert_eq!(status(&run_doctor(&input), "disk"), CheckStatus::Warn);
+    }
+}

@@ -1,0 +1,140 @@
+# Tên miền riêng của khách (custom domain)
+
+Tên miền riêng cho phép khách dùng tên miền của chính họ (ví dụ
+`shop.example.com`) thay cho địa chỉ slug của broker. Tính năng này
+chỉ định tuyến khi **sở hữu đã được chứng minh bằng DNS** và chỉ tới
+tunnel HTTP của **đúng token sở hữu**.
+
+> **Trạng thái thật:** đây là bản triển khai đầu tiên, chưa đủ điều
+> kiện production cho khách thật. Chứng chỉ ACME ở đây là **mô phỏng**
+> (mock): không có CA nào được liên hệ, không có chứng chỉ thật nào
+> được cấp, và broker chưa kết thúc TLS theo từng tên miền riêng.
+> Xem mục "Chưa làm / BLOCK" ở cuối.
+
+## Cách hoạt động
+
+1. Người vận hành (dashboard màn **Tên miền** hoặc CLI) đăng ký tên
+   miền cho một token có phạm vi HTTP. Tên miền vào trạng thái
+   `pending` kèm một mã thách thức (challenge) 128-bit.
+2. Khách đăng một trong hai bản ghi DNS tại
+   `_tunnello-verify.<tên miền>`:
+   - **TXT**: giá trị `tunnello-verify=<challenge>`, hoặc
+   - **CNAME**: trỏ tới `<challenge>.verify.<base-domain của broker>`.
+3. Bấm **Xác minh** (dashboard) hoặc chạy `domain verify` (CLI).
+   Broker tra DNS qua resolver trừu tượng hoá; khớp đúng thì tên miền
+   thành `verified` và bắt đầu định tuyến, sai/thiếu thì `failed`
+   kèm mã lỗi chung (`dns_mismatch`, `dns_not_found`, `dns_timeout`,
+   `dns_error`).
+4. Khách trỏ tên miền về broker (A/AAAA/CNAME theo hướng dẫn vận
+   hành của đợt triển khai). Lưu lượng HTTP với `Host` đúng tên miền
+   đã xác minh được chuyển tới phiên tunnel HTTP đang sống của token
+   sở hữu. Tên miền con **không** thừa hưởng định tuyến: `www.` phải
+   đăng ký và xác minh riêng.
+5. Thu hồi tên miền (dashboard/CLI) đóng định tuyến ngay (dashboard)
+   hoặc ở chu kỳ poll kế tiếp của broker (CLI, ≤0,5 giây). Thu hồi
+   token cũng đóng mọi tên miền của token đó trong cùng một lần ghi.
+
+Giữ bản ghi xác minh trên DNS: bấm **Kiểm tra lại** mà bản ghi đã bị
+gỡ thì tên miền bị hạ xuống `failed` và đóng định tuyến. Đây là chủ
+đích — tên miền đã chuyển chủ mà mất bằng chứng sở hữu thì không còn
+được định tuyến.
+
+## Chống chiếm tên miền
+
+- Tên miền đã `verified` (hoặc đang `pending`/`failed` chưa quá 7
+  ngày) của token khác **không đăng ký lại được**. Đăng ký chạy trong
+  một transaction `BEGIN IMMEDIATE` của SQLite nên hai tiến trình đua
+  nhau (CLI và dashboard, hai broker cùng DB) chỉ có đúng một người
+  thắng.
+- Claim `pending`/`failed` bỏ quên quá 7 ngày có thể bị token khác
+  đăng ký lại (chống giữ chỗ), luôn với challenge mới — bản ghi DNS
+  cũ của chủ trước không xác minh được claim mới.
+- Tên miền đã thu hồi bị đóng băng 30 ngày đối với token khác. Cùng
+  token đăng ký lại được ngay nhưng phải xác minh lại từ đầu.
+- Mọi thao tác (xác minh/thu hồi/ACME) đều theo phạm vi token: token
+  khác gọi vào chỉ nhận lỗi "thuộc token khác", không đổi được gì.
+- Token phải đang hoạt động và có phạm vi HTTP; mỗi token tối đa 10
+  tên miền đang hoạt động.
+- Tên miền dành riêng/nội bộ bị từ chối khi đăng ký: base domain của
+  broker (cả tên miền con và tên miền cha của nó), `localhost`,
+  `.local`, `.internal`, `.intranet`, `.corp`, `.home`, `.lan`,
+  `.onion`, `.example`, `.test`, `.invalid`, `.alt`, `.arpa`, địa chỉ
+  IP, wildcard, gạch dưới, tên chưa punycode (`xn--…` thì được).
+  Không gian base domain không bao giờ định tuyến kiểu tên miền
+  riêng, kể cả khi có dòng dữ liệu bị chèn tay vào DB.
+- Định tuyến khớp `Host` đã chuẩn hoá đúng từng ký tự: hoa/thường,
+  cổng và dấu chấm cuối được chuẩn hoá; `Host` trùng, authority của
+  request-target tuyệt đối không khớp `Host`, userinfo (`@`), cổng
+  rác, `X-Forwarded-Host` giả mạo đều không định tuyến được. Mọi
+  trường hợp "không có tunnel" trả cùng một 404 chung.
+
+## CLI
+
+```sh
+tunnello-broker domain add    --db <sqlite> --token <id> [--method txt|cname] \
+                              [--base-domain <domain>] shop.example.com
+tunnello-broker domain verify --db <sqlite> --token <id> \
+                              [--base-domain <domain>] [--dns-server <ip:port>] \
+                              shop.example.com
+tunnello-broker domain list   --db <sqlite> [--token <id>] [--include-revoked] [--json]
+tunnello-broker domain remove --db <sqlite> --token <id> shop.example.com
+```
+
+Truyền `--base-domain` giống hệt lệnh `serve` (mặc định `localhost`).
+`--dns-server` chỉ để staging/kiểm thử với máy chủ DNS riêng; mặc
+định resolver đọc nameserver đầu tiên trong `/etc/resolv.conf`.
+
+Dashboard: màn **Tên miền** — thêm/xác minh/kiểm tra lại/thu hồi
+(xác nhận 2 bước) và ACME mô phỏng. Cần store SQLite (`--db`); store
+JSON cũ không có chỗ giữ trạng thái tên miền và giao diện nói rõ điều
+đó.
+
+## ACME: mô phỏng, chưa phải chứng chỉ thật
+
+- `domain acme-begin --mock [--challenge http-01|dns-01]` và nút
+  tương ứng trên dashboard bắt đầu một thử thách **mô phỏng** cho tên
+  miền đã xác minh. Thiếu cờ `--mock` thì CLI từ chối — để không ai
+  nhầm là đã cấp chứng chỉ thật.
+- HTTP-01: broker phục vụ `/.well-known/acme-challenge/<token>` chỉ
+  khi `Host` đúng tên miền đã gắn thử thách và thử thách chưa hết hạn
+  (1 giờ); host khác nhận 404 chung.
+- DNS-01: kiểm tra TXT `_acme-challenge.<tên miền>` qua resolver.
+- Hoàn tất thành công đóng dấu `issued_mock` kèm hạn mô phỏng 90
+  ngày. **Không có chứng chỉ nào tồn tại**, không CA nào được liên
+  hệ, khóa riêng không được sinh. Hoàn tất HTTP-01 qua CLI/dashboard
+  trong bản này thất bại trung thực khi chưa gắn fetcher kiểm chứng
+  (bản này không tự truy vấn tên miền thật của khách).
+- Pebble (CA thử nghiệm cục bộ) không có sẵn trên máy phát triển nên
+  chưa chạy; đường mock ở trên là bằng chứng duy nhất hiện có.
+
+## Nhật ký và riêng tư
+
+Sự kiện `domain_register`, `domain_verify_ok`, `domain_verify_fail`,
+`domain_revoke`, `domain_acme_begin`, `domain_acme_issued_mock`,
+`domain_acme_failed` được ghi vào audit log chỉ với method/trạng
+thái/loại thử thách. Tên miền, challenge và token không vào chi tiết
+audit (bộ lọc redact cũng chặn các khóa `domain=`, `challenge=`,
+`host=` nếu ai đó lỡ ghi).
+
+## Chưa làm / BLOCK trước production
+
+1. **Chứng chỉ thật + TLS theo tên miền**: chưa có ACME thật, chưa
+   chọn chứng chỉ theo SNI cho tên miền riêng, chưa gia hạn tự động.
+   Tên miền riêng hiện chỉ chạy trên cổng HTTP thường của broker.
+2. **Resolver chưa có DNSSEC/DoH/DoT**: resolver UDP tự viết kiểm tra
+   transaction id, câu hỏi và con trỏ nén, nhưng một câu trả lời giả
+   mạo trên đường mạng vẫn có thể giả bằng chứng sở hữu. Cần resolver
+   xác thực (DNSSEC hoặc DoH tới nhà cung cấp tin cậy) trước khi mở
+   cho khách thật.
+3. **Chưa kiểm chứng lại định kỳ tự động**: chỉ kiểm tra lại khi
+   người vận hành bấm. Tên miền chuyển chủ mà không ai bấm kiểm tra
+   vẫn định tuyến tới token cũ.
+4. **Chưa có cổng tự phục vụ cho khách**: đăng ký/xác minh hiện qua
+   người vận hành (dashboard/CLI). API theo token đã có sẵn trong
+   store để xây cổng khách sau này, nhưng chưa có xác thực khách,
+   hạn mức theo gói, hay thanh toán.
+5. **Nhiều broker cùng DB**: định tuyến đọc cache nạp từ DB (poll
+   0,5 giây ở CLI serve); chưa có cơ chế đẩy thay đổi tức thì giữa
+   các broker, và chưa diễn tập hai broker thật cùng một DB.
+6. Chưa pentest thật cho bề mặt tên miền (DNS rebinding phía khách,
+   chiếm đoạt sau khi tên miền hết hạn đăng ký ở nhà đăng ký, v.v.).
