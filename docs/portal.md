@@ -8,9 +8,11 @@ nào. Lab.6 thêm xác minh email + đặt lại mật khẩu với **thư mock
 tuyệt đối** (không SMTP thật, không credential, không gửi đi đâu)
 và MFA TOTP cho khách; lab.7 thêm passkey (WebAuthn) làm yếu tố thứ
 hai thay thế mã TOTP cho khách đã bật MFA. Đây là bản staging:
-**chưa thu tiền, chưa phải phát hành thương mại**. Passkey **chưa
-thử trên trình duyệt/thiết bị thật** — bằng chứng hiện có là
-authenticator ảo ký thật trong test (xem mục passkey).
+**chưa thu tiền, chưa phải phát hành thương mại**. Passkey đã thử
+trên **trình duyệt Chromium thật (headless) với virtual
+authenticator qua CDP** trên staging loopback (lab.8, xem mục
+passkey), nhưng **chưa thử thiết bị thật** (platform/synced
+passkey, khoá bảo mật, Android/iOS).
 
 ## Bật cổng (mặc định tắt)
 
@@ -199,14 +201,24 @@ và không đứng một mình:
 - Dùng thay mã 6 số tại thử thách đăng nhập và step-up. Mất thiết
   bị thì đường khôi phục vẫn là ứng dụng TOTP/mã khôi phục. Tắt
   TOTP sẽ **thu hồi mọi passkey**. Thu hồi từng passkey cần mật
-  khẩu + step-up mới.
+  khẩu + step-up mới. Thu hồi **không phụ thuộc cấu hình
+  webauthn** (lab.8): bỏ hai flag `--portal-webauthn-*` thì
+  enrol/auth trả 503, nhưng trang Bảo mật vẫn liệt kê passkey đã
+  đăng ký kèm nút thu hồi (không script ceremony) để chủ tài
+  khoản thu hồi được, thay vì credential sống lại khi nhà vận
+  hành cấu hình RP trở lại.
 - Xác minh ceremony (challenge, origin, RP ID hash, user
   verification, chữ ký, bộ đếm chống clone) do thư viện
   `webauthn-rs` 0.6 (dự án Kanidm, thuần Rust, không OpenSSL) đảm
   nhiệm; không tự chế mật mã. Attestation conveyance `none`:
   không thu thập/khẳng định model authenticator.
 - Challenge sống phía máy chủ, gắn một phiên, dùng một lần (huỷ
-  sau lần finish bất kể kết quả), hết hạn 300 giây. Credential lưu
+  sau lần finish bất kể kết quả), hết hạn 300 giây. Ceremony nằm
+  trong bộ nhớ của **một** broker: restart (hoặc HA nhiều broker
+  không chia sẻ ceremony) làm ceremony đang dở chết fail-closed
+  (`no_ceremony`, phiên cũ cũng chết), người dùng bắt đầu lại
+  ceremony mới — đã khoá bằng test hồi quy lab.8; chia sẻ
+  ceremony qua HA vẫn chưa có. Credential lưu
   SQLite schema v9 (chỉ vật liệu khoá công khai), `credential_id`
   duy nhất toàn cục kể cả sau thu hồi, mọi thao tác khoá theo
   `(username, account_id)` từ phiên. User handle là UUID mờ lưu
@@ -214,12 +226,23 @@ và không đứng một mình:
 - Trang có nút passkey mới nhúng script ceremony và nhận CSP riêng
   (`script-src 'unsafe-inline'; connect-src 'self'`); mọi trang
   khác giữ CSP không-script mặc định.
-- **Chưa chứng minh:** trình duyệt/thiết bị thật (platform
-  passkey, khoá bảo mật, đồng bộ passkey, Android/iOS), attestation
-  model, đăng nhập không mật khẩu/discoverable credential. Test
-  hiện tại dùng authenticator ảo ES256 ký thật qua đúng đường xác
-  minh production (đăng ký, thử thách, step-up, replay, clone bộ
-  đếm, sai origin, thiếu UV, cách ly tenant, thu hồi, tắt TOTP).
+- **Bằng chứng trình duyệt (lab.8):** Google Chrome 157 headless
+  trên staging loopback (`rp_id=localhost`,
+  `origin=http://localhost:<port>`), virtual authenticator CDP
+  (CTAP2, internal, UV) lái đúng UI cổng khách: đăng ký tài khoản
+  DEMO → bật TOTP → enrol passkey → đăng xuất/đăng nhập thử thách
+  bằng passkey → step-up bằng passkey, audit
+  `portal_passkey_register` + `portal_login_mfa proof=passkey` +
+  `portal_mfa_step_up proof=passkey`. Đây là trình duyệt thật với
+  authenticator ảo, **không phải** thiết bị/platform passkey thật.
+- **Chưa chứng minh:** thiết bị thật (platform passkey, khoá bảo
+  mật, đồng bộ passkey, Android/iOS, cross-device), attestation
+  model, đăng nhập không mật khẩu/discoverable credential, origin
+  https miền thật. Test tự động dùng authenticator ảo ES256 ký
+  thật qua đúng đường xác minh production (đăng ký, thử thách,
+  step-up, replay, clone bộ đếm, sai origin, thiếu UV, cách ly
+  tenant, thu hồi kể cả khi chưa cấu hình webauthn, ceremony qua
+  restart, tắt TOTP).
 
 ## Chưa có / BLOCK giữ nguyên
 

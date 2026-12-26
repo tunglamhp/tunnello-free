@@ -40,12 +40,18 @@ struct Fixture {
 }
 
 async fn start(tag: &str, with_passkey: bool) -> Fixture {
+    start_with_store(tag, with_passkey, None).await
+}
+
+/// Lab.8 restart tests: a second broker over the SAME store
+/// (sessions/ceremonies are in-memory and die with the first).
+async fn start_with_store(tag: &str, with_passkey: bool, existing: Option<TokenStore>) -> Fixture {
     let key_file = std::env::temp_dir().join(format!(
         "tunnello-portal-passkey-key-{}-{tag}.key",
         std::process::id()
     ));
     std::fs::write(&key_file, format!("{TEST_KEY_B64}\n")).unwrap();
-    let store = TokenStore::open_in_memory().unwrap();
+    let store = existing.unwrap_or_else(|| TokenStore::open_in_memory().unwrap());
     let mut dashboard = DashboardConfig::new(
         "127.0.0.1:0".parse().unwrap(),
         hash_admin_password(ADMIN_PASSWORD).unwrap(),
@@ -869,6 +875,144 @@ async fn disabling_totp_revokes_passkeys() {
     let start = post(&fx, "/portal/passkey/auth/start", &cookie, &csrf, &[]).await;
     assert_eq!(start.status, 409, "revoked on disable: {}", start.body);
     assert_eq!(start.json()["error"], "no_passkeys");
+    let _ = std::fs::remove_file(&fx.key_file);
+    fx.broker.shutdown().await;
+}
+
+/// Password login + one MFA code (TOTP or recovery) -> full session.
+async fn login_with_code(fx: &Fixture, username: &str, code: &str) -> (String, String) {
+    let login = login_password(fx, username).await;
+    assert_eq!(login.status, 303, "login: {}", login.body);
+    let pending = format!(
+        "tunnello_portal={}",
+        login.cookie("tunnello_portal").unwrap()
+    );
+    let page = get(fx, "/portal/mfa/challenge", &pending).await;
+    let resp = post(
+        fx,
+        "/portal/mfa/challenge",
+        &pending,
+        &csrf_from(&page.body),
+        &[("code", code)],
+    )
+    .await;
+    assert_eq!(resp.status, 303, "challenge: {}", resp.body);
+    let session = resp.cookie("tunnello_portal").expect("rotated");
+    let cookie = format!("tunnello_portal={session}");
+    let overview = get(fx, "/portal/overview", &cookie).await;
+    assert_eq!(overview.status, 200);
+    (cookie, csrf_from(&overview.body))
+}
+
+#[tokio::test]
+async fn revoke_works_when_webauthn_unconfigured_after_restart() {
+    // Lab.8 residual: unconfiguring the RP used to make individual
+    // revocation impossible (503, section hidden) while the
+    // credential stayed live for a later re-configuration.
+    let fx = start("revoke-unconf-1", true).await;
+    register_user(&fx, "gina").await;
+    let (cookie, csrf) = login_full(&fx, "gina").await;
+    let (cookie, csrf, secret, codes) = enroll_totp(&fx, &cookie, &csrf).await;
+    let va = VirtualAuthenticator::new(21);
+    let (_cookie, _csrf) = enroll_passkey(&fx, &cookie, &csrf, &va).await;
+    let store = fx.store.clone();
+    fx.broker.shutdown().await;
+
+    // Restart WITHOUT webauthn configuration, same store.
+    let fx = start_with_store("revoke-unconf-2", false, Some(store.clone())).await;
+    let code = totp_code(
+        &base32_decode(&secret),
+        ((now_unix_secs() + 30) / 30) as u64,
+    );
+    let (cookie, _csrf) = login_with_code(&fx, "gina", &code).await;
+    // Enrol/auth still fail closed...
+    let security = get(&fx, "/portal/security", &cookie).await;
+    assert_eq!(security.status, 200);
+    let csrf = csrf_from(&security.body);
+    let start = post(&fx, "/portal/passkey/auth/start", &cookie, &csrf, &[]).await;
+    assert_eq!(start.status, 503, "auth unconfigured: {}", start.body);
+    // ...but the existing credential is listed with a revoke form,
+    // no enrol button, and no script CSP.
+    assert!(security.body.contains("Virtual Key"), "{}", security.body);
+    assert!(security.body.contains("passkey_revoke_password"));
+    assert!(!security.body.contains("passkey_register"));
+    assert!(!security.body.contains("navigator.credentials"));
+    let csp = security.header("content-security-policy").unwrap_or("");
+    assert!(!csp.contains("script-src"), "{csp}");
+    // Wrong password does not revoke.
+    let cred_id = b64(&va.cred_id);
+    let bad = post(
+        &fx,
+        "/portal/passkey/revoke",
+        &cookie,
+        &csrf,
+        &[
+            ("password", "wrong-password-123"),
+            ("credential_id", &cred_id),
+        ],
+    )
+    .await;
+    assert_eq!(bad.status, 401, "bad password revoke: {}", bad.body);
+    // Correct password + fresh step-up (just did TOTP challenge).
+    let revoke = post(
+        &fx,
+        "/portal/passkey/revoke",
+        &cookie,
+        &csrf,
+        &[("password", PORTAL_PASSWORD), ("credential_id", &cred_id)],
+    )
+    .await;
+    assert_eq!(revoke.status, 200, "revoke unconfigured: {}", revoke.body);
+    assert!(revoke.body.contains("Đã thu hồi passkey"));
+    fx.broker.shutdown().await;
+
+    // Re-configuring the RP must not revive the revoked credential.
+    let fx = start_with_store("revoke-unconf-3", true, Some(store)).await;
+    let (cookie, csrf) = login_with_code(&fx, "gina", &codes[0]).await;
+    let start = post(&fx, "/portal/passkey/auth/start", &cookie, &csrf, &[]).await;
+    assert_eq!(start.status, 409, "revoked stays revoked: {}", start.body);
+    assert_eq!(start.json()["error"], "no_passkeys");
+    let _ = std::fs::remove_file(&fx.key_file);
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn ceremony_does_not_survive_broker_restart() {
+    // Lab.8 residual: ceremonies are in-memory per broker (HA /
+    // restart). That must stay fail-closed: a ceremony started
+    // before restart can never finish after it, the old session is
+    // dead, and a fresh ceremony works normally.
+    let fx = start("ceremony-restart-1", true).await;
+    register_user(&fx, "henry").await;
+    let (cookie, csrf) = login_full(&fx, "henry").await;
+    let (cookie, csrf, _secret, codes) = enroll_totp(&fx, &cookie, &csrf).await;
+    let mut va = VirtualAuthenticator::new(23);
+    let (cookie, csrf) = enroll_passkey(&fx, &cookie, &csrf, &va).await;
+    let start = post(&fx, "/portal/passkey/auth/start", &cookie, &csrf, &[]).await;
+    assert_eq!(start.status, 200, "auth start: {}", start.body);
+    let stale_assertion = va.assert_json(&challenge_of(&start));
+    let store = fx.store.clone();
+    fx.broker.shutdown().await;
+
+    let fx = start_with_store("ceremony-restart-2", true, Some(store)).await;
+    // Old session cookie is dead after restart.
+    let stale = get(&fx, "/portal/overview", &cookie).await;
+    assert_eq!(stale.status, 303, "old session dead: {}", stale.body);
+    let (cookie, csrf) = login_with_code(&fx, "henry", &codes[0]).await;
+    // Finishing the pre-restart ceremony fails closed.
+    let finish = post(
+        &fx,
+        "/portal/passkey/auth/finish",
+        &cookie,
+        &csrf,
+        &[("credential", &stale_assertion)],
+    )
+    .await;
+    assert_eq!(finish.status, 409, "stale ceremony: {}", finish.body);
+    assert_eq!(finish.json()["error"], "no_ceremony");
+    // A fresh ceremony after restart works (counter kept rising).
+    let finish = passkey_auth(&fx, &cookie, &csrf, &mut va).await;
+    assert_eq!(finish.status, 200, "fresh ceremony: {}", finish.body);
     let _ = std::fs::remove_file(&fx.key_file);
     fx.broker.shutdown().await;
 }
