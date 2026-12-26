@@ -124,6 +124,12 @@ pub struct DashboardConfig {
     /// Optional TOTP second factor for the bootstrap owner,
     /// required after either first factor (password or OIDC).
     pub totp: Option<TotpConfig>,
+    /// Customer self-service portal (lab.5, `crate::portal`) on
+    /// this listener under `/portal`. Default OFF: public signup
+    /// is a staging opt-in, never a surprise on an existing
+    /// install. Needs the SQLite store; without it portal routes
+    /// answer 503.
+    pub portal_enabled: bool,
 }
 
 impl DashboardConfig {
@@ -139,6 +145,7 @@ impl DashboardConfig {
             login_policy: LoginPolicy::default(),
             oidc: None,
             totp: None,
+            portal_enabled: false,
         }
     }
 
@@ -199,7 +206,7 @@ pub fn hash_admin_password(password: &str) -> Result<String, BrokerError> {
         .map_err(|e| BrokerError::Config(format!("cannot hash admin password: {e}")))
 }
 
-fn verify_admin_password(phc: &str, password: &str) -> bool {
+pub(crate) fn verify_admin_password(phc: &str, password: &str) -> bool {
     match PasswordHash::new(phc) {
         Ok(parsed) => Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
@@ -268,7 +275,7 @@ impl Argon2Gate {
         }
     }
 
-    async fn run<T, F>(&self, work: F) -> Result<T, Argon2Busy>
+    pub(crate) async fn run<T, F>(&self, work: F) -> Result<T, Argon2Busy>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
@@ -322,13 +329,13 @@ impl Default for Argon2Gate {
     }
 }
 
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     OsRng.fill_bytes(&mut buf);
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sha256_hex(data: &str) -> String {
+pub(crate) fn sha256_hex(data: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(data.as_bytes())
         .iter()
@@ -338,7 +345,7 @@ fn sha256_hex(data: &str) -> String {
 
 /// Constant-time equality for CSRF tokens (lengths are fixed in
 /// practice; a length mismatch still scans the longer input).
-fn ct_eq(a: &str, b: &str) -> bool {
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let mut diff = (a.len() ^ b.len()) as u8;
     for i in 0..a.len().max(b.len()) {
@@ -413,6 +420,10 @@ pub(crate) struct DashboardState {
     argon2_gate: Argon2Gate,
     oidc: Option<Arc<OidcClient>>,
     totp: Option<Arc<TotpGuard>>,
+    /// Customer portal (lab.5): own sessions/guards, shared
+    /// Argon2 gate + cookie policy via the accessors below.
+    pub(crate) portal: crate::portal::PortalState,
+    portal_enabled: bool,
 }
 
 impl DashboardState {
@@ -433,7 +444,25 @@ impl DashboardState {
                 Some(totp) => Some(Arc::new(TotpGuard::load(totp)?)),
                 None => None,
             },
+            portal: crate::portal::PortalState::new(config.login_policy),
+            portal_enabled: config.portal_enabled,
         })
+    }
+
+    pub(crate) fn argon2_gate(&self) -> &Argon2Gate {
+        &self.argon2_gate
+    }
+
+    pub(crate) fn cookie_secure(&self) -> bool {
+        self.secure_cookie
+    }
+
+    pub(crate) fn demo_label(&self) -> bool {
+        self.demo_label
+    }
+
+    pub(crate) fn session_ttl_secs(&self) -> u64 {
+        self.session_ttl.as_secs()
     }
 
     fn session_cookie(&self, session_id: &str) -> String {
@@ -670,17 +699,17 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct Request {
-    method: String,
-    path: String,
-    query: HashMap<String, String>,
-    headers: HashMap<String, String>,
-    form: HashMap<String, String>,
-    peer: SocketAddr,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: HashMap<String, String>,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) form: HashMap<String, String>,
+    pub(crate) peer: SocketAddr,
 }
 
 impl Request {
-    fn cookie(&self, name: &str) -> Option<String> {
+    pub(crate) fn cookie(&self, name: &str) -> Option<String> {
         let raw = self.headers.get("cookie")?;
         for part in raw.split(';') {
             if let Some((k, v)) = part.trim().split_once('=') {
@@ -692,7 +721,7 @@ impl Request {
         None
     }
 
-    fn theme(&self) -> &'static str {
+    pub(crate) fn theme(&self) -> &'static str {
         match self.query.get("theme").map(|s| s.as_str()) {
             Some("dark") => "dark",
             Some("light") => "light",
@@ -701,7 +730,7 @@ impl Request {
     }
 }
 
-struct Response {
+pub(crate) struct Response {
     status: u16,
     content_type: &'static str,
     body: Vec<u8>,
@@ -709,7 +738,7 @@ struct Response {
 }
 
 impl Response {
-    fn html(status: u16, body: String) -> Self {
+    pub(crate) fn html(status: u16, body: String) -> Self {
         Self {
             status,
             content_type: "text/html; charset=utf-8",
@@ -727,7 +756,7 @@ impl Response {
         }
     }
 
-    fn redirect(location: &str) -> Self {
+    pub(crate) fn redirect(location: &str) -> Self {
         let mut r = Self::html(
             303,
             format!(
@@ -740,9 +769,13 @@ impl Response {
         r
     }
 
-    fn with_header(mut self, name: &str, value: String) -> Self {
+    pub(crate) fn with_header(mut self, name: &str, value: String) -> Self {
         self.headers.push((name.into(), value));
         self
+    }
+
+    pub(crate) fn status(&self) -> u16 {
+        self.status
     }
 }
 
@@ -1000,6 +1033,23 @@ fn forbidden_page(dash: &DashboardState, theme: &str, csrf: &str) -> Response {
 }
 
 async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Request) -> Response {
+    // Customer portal (lab.5): a separate surface with its own
+    // cookie/session/store table. It runs before — and never
+    // reads — the admin session, so portal and admin rights
+    // cannot bleed into each other. Disabled = plain 404, the
+    // same as any unknown path.
+    if req.path == "/portal" || req.path.starts_with("/portal/") {
+        if dash.portal_enabled {
+            return crate::portal::handle_portal(state, dash, req).await;
+        }
+        return Response::html(
+            404,
+            simple_page(
+                "Không tìm thấy trang",
+                "Đường dẫn này không tồn tại trên broker này.",
+            ),
+        );
+    }
     let session_id = req.cookie("tunnello_admin");
     let session = session_id.as_deref().and_then(|id| dash.session_actor(id));
     // Re-validate database users on every request: a demotion or
@@ -2485,7 +2535,7 @@ pub(crate) fn esc(raw: &str) -> String {
     out
 }
 
-fn fmt_bytes(n: u64) -> String {
+pub(crate) fn fmt_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = n as f64;
     let mut unit = 0;
@@ -2501,7 +2551,7 @@ fn fmt_bytes(n: u64) -> String {
 }
 
 /// Unix seconds -> "YYYY-MM-DD HH:MM UTC" (civil-from-days algorithm).
-fn fmt_time(unix: i64) -> String {
+pub(crate) fn fmt_time(unix: i64) -> String {
     if unix <= 0 {
         return "—".to_string();
     }
@@ -2521,7 +2571,7 @@ fn fmt_time(unix: i64) -> String {
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02} UTC")
 }
 
-fn fmt_opt_bytes(v: Option<u64>) -> String {
+pub(crate) fn fmt_opt_bytes(v: Option<u64>) -> String {
     v.map(fmt_bytes).unwrap_or_else(|| "Không giới hạn".into())
 }
 
@@ -2682,7 +2732,7 @@ h1{font-size:24px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 "#;
 
-fn page_shell(title: &str, theme: &str, body: &str) -> String {
+pub(crate) fn page_shell(title: &str, theme: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=\"vi\" data-theme=\"{theme}\"><head>\
          <meta charset=\"utf-8\">\
@@ -2764,7 +2814,7 @@ fn layout(
     page_shell(title, theme, &body)
 }
 
-fn page_head(title: &str, subtitle: &str, primary: &str) -> String {
+pub(crate) fn page_head(title: &str, subtitle: &str, primary: &str) -> String {
     format!(
         "<div class=\"page-head\"><div><h1>{}</h1><p>{}</p></div>{primary}</div>",
         esc(title),

@@ -146,7 +146,7 @@ check1() {
     for required in scripts/doctor.sh scripts/ci-arm64.sh docs/dashboard.md \
                     docs/token-quota.md docs/observability.md \
                     docs/custom-domain.md docs/quic-benchmark.md docs/abuse.md \
-                    docs/arm64.md docs/resource-budget.md \
+                    docs/arm64.md docs/resource-budget.md docs/portal.md \
                     docs/getting-started.md docs/getting-started.en.md \
                     docs/faq.md docs/faq.en.md \
                     docs/security-plain.md docs/security-plain.en.md; do

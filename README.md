@@ -18,9 +18,9 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.4`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 398 test workspace đạt 3 lần chạy QC
-> độc lập liên tiếp (lab.4), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest nhanh
+> **Trạng thái: lab/preview `v0.1.0-lab.5`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 439 test workspace đạt 3 lần chạy QC
+> độc lập liên tiếp (lab.5), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest nhanh
 > parser/auth đợt lab, đóng gói 13/13, SBOM kèm bản lab, quét OSV
 > 177 package ngoài 0 advisory tại thời điểm đóng gói. Nhưng gói
 > **chưa ký số** (`signed=0`), ACME mới cấp wildcard qua Pebble lab
@@ -46,9 +46,16 @@ router, không cần IP tĩnh phía client.
   ~2,6–3,8s timing nhanh, ~9–10s mặc định; chưa hai máy thật) —
   [docs/ha.md](docs/ha.md).
 - **Chống lạm dụng hosted**, **tên miền riêng** (HTTP thường, ACME
-  mock/lab — chưa TLS SNI), **observability + doctor** —
+  mock/lab — chưa TLS SNI; lab.5 thêm DNSSEC stub-resolver
+  authenticated/insecure/bogus fail-closed + re-verify tự động
+  24h/ân hạn 72h/đóng băng định tuyến), **observability + doctor** —
   [docs/abuse.md](docs/abuse.md), [docs/custom-domain.md](docs/custom-domain.md),
   [docs/observability.md](docs/observability.md).
+- **Cổng khách hàng tự phục vụ staging** (lab.5, mặc định tắt,
+  `--portal`): khách tự đăng ký/đăng nhập, token/quota/tên miền/báo
+  cáo lạm dụng của riêng mình, tách quyền admin tuyệt đối, chống
+  enumeration/IDOR/CSRF; chưa thu tiền/xác minh email/đặt lại mật
+  khẩu — [docs/portal.md](docs/portal.md).
 - Client đích local cố định — broker không ép nối host/port tuỳ ý.
   ACME DNS-01 tách quyền, broker không thấy DNS token
   ([docs/acme.md](docs/acme.md)). QUIC đã đo prototype, kể cả đo lại
@@ -94,8 +101,9 @@ nhà cung cấp VPS của bạn. **Không** mã hoá đầu-cuối, **không**
 
 Phát hành chính thức + ký số; ACME thật + TLS SNI tên miền riêng;
 dashboard TLS thật + nghiệm thu UI thiết bị thật; HA hai máy thật +
-WSS Internet; IdP thật; billing/cổng tự phục vụ; nhãn hiệu + pháp
-lý/kế toán; website/CMS cập nhật theo bản này.
+WSS Internet; IdP thật; billing + mở cổng khách cho khách thật
+(email/mật khẩu/MFA/pháp lý); DNSSEC xác thực cục bộ/DoH/DoT;
+nhãn hiệu + pháp lý/kế toán; website/CMS cập nhật theo bản này.
 
 ## Logo và giấy phép
 

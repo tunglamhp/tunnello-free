@@ -4,7 +4,7 @@
 [Security, plainly](security-plain.en.md)
 
 > **Read this first, 30 seconds:** Tunnello is currently a
-> **lab/preview build, `v0.1.0-lab.4` — not officially released, and
+> **lab/preview build, `v0.1.0-lab.5` — not officially released, and
 > packages are unsigned (`signed=0`)**. ACME certificates have only
 > been issued through a local Pebble lab (not publicly trusted); no
 > real certificate has been issued and WSS over the real Internet has
@@ -56,11 +56,11 @@ Download the installer + checksums from the lab release and **verify
 the checksum before running anything** — no blind `curl | bash`:
 
 ```bash
-# From https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.4
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.4/install.sh
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.4/SHA256SUMS
+# From https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.5
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.5/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.5/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh must be OK
-bash install.sh --version 0.1.0-lab.4 --repo tunglamhp/tunnello-free
+bash install.sh --version 0.1.0-lab.5 --repo tunglamhp/tunnello-free
 ```
 
 The installer verifies the tarball's SHA-256 **before extracting**; a

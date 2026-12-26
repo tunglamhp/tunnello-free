@@ -1,6 +1,6 @@
 # Cài đặt Tunnello (một lệnh, verify checksum trước)
 
-> **Trạng thái: lab/preview `v0.1.0-lab.4`, chưa phát hành chính thức.**
+> **Trạng thái: lab/preview `v0.1.0-lab.5`, chưa phát hành chính thức.**
 > Tài liệu này mô tả cơ chế đóng gói/cài đặt đã test staging trong sandbox
 > (xem mục "Bằng chứng"). Đã có GitHub prerelease lab (gói chưa ký số
 > `signed=0`), chưa ký số production, chưa cài systemd thật trên máy sạch. Những phần chưa chứng minh ghi rõ ở cuối — không suy diễn
@@ -76,7 +76,7 @@ bash scripts/package.sh --include-echo  # gói test/playbook (có tunnello-echo)
 
 ## Cài đặt
 
-### Từ GitHub release (bản lab `v0.1.0-lab.4` đã có; bản chính thức chưa)
+### Từ GitHub release (bản lab `v0.1.0-lab.5` đã có; bản chính thức chưa)
 
 ```bash
 # Tải installer + checksum, verify installer trước khi chạy:
@@ -299,7 +299,7 @@ Chưa chứng minh / BLOCK:
    sandbox trong test + `systemd-analyze verify` tư vấn. Chưa chứng minh
    enable/start/restart, `LoadCredential`, capability bind 443, hay
    `StateDirectory` trên hệ thống đích.
-3. **Mới có GitHub prerelease lab `v0.1.0-lab.4`** (`signed=0`,
+3. **Mới có GitHub prerelease lab `v0.1.0-lab.5`** (`signed=0`,
    tarball/hash ở trang release): chưa có bản phát hành chính thức/ký
    số; cài từ release lab trên VPS/Internet thật chưa được kiểm chứng
    đầu-cuối.

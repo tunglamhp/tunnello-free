@@ -24,7 +24,9 @@ tunnel HTTP của **đúng token sở hữu**.
    Broker tra DNS qua resolver trừu tượng hoá; khớp đúng thì tên miền
    thành `verified` và bắt đầu định tuyến, sai/thiếu thì `failed`
    kèm mã lỗi chung (`dns_mismatch`, `dns_not_found`, `dns_timeout`,
-   `dns_error`).
+   `dns_error`, `dnssec_bogus`). Mỗi lần kiểm tra ghi trạng thái
+   DNSSEC của câu trả lời (`authenticated`/`insecure`/`bogus`, xem
+   mục DNSSEC) và hẹn lần kiểm chứng lại tự động kế tiếp.
 4. Khách trỏ tên miền về broker (A/AAAA/CNAME theo hướng dẫn vận
    hành của đợt triển khai). Lưu lượng HTTP với `Host` đúng tên miền
    đã xác minh được chuyển tới phiên tunnel HTTP đang sống của token
@@ -35,14 +37,82 @@ tunnel HTTP của **đúng token sở hữu**.
    token cũng đóng mọi tên miền của token đó trong cùng một lần ghi.
 
 Giữ bản ghi xác minh trên DNS: bấm **Kiểm tra lại** mà bản ghi đã bị
-gỡ thì tên miền bị hạ xuống `failed` và đóng định tuyến. Đây là chủ
-đích — tên miền đã chuyển chủ mà mất bằng chứng sở hữu thì không còn
-được định tuyến.
+gỡ thì tên miền bị hạ xuống `failed` và đóng định tuyến ngay (kiểm
+tra tay là quyết định của người vận hành, không có ân hạn). Đây là
+chủ đích — tên miền đã chuyển chủ mà mất bằng chứng sở hữu thì không
+còn được định tuyến.
+
+## DNSSEC (khi resolver hỗ trợ)
+
+Resolver hệ thống là stub resolver UDP tự viết: kiểm tra transaction
+id, câu hỏi, con trỏ nén, và gửi EDNS0 **DO=1, CD=0** để yêu cầu
+resolver đệ quy xác thực DNSSEC.
+
+- **AD=1** → `authenticated`: resolver đã xác thực chuỗi tin cậy.
+- **Thành công nhưng AD=0** → `insecure`: zone chưa ký DNSSEC, hoặc
+  resolver không xác thực — từ phía broker không phân biệt được hai
+  trường hợp này, nên không bao giờ ghi là authenticated. Bằng
+  chứng vẫn được tính (đa số zone khách chưa ký), trạng thái được
+  ghi lại để người vận hành/khách nhìn thấy.
+- **SERVFAIL** mơ hồ (xác thực hỏng hay server hỏng) nên broker hỏi
+  lại một lần với **CD=1** (tắt kiểm tra): CD=1 thành công thì xác
+  thực là nguyên nhân → `bogus`, **fail-closed** — câu trả lời CD=1
+  bị bỏ đi, không bao giờ tính là bằng chứng; CD=1 cũng hỏng thì là
+  lỗi server chung (`dns_error`). Bogus áp dụng cả cho xác minh sở
+  hữu lẫn ACME DNS-01 mô phỏng.
+- Chuỗi CNAME khi tra TXT lấy trạng thái yếu nhất của các bước nhảy.
+
+Giới hạn trung thực: đây là mô hình stub resolver — broker tin
+resolver đệ quy được cấu hình và đường mạng tới nó. Kẻ tấn công trên
+đường mạng vẫn có thể giả AD bit; chưa có xác thực chuỗi tin cậy cục
+bộ, chưa DoH/DoT, chưa fallback TCP khi câu trả lời bị cắt (TC là
+lỗi, không đọc một phần). Xem BLOCK ở cuối.
+
+## Kiểm chứng lại tự động (re-verify)
+
+Tên miền `verified` được kiểm chứng lại tự động, không cần người
+vận hành bấm:
+
+- **Lịch**: sau mỗi lần chứng minh thành công, hẹn kiểm tra lại sau
+  **24 giờ ± jitter 10%** (jitter suy ra xác định từ tên miền nên
+  các tên miền không dồn vào cùng một giây, lịch tái lập được).
+  Broker đang chạy quét mỗi 60 giây (`--domain-reverify-tick-secs`
+  chỉnh, `--no-domain-reverify` tắt kèm cảnh báo — tắt là mở lại lỗ
+  tên miền chuyển chủ vẫn định tuyến). `domain reverify-due` chạy
+  một lượt quét bằng tay (cron/người vận hành), in số đếm, không in
+  tên miền khách.
+- **Mất bằng chứng** (`dns_mismatch`/`dns_not_found`): bắt đầu **ân
+  hạn 72 giờ** — định tuyến vẫn mở, thử lại với backoff 1h→2h→4h→…
+  trần 12h (+jitter), audit `domain_reverify_grace` + cảnh báo log
+  (số đếm). Hết ân hạn mà bằng chứng chưa trở lại → **đóng băng
+  định tuyến** ở lượt quét đầu tiên sau khi hết ân hạn (chậm nhất
+  một khoảng backoff, ≤12 giờ + tick) (`routing_frozen_at`, audit
+  `domain_routing_frozen`): trạng thái vẫn `verified` nên token
+  khác vẫn không chiếm được, nhưng không lưu lượng nào định tuyến
+  nữa. Bằng chứng trở lại bất kỳ lúc nào (tự động hoặc bấm tay) thì
+  gỡ ân hạn/đóng băng và hẹn lịch mới.
+- **Bogus**: đóng băng định tuyến **ngay**, không ân hạn định tuyến
+  trên câu trả lời xác thực hỏng (audit `domain_reverify_bogus`).
+- **Lỗi tạm thời** (`dns_timeout`/`dns_error`): chỉ backoff thử lại,
+  không bắt đầu và không kéo dài ân hạn; nhưng ân hạn đã hết trong
+  lúc resolver không tới được thì vẫn đóng băng — không chứng minh
+  lại được trong thời hạn thì không định tuyến.
+- **Chống race**: lượt quét nhận tên miền bằng lease có hạn trong
+  một transaction `BEGIN IMMEDIATE` (broker ngang hàng/CLI thấy lease
+  còn sống thì bỏ qua; worker chết thì lease hết hạn và được thử
+  lại). Kết quả chỉ áp dụng khi `(domain, token, challenge, chủ
+  lease)` còn nguyên và chưa thu hồi — thu hồi/đăng ký lại/xác minh
+  tay trong lúc đang tra DNS khiến kết quả cũ thành vô hiệu, không
+  bao giờ hồi sinh định tuyến cho chủ cũ.
+- Cảnh báo hiện có: audit log + log broker (số đếm) + trạng thái
+  `grace_until`/`routing_frozen_at`/`dnssec_status` trong
+  `domain list`. Chưa có email/webhook tới khách — xem BLOCK.
 
 ## Chống chiếm tên miền
 
-- Tên miền đã `verified` (hoặc đang `pending`/`failed` chưa quá 7
-  ngày) của token khác **không đăng ký lại được**. Đăng ký chạy trong
+- Tên miền đã `verified` — kể cả đang ân hạn hay đã đóng băng định
+  tuyến vì mất bằng chứng — (hoặc đang `pending`/`failed` chưa quá
+  7 ngày) của token khác **không đăng ký lại được**. Đăng ký chạy trong
   một transaction `BEGIN IMMEDIATE` của SQLite nên hai tiến trình đua
   nhau (CLI và dashboard, hai broker cùng DB) chỉ có đúng một người
   thắng.
@@ -78,6 +148,9 @@ tunnello-broker domain verify --db <sqlite> --token <id> \
                               shop.example.com
 tunnello-broker domain list   --db <sqlite> [--token <id>] [--include-revoked] [--json]
 tunnello-broker domain remove --db <sqlite> --token <id> shop.example.com
+tunnello-broker domain reverify-due --db <sqlite> \
+                              [--base-domain <domain>] [--dns-server <ip:port>] \
+                              [--limit <n>] [--json]
 ```
 
 Truyền `--base-domain` giống hệt lệnh `serve` (mặc định `localhost`).
@@ -111,30 +184,38 @@ JSON cũ không có chỗ giữ trạng thái tên miền và giao diện nói r
 
 Sự kiện `domain_register`, `domain_verify_ok`, `domain_verify_fail`,
 `domain_revoke`, `domain_acme_begin`, `domain_acme_issued_mock`,
-`domain_acme_failed` được ghi vào audit log chỉ với method/trạng
-thái/loại thử thách. Tên miền, challenge và token không vào chi tiết
-audit (bộ lọc redact cũng chặn các khóa `domain=`, `challenge=`,
-`host=` nếu ai đó lỡ ghi).
+`domain_acme_failed`, `domain_reverify_ok`, `domain_reverify_grace`,
+`domain_reverify_bogus`, `domain_reverify_transient`,
+`domain_routing_frozen` được ghi vào audit log chỉ với
+method/trạng thái/DNSSEC/mã lỗi chung/loại thử thách. Tên miền,
+challenge và token không vào chi tiết audit (bộ lọc redact cũng chặn
+các khóa `domain=`, `challenge=`, `host=` nếu ai đó lỡ ghi); log
+broker của lượt quét tự động chỉ in số đếm.
 
 ## Chưa làm / BLOCK trước production
 
 1. **Chứng chỉ thật + TLS theo tên miền**: chưa có ACME thật, chưa
    chọn chứng chỉ theo SNI cho tên miền riêng, chưa gia hạn tự động.
    Tên miền riêng hiện chỉ chạy trên cổng HTTP thường của broker.
-2. **Resolver chưa có DNSSEC/DoH/DoT**: resolver UDP tự viết kiểm tra
-   transaction id, câu hỏi và con trỏ nén, nhưng một câu trả lời giả
-   mạo trên đường mạng vẫn có thể giả bằng chứng sở hữu. Cần resolver
-   xác thực (DNSSEC hoặc DoH tới nhà cung cấp tin cậy) trước khi mở
-   cho khách thật.
-3. **Chưa kiểm chứng lại định kỳ tự động**: chỉ kiểm tra lại khi
-   người vận hành bấm. Tên miền chuyển chủ mà không ai bấm kiểm tra
-   vẫn định tuyến tới token cũ.
+2. **DNSSEC mới ở mức stub resolver**: đã có DO/CD/AD + bogus
+   fail-closed khi resolver đệ quy hỗ trợ xác thực, nhưng broker
+   tin resolver đó và đường mạng tới nó — chưa xác thực chuỗi tin
+   cậy cục bộ, chưa DoH/DoT, chưa fallback TCP khi TC, chưa diễn
+   tập với resolver/zone DNSSEC thật ngoài đời (mới mock + fake DNS
+   server loopback). Zone chưa ký vẫn là `insecure` và vẫn được
+   tính bằng chứng như trước.
+3. **Cảnh báo re-verify chưa tới khách**: ân hạn/đóng băng/bogus mới
+   vào audit + log số đếm + `domain list`; chưa email/webhook, chưa
+   hiển thị trạng thái ân hạn/đóng băng/DNSSEC trên dashboard (màn
+   Tên miền chưa sửa trong đợt này), chưa diễn tập dài hạn trên
+   staging thật.
 4. **Chưa có cổng tự phục vụ cho khách**: đăng ký/xác minh hiện qua
    người vận hành (dashboard/CLI). API theo token đã có sẵn trong
    store để xây cổng khách sau này, nhưng chưa có xác thực khách,
    hạn mức theo gói, hay thanh toán.
 5. **Nhiều broker cùng DB**: định tuyến đọc cache nạp từ DB (poll
-   0,5 giây ở CLI serve); chưa có cơ chế đẩy thay đổi tức thì giữa
+   0,5 giây ở CLI serve), lease re-verify chống hai worker cùng
+   kiểm tra một tên miền; chưa có cơ chế đẩy thay đổi tức thì giữa
    các broker, và chưa diễn tập hai broker thật cùng một DB.
 6. Chưa pentest thật cho bề mặt tên miền (DNS rebinding phía khách,
    chiếm đoạt sau khi tên miền hết hạn đăng ký ở nhà đăng ký, v.v.).

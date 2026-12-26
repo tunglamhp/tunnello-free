@@ -17,6 +17,7 @@ mod bandwidth;
 pub mod dashboard;
 pub mod domain;
 pub mod ha;
+pub mod portal;
 pub mod quota;
 pub mod rbac;
 mod session;
@@ -55,12 +56,19 @@ pub use abuse::{
 pub use dashboard::{hash_admin_password, DashboardConfig, LoginPolicy};
 pub use domain::{
     acme_txt_record_name, check_acme_challenge, check_ownership, cname_target,
-    normalize_host_header, normalize_hostname, txt_record_name, txt_record_value,
-    validate_custom_domain, AcmeChallenge, AcmeChallengeType, AcmeHttpFetcher, CertStatus,
-    CustomDomain, DnsError, DnsResolver, DomainStatus, StaticResolver, SystemDnsResolver,
-    VerificationMethod, DOMAIN_REVOKE_FREEZE_SECS, MAX_DOMAINS_PER_TOKEN, PENDING_CLAIM_TTL_SECS,
+    normalize_host_header, normalize_hostname, reverify_delay_secs, txt_record_name,
+    txt_record_value, validate_custom_domain, AcmeChallenge, AcmeChallengeType, AcmeHttpFetcher,
+    CertStatus, CustomDomain, DnsError, DnsResolver, DnssecStatus, DomainStatus, OwnershipFailure,
+    StaticResolver, SystemDnsResolver, VerificationMethod, DOMAIN_REVOKE_FREEZE_SECS,
+    MAX_DOMAINS_PER_TOKEN, PENDING_CLAIM_TTL_SECS, REVERIFY_BATCH, REVERIFY_GRACE_SECS,
+    REVERIFY_INTERVAL_SECS, REVERIFY_LEASE_SECS,
 };
 pub use ha::{restore_snapshot, BrokerHeartbeat, HaConfig, LeaseRefusal, RestoreReport, SlugLease};
+pub use portal::{
+    PORTAL_ABUSE_MAX_PER_DAY, PORTAL_ACCOUNT_MAX_SESSIONS, PORTAL_ACCOUNT_MONTHLY_BYTES,
+    PORTAL_DOMAIN_VERIFY_MAX_PER_HOUR, PORTAL_MAX_ACTIVE_TOKENS, PORTAL_MAX_SESSIONS_PER_CUSTOMER,
+    PORTAL_REGISTER_MAX_PER_HOUR, PORTAL_ROUTES, PORTAL_TOKEN_MAX_SESSIONS,
+};
 pub use quota::{
     presented_hash_prefix, utc_period, AuthGuard, AuthPolicy, ChargeOutcome, Direction,
     QuotaRefusal, QuotaRegistry, TokenQuotaSnapshot, TokenRuntime, MAX_AUTH_GUARD_ENTRIES,
@@ -70,8 +78,8 @@ use session::{run_session, InboundEvent, Outbound, SessionHandle, StreamConn, OU
 pub use sso::{enroll_totp, pkce_challenge, totp_code, OidcConfig, SsoError, TotpConfig};
 pub use store::{
     redact_audit_detail, validate_token_record, AuditEntry, DashboardUser, ImportReport, NewToken,
-    QuotaUpdate, TokenStore, Usage, DEFAULT_AUDIT_RETENTION_DAYS, MAX_AUDIT_RETENTION_DAYS,
-    SCHEMA_VERSION,
+    PortalCustomer, QuotaUpdate, ReverifyReport, TokenStore, Usage, DEFAULT_AUDIT_RETENTION_DAYS,
+    MAX_AUDIT_RETENTION_DAYS, SCHEMA_VERSION,
 };
 pub use tunnello_obs::{HealthBody, MetricsSnapshot};
 use tunnello_proto::{
@@ -297,6 +305,17 @@ pub struct BrokerConfig {
     /// default) makes mock HTTP-01 completion fail honestly — this
     /// build never fetches a real customer domain for ACME.
     pub acme_http_fetcher: Option<Arc<dyn AcmeHttpFetcher>>,
+    /// Automatic custom-domain re-verification (lab.5): a background
+    /// sweep re-checks verified domains on their schedule, starts
+    /// grace on proof loss, freezes routing after grace (bogus
+    /// immediately). On by default when a store is configured;
+    /// disabling it is an explicit operator choice that re-opens
+    /// the transferred-domain-keeps-routing hole.
+    pub domain_reverify_enabled: bool,
+    /// How often the sweep looks for due domains. The per-domain
+    /// schedule (interval/backoff/jitter) lives in the store; this
+    /// is only the wake-up granularity.
+    pub domain_reverify_tick: Duration,
     /// Hosted anti-abuse rate limits (Wave 5). Defaults are
     /// generous for shared-NAT clients; every limiter map is
     /// hard-capped regardless of configuration.
@@ -364,6 +383,8 @@ impl Default for BrokerConfig {
             audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
             dns_resolver: None,
             acme_http_fetcher: None,
+            domain_reverify_enabled: true,
+            domain_reverify_tick: Duration::from_secs(60),
             abuse_policy: AbusePolicy::default(),
             extra_blocked_slugs: Vec::new(),
             allowed_slugs: Vec::new(),
@@ -993,6 +1014,13 @@ pub(crate) struct BrokerState {
     acme_http01: RwLock<HashMap<String, (String, String, i64)>>,
     dns_resolver: Option<Arc<dyn DnsResolver>>,
     acme_http_fetcher: Option<Arc<dyn AcmeHttpFetcher>>,
+    domain_reverify_enabled: bool,
+    domain_reverify_tick: Duration,
+    /// One background sweep at a time: a hanging resolver must not
+    /// pile up blocking sweep tasks tick after tick (the store
+    /// lease already stops double-checking a domain; this stops
+    /// unbounded task accumulation).
+    domain_reverify_running: AtomicBool,
     // -- Wave 5 anti-abuse: bounded limiters + anomaly counters --
     abuse_policy: AbusePolicy,
     extra_blocked_slugs: Vec<String>,
@@ -1697,6 +1725,25 @@ impl BrokerState {
         Ok(row)
     }
 
+    /// One automatic re-verification sweep at `now`, then refresh
+    /// the routing cache so a freeze/recovery takes effect
+    /// immediately on this broker (peer brokers pick it up on
+    /// their poll). Blocking resolver calls — keep off async
+    /// workers. The lease worker id is this broker's HA identity,
+    /// unique per process, so peer sweeps skip claimed domains.
+    pub(crate) fn reverify_due_domains_at(&self, now: i64) -> Result<ReverifyReport, BrokerError> {
+        let resolver = self.resolver()?;
+        let report = self.require_store()?.reverify_due_domains_at(
+            now,
+            &self.base_domain,
+            resolver.as_ref(),
+            &self.broker_id,
+            REVERIFY_BATCH,
+        )?;
+        let _ = self.refresh_custom_domains();
+        Ok(report)
+    }
+
     pub(crate) fn revoke_domain(&self, token_id: &str, domain: &str) -> Result<bool, BrokerError> {
         let done = self.require_store()?.revoke_domain(token_id, domain)?;
         if done {
@@ -1902,6 +1949,19 @@ impl BrokerHandle {
     /// call — keep it off async workers).
     pub fn verify_domain(&self, token_id: &str, domain: &str) -> Result<CustomDomain, BrokerError> {
         self.state.verify_domain(token_id, domain)
+    }
+
+    /// Run one automatic re-verification sweep now (the background
+    /// task does this on `domain_reverify_tick`; this is for
+    /// operator/test triggering). Blocking — keep off async
+    /// workers. Returns counts only, no customer identity.
+    pub fn reverify_due_domains(&self) -> Result<ReverifyReport, BrokerError> {
+        self.state.reverify_due_domains_at(now_unix_secs())
+    }
+
+    /// Same sweep with an explicit clock (tests, operator replay).
+    pub fn reverify_due_domains_at(&self, now: i64) -> Result<ReverifyReport, BrokerError> {
+        self.state.reverify_due_domains_at(now)
     }
 
     /// Revoke a custom domain: routing closes immediately.
@@ -2135,6 +2195,11 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
             )));
         }
     }
+    if config.domain_reverify_enabled && config.domain_reverify_tick < Duration::from_secs(1) {
+        return Err(BrokerError::Config(
+            "domain_reverify_tick must be at least 1s when re-verification is enabled".to_string(),
+        ));
+    }
     if !(1..=MAX_AUDIT_RETENTION_DAYS).contains(&config.audit_retention_days) {
         return Err(BrokerError::Config(format!(
             "audit_retention_days must be within 1..={MAX_AUDIT_RETENTION_DAYS}, got {}",
@@ -2361,6 +2426,9 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         acme_http01: RwLock::new(HashMap::new()),
         dns_resolver: config.dns_resolver.clone(),
         acme_http_fetcher: config.acme_http_fetcher.clone(),
+        domain_reverify_enabled: config.domain_reverify_enabled,
+        domain_reverify_tick: config.domain_reverify_tick,
+        domain_reverify_running: AtomicBool::new(false),
         abuse_policy: config.abuse_policy,
         extra_blocked_slugs: config.extra_blocked_slugs.clone(),
         allowed_slugs: config.allowed_slugs.clone(),
@@ -2428,6 +2496,72 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
                                 eprintln!("tunnello-broker: WARNING cannot prune audit log: {e}");
                             }
                         }
+                    }
+                }
+            }
+        }));
+    }
+    if config.store.is_some() && state.domain_reverify_enabled {
+        // Lab.5 automatic custom-domain re-verification: wake on
+        // the tick, sweep due domains on a blocking thread (sync
+        // DNS), refresh routing so grace/freeze/recovery applies
+        // here at once. Alerts are counts only in the log; the
+        // audit log carries the per-domain transitions without
+        // domain/challenge identity. A failed sweep keeps the
+        // previous routing set and retries next tick — it never
+        // freezes or un-freezes anything on error.
+        let state_rv = state.clone();
+        let mut shutdown = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(state_rv.domain_reverify_tick) => {}
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+                if state_rv
+                    .domain_reverify_running
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    continue;
+                }
+                let state_sweep = state_rv.clone();
+                let sweep = tokio::task::spawn_blocking(move || {
+                    state_sweep.reverify_due_domains_at(now_unix_secs())
+                })
+                .await;
+                state_rv
+                    .domain_reverify_running
+                    .store(false, Ordering::SeqCst);
+                match sweep {
+                    Ok(Ok(report)) if report.alerts() > 0 => {
+                        eprintln!(
+                            "tunnello-broker: WARNING custom-domain re-verification \
+                             alerts: {} grace started, {} routing frozen, {} bogus \
+                             (checked {}, ok {}, transient {})",
+                            report.grace_started,
+                            report.frozen,
+                            report.bogus,
+                            report.checked,
+                            report.ok,
+                            report.transient
+                        );
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "tunnello-broker: WARNING custom-domain re-verification \
+                             sweep failed, keeping previous routing: {e}"
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "tunnello-broker: WARNING custom-domain re-verification \
+                             task failed: {e}"
+                        );
                     }
                 }
             }

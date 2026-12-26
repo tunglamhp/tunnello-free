@@ -742,7 +742,10 @@ fn v3_database_migrates_to_v4_with_backup() {
         .unwrap();
     }
     let store = TokenStore::open(&db).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        tunnello_broker::SCHEMA_VERSION
+    );
     assert_eq!(
         store.list_tokens(false).unwrap().len(),
         1,
