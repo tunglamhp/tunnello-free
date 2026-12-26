@@ -1,0 +1,28 @@
+[package]
+name = "tunnello-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Tunnello client: outbound WSS tunnel to a fixed local target (Wave 1)"
+
+[dependencies]
+tunnello-proto.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tunnello-proto.workspace = true
+tunnello-echo = { path = "../tunnello-echo" }
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true

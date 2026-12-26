@@ -1,0 +1,1467 @@
+//! Wave 4 Track B integration tests: customer custom domains.
+//! Ownership proof (TXT/CNAME via mock resolver — no real domain is
+//! ever queried), anti-takeover/race/scope, Host-header spoofing,
+//! mock ACME HTTP-01/DNS-01, dashboard + CLI management, audit
+//! redaction and the v2→v3 schema migration. DEMO data only.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::http::Request;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+use tunnello_broker::{
+    hash_admin_password, start_broker, txt_record_name, txt_record_value, AcmeChallengeType,
+    AcmeHttpFetcher, BrokerConfig, BrokerHandle, CertStatus, DashboardConfig, DomainStatus,
+    NewToken, StaticResolver, TokenRecord, TokenStore, TunnelKind, VerificationMethod,
+};
+use tunnello_proto::{Frame, Hello, HelloAck, Opcode, PingPong, Token, TunnelRequest};
+
+const BASE: &str = "tunnels.example.net";
+const ADMIN_PASSWORD: &str = "demo-admin-password-123";
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Client {
+    write: futures_util::stream::SplitSink<Ws, Message>,
+    read: futures_util::stream::SplitStream<Ws>,
+}
+
+impl Client {
+    async fn send(&mut self, frame: Frame) {
+        self.write
+            .send(Message::Binary(frame.encode().unwrap().into()))
+            .await
+            .expect("send frame");
+    }
+
+    async fn recv(&mut self) -> Option<Frame> {
+        loop {
+            let msg = timeout(Duration::from_secs(10), self.read.next())
+                .await
+                .expect("recv timed out")?;
+            match msg {
+                Ok(Message::Binary(data)) => {
+                    let frame = Frame::decode_exact(&data).expect("valid frame");
+                    if frame.opcode == Opcode::Ping {
+                        let ping: PingPong = frame.parse_json().unwrap();
+                        self.send(
+                            Frame::json(
+                                Opcode::Pong,
+                                0,
+                                &PingPong {
+                                    nonce: ping.nonce,
+                                    ts_ms: ping.ts_ms,
+                                },
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                        continue;
+                    }
+                    return Some(frame);
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = self.write.send(Message::Pong(payload)).await;
+                }
+                Ok(Message::Close(_)) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    async fn hello_http(&mut self) -> HelloAck {
+        self.send(
+            Frame::json(
+                Opcode::Hello,
+                0,
+                &Hello {
+                    versions: vec![2],
+                    capabilities: vec!["http".to_string()],
+                    client_name: "custom-domain-test/0.1.0".to_string(),
+                    tunnels: vec![TunnelRequest {
+                        kind: TunnelKind::Http,
+                        name: None,
+                    }],
+                },
+            )
+            .unwrap(),
+        )
+        .await;
+        let frame = self.recv().await.expect("HelloAck");
+        assert_eq!(frame.opcode, Opcode::HelloAck);
+        frame.parse_json().unwrap()
+    }
+
+    /// Serve one routed HTTP request with a marker body; returns the
+    /// request head the broker forwarded.
+    async fn serve_one(&mut self, marker: &str) -> String {
+        let open = self.recv().await.expect("Open frame");
+        assert_eq!(open.opcode, Opcode::Open);
+        let stream_id = open.stream_id;
+        self.send(
+            Frame::json(
+                Opcode::OpenAck,
+                stream_id,
+                &tunnello_proto::OpenAck {
+                    ok: true,
+                    error: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await;
+        let data = self.recv().await.expect("request head Data");
+        assert_eq!(data.opcode, Opcode::Data);
+        let head = String::from_utf8_lossy(&data.payload).into_owned();
+        self.send(
+            Frame::data(
+                stream_id,
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    marker.len(),
+                    marker
+                )
+                .into_bytes(),
+            )
+            .unwrap(),
+        )
+        .await;
+        self.send(Frame::new(Opcode::HalfClose, stream_id, Vec::new()).unwrap())
+            .await;
+        head
+    }
+}
+
+async fn connect_client(addr: SocketAddr, token: &Token) -> Client {
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("ws://{addr}/"))
+        .header("Host", addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", generate_key())
+        .header("Authorization", format!("Bearer {}", token.as_str()))
+        .body(())
+        .unwrap();
+    let (ws, _) = connect_async(request).await.expect("ws connect");
+    let (write, read) = ws.split();
+    Client { write, read }
+}
+
+struct Fixture {
+    broker: BrokerHandle,
+    store: TokenStore,
+    resolver: Arc<StaticResolver>,
+    token_a: TokenRecord,
+    raw_a: Token,
+    token_b: TokenRecord,
+    raw_b: Token,
+}
+
+async fn start() -> Fixture {
+    start_with(|_| {}).await
+}
+
+async fn start_with(tune: impl FnOnce(&mut BrokerConfig)) -> Fixture {
+    let store = TokenStore::open_in_memory().expect("store");
+    let (token_a, raw_a) = store
+        .create_token(NewToken {
+            tenant: Some("DEMO khách A".into()),
+            slug: Some("shop-a".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .expect("token A");
+    let (token_b, raw_b) = store
+        .create_token(NewToken {
+            tenant: Some("DEMO khách B".into()),
+            slug: Some("shop-b".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .expect("token B");
+    let resolver = Arc::new(StaticResolver::new());
+    let mut config = BrokerConfig {
+        tokens: vec![token_a.clone(), token_b.clone()],
+        store: Some(store.clone()),
+        base_domain: BASE.to_string(),
+        dns_resolver: Some(resolver.clone()),
+        ..BrokerConfig::default()
+    };
+    tune(&mut config);
+    let broker = start_broker(config).await.expect("broker starts");
+    Fixture {
+        broker,
+        store,
+        resolver,
+        token_a,
+        raw_a,
+        token_b,
+        raw_b,
+    }
+}
+
+/// Register + publish TXT proof + verify through the broker handle.
+fn verified_domain(fx: &Fixture, token_id: &str, domain: &str) {
+    let row = fx
+        .broker
+        .register_domain(token_id, domain, VerificationMethod::Txt)
+        .expect("register");
+    fx.resolver.set_txt(
+        &txt_record_name(domain),
+        vec![txt_record_value(&row.challenge)],
+    );
+    let row = fx.broker.verify_domain(token_id, domain).expect("verify");
+    assert_eq!(row.status, DomainStatus::Verified);
+}
+
+/// One raw visitor request; returns the full response text. Only for
+/// requests that must NOT reach a tunnel client (404/400/challenge).
+async fn visitor(addr: SocketAddr, raw: &str) -> String {
+    let mut sock = TcpStream::connect(addr).await.expect("connect http");
+    sock.write_all(raw.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(5), sock.read_to_end(&mut response))
+        .await
+        .expect("visitor read timeout")
+        .unwrap();
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+fn get(host: &str) -> String {
+    format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+}
+
+/// Visitor request expected to route to `client`, which answers with
+/// `marker`. Returns (response, forwarded head).
+async fn routed(fx: &Fixture, client: &mut Client, raw: String, marker: &str) -> (String, String) {
+    let addr = fx.broker.http_addr();
+    let visitor_task = tokio::spawn(async move { visitor(addr, &raw).await });
+    let head = client.serve_one(marker).await;
+    let response = visitor_task.await.unwrap();
+    (response, head)
+}
+
+// ---------------------------------------------------------------------------
+// Registration / verification / routing
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn txt_verified_domain_routes_to_owning_session_only() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    let mut client_a = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client_a.hello_http().await;
+    let mut client_b = connect_client(fx.broker.ws_addr(), &fx.raw_b).await;
+    client_b.hello_http().await;
+
+    let (response, head) = routed(&fx, &mut client_a, get("shop.example.com"), "from-a").await;
+    assert!(response.contains("200 OK"), "{response}");
+    assert!(response.ends_with("from-a"), "{response}");
+    assert!(
+        head.contains("X-Forwarded-Host: shop.example.com"),
+        "{head}"
+    );
+    // Slug routing still works alongside the custom domain.
+    let (response, _) = routed(&fx, &mut client_b, get(&format!("shop-b.{BASE}")), "from-b").await;
+    assert!(response.ends_with("from-b"), "{response}");
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cname_verified_domain_routes() {
+    let fx = start().await;
+    let row = fx
+        .broker
+        .register_domain(
+            &fx.token_a.id,
+            "blog.example.com",
+            VerificationMethod::Cname,
+        )
+        .unwrap();
+    fx.resolver.set_cname(
+        &txt_record_name("blog.example.com"),
+        vec![format!("{}.verify.{}", row.challenge, BASE)],
+    );
+    let row = fx
+        .broker
+        .verify_domain(&fx.token_a.id, "blog.example.com")
+        .unwrap();
+    assert_eq!(row.status, DomainStatus::Verified);
+    let mut client = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client.hello_http().await;
+    let (response, _) = routed(&fx, &mut client, get("blog.example.com"), "blog-a").await;
+    assert!(response.ends_with("blog-a"), "{response}");
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_failed_and_unknown_domains_get_generic_404() {
+    let fx = start().await;
+    let mut client = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client.hello_http().await;
+    // Pending: registered, no DNS proof yet.
+    fx.broker
+        .register_domain(
+            &fx.token_a.id,
+            "pending.example.com",
+            VerificationMethod::Txt,
+        )
+        .unwrap();
+    // Failed: proof present but wrong.
+    fx.broker
+        .register_domain(
+            &fx.token_a.id,
+            "failed.example.com",
+            VerificationMethod::Txt,
+        )
+        .unwrap();
+    fx.resolver.set_txt(
+        &txt_record_name("failed.example.com"),
+        vec!["tunnello-verify=deadbeef".into()],
+    );
+    let row = fx
+        .broker
+        .verify_domain(&fx.token_a.id, "failed.example.com")
+        .unwrap();
+    assert_eq!(row.status, DomainStatus::Failed);
+    assert_eq!(row.last_error.as_deref(), Some("dns_mismatch"));
+
+    for host in [
+        "pending.example.com",
+        "failed.example.com",
+        "unknown.example.com",
+        "sub.pending.example.com",
+    ] {
+        let response = visitor(fx.broker.http_addr(), &get(host)).await;
+        assert!(response.contains("404"), "{host}: {response}");
+        assert!(
+            response.contains("no tunnel for this host"),
+            "{host}: {response}"
+        );
+    }
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_domain_without_owner_session_is_404() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    // Only B is connected: A's domain must not route to B.
+    let mut client_b = connect_client(fx.broker.ws_addr(), &fx.raw_b).await;
+    client_b.hello_http().await;
+    let response = visitor(fx.broker.http_addr(), &get("shop.example.com")).await;
+    assert!(response.contains("404"), "{response}");
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subdomain_of_verified_domain_does_not_inherit_routing() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "example.com");
+    let mut client = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client.hello_http().await;
+    let response = visitor(fx.broker.http_addr(), &get("www.example.com")).await;
+    assert!(response.contains("404"), "{response}");
+    let (response, _) = routed(&fx, &mut client, get("example.com"), "apex").await;
+    assert!(response.ends_with("apex"), "{response}");
+    fx.broker.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Anti-takeover / race / scope
+// ---------------------------------------------------------------------------
+
+#[test]
+fn verified_domain_cannot_be_registered_by_another_token() {
+    let store = TokenStore::open_in_memory().unwrap();
+    let (a, _) = store.create_token(NewToken::default()).unwrap();
+    let (b, _) = store.create_token(NewToken::default()).unwrap();
+    let resolver = StaticResolver::new();
+    let row = store
+        .register_domain(&a.id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    store
+        .verify_domain(&a.id, "shop.example.com", BASE, &resolver)
+        .unwrap();
+    let err = store
+        .register_domain(&b.id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .expect_err("takeover must be refused");
+    assert!(err.to_string().contains("another token"), "{err}");
+    // Even the owner cannot double-register while it stands.
+    assert!(store
+        .register_domain(&a.id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .is_err());
+}
+
+#[test]
+fn concurrent_registration_exactly_one_wins() {
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-domain-race-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (a, _) = store.create_token(NewToken::default()).unwrap();
+    let (b, _) = store.create_token(NewToken::default()).unwrap();
+    drop(store);
+
+    // Two separate store handles (two connections, like CLI vs
+    // dashboard processes) racing the same domain.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for token_id in [a.id.clone(), b.id.clone()] {
+        let db = db.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let store = TokenStore::open(&db).unwrap();
+            barrier.wait();
+            store
+                .register_domain(&token_id, "race.example.com", VerificationMethod::Txt, BASE)
+                .is_ok()
+        }));
+    }
+    let wins: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(wins.iter().filter(|w| **w).count(), 1, "exactly one winner");
+    let store = TokenStore::open(&db).unwrap();
+    assert_eq!(store.list_domains(None, false).unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_pending_claim_can_be_taken_over_but_verified_cannot() {
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-domain-stale-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (a, _) = store.create_token(NewToken::default()).unwrap();
+    let (b, _) = store.create_token(NewToken::default()).unwrap();
+    store
+        .register_domain(&a.id, "squat.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    // Fresh pending claim blocks B.
+    assert!(store
+        .register_domain(&b.id, "squat.example.com", VerificationMethod::Txt, BASE)
+        .is_err());
+    // Age the claim past the pending TTL directly in the DB.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE custom_domains SET updated_at = updated_at - ?1",
+            rusqlite::params![tunnello_broker::PENDING_CLAIM_TTL_SECS + 60],
+        )
+        .unwrap();
+    }
+    let row = store
+        .register_domain(&b.id, "squat.example.com", VerificationMethod::Txt, BASE)
+        .expect("stale pending claim is claimable");
+    assert_eq!(row.token_id, b.id);
+    assert_eq!(row.status, DomainStatus::Pending);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scope_rules_token_must_exist_be_active_and_hold_http() {
+    let store = TokenStore::open_in_memory().unwrap();
+    let (tcp_only, _) = store
+        .create_token(NewToken {
+            scopes: vec![TunnelKind::Tcp],
+            ..NewToken::default()
+        })
+        .unwrap();
+    let (revoked, _) = store.create_token(NewToken::default()).unwrap();
+    store.revoke_token(&revoked.id).unwrap();
+    for (token_id, why) in [
+        (tcp_only.id.as_str(), "tcp-only scope"),
+        (revoked.id.as_str(), "revoked token"),
+        ("tok-does-not-exist", "unknown token"),
+    ] {
+        assert!(
+            store
+                .register_domain(token_id, "shop.example.com", VerificationMethod::Txt, BASE)
+                .is_err(),
+            "{why} must be refused"
+        );
+    }
+}
+
+#[test]
+fn wrong_token_cannot_verify_revoke_or_acme() {
+    let store = TokenStore::open_in_memory().unwrap();
+    let (a, _) = store.create_token(NewToken::default()).unwrap();
+    let (b, _) = store.create_token(NewToken::default()).unwrap();
+    let resolver = StaticResolver::new();
+    let row = store
+        .register_domain(&a.id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    assert!(store
+        .verify_domain(&b.id, "shop.example.com", BASE, &resolver)
+        .is_err());
+    assert!(!store.revoke_domain(&b.id, "shop.example.com").unwrap());
+    assert!(store
+        .begin_acme_mock(&b.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .is_err());
+    // A's domain is untouched: still pending, then verifiable by A.
+    assert_eq!(
+        store
+            .get_domain("shop.example.com")
+            .unwrap()
+            .unwrap()
+            .status,
+        DomainStatus::Pending
+    );
+    store
+        .verify_domain(&a.id, "shop.example.com", BASE, &resolver)
+        .unwrap();
+    // Scoped listing: B sees none of A's domains.
+    assert!(store.list_domains(Some(&b.id), true).unwrap().is_empty());
+    assert_eq!(store.list_domains(Some(&a.id), true).unwrap().len(), 1);
+}
+
+#[test]
+fn reserved_and_internal_domains_refused_at_registration() {
+    let store = TokenStore::open_in_memory().unwrap();
+    let (a, _) = store.create_token(NewToken::default()).unwrap();
+    for bad in [
+        "localhost",
+        "foo.local",
+        "db.internal",
+        "x.onion",
+        "shop.tunnels.example.net",
+        "tunnels.example.net",
+        "example.net",
+        "*.example.com",
+        "192.168.1.1",
+    ] {
+        assert!(
+            store
+                .register_domain(&a.id, bad, VerificationMethod::Txt, BASE)
+                .is_err(),
+            "{bad} must be refused"
+        );
+    }
+}
+
+#[test]
+fn per_token_domain_cap_enforced() {
+    let store = TokenStore::open_in_memory().unwrap();
+    let (a, _) = store.create_token(NewToken::default()).unwrap();
+    for i in 0..tunnello_broker::MAX_DOMAINS_PER_TOKEN {
+        store
+            .register_domain(
+                &a.id,
+                &format!("shop{i}.example.com"),
+                VerificationMethod::Txt,
+                BASE,
+            )
+            .unwrap();
+    }
+    assert!(store
+        .register_domain(&a.id, "one-more.example.com", VerificationMethod::Txt, BASE)
+        .is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_domain_closes_routing_and_freezes_takeover() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    let mut client = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client.hello_http().await;
+    let (response, _) = routed(&fx, &mut client, get("shop.example.com"), "before").await;
+    assert!(response.ends_with("before"), "{response}");
+
+    assert!(fx
+        .broker
+        .revoke_domain(&fx.token_a.id, "shop.example.com")
+        .unwrap());
+    // Routing closed immediately (no poll wait).
+    let response = visitor(fx.broker.http_addr(), &get("shop.example.com")).await;
+    assert!(response.contains("404"), "{response}");
+    // Another token cannot grab it during the freeze…
+    assert!(fx
+        .broker
+        .register_domain(&fx.token_b.id, "shop.example.com", VerificationMethod::Txt)
+        .is_err());
+    // …but the same token can re-register, back to pending, and the
+    // old DNS proof does not verify the fresh challenge.
+    let row = fx
+        .broker
+        .register_domain(&fx.token_a.id, "shop.example.com", VerificationMethod::Txt)
+        .unwrap();
+    assert_eq!(row.status, DomainStatus::Pending);
+    let row = fx
+        .broker
+        .verify_domain(&fx.token_a.id, "shop.example.com")
+        .unwrap();
+    assert_eq!(
+        row.status,
+        DomainStatus::Failed,
+        "old proof must not verify"
+    );
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_revoke_cascades_domain_routing_closed() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    let mut client = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client.hello_http().await;
+    assert!(fx.broker.revoke_token(&fx.token_a.id));
+    fx.broker.refresh_custom_domains().unwrap();
+    let response = visitor(fx.broker.http_addr(), &get("shop.example.com")).await;
+    assert!(response.contains("404"), "{response}");
+    let row = fx.store.get_domain("shop.example.com").unwrap().unwrap();
+    assert!(row.is_revoked(), "domain row revoked with its token");
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recheck_without_dns_proof_demotes_verified_domain() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    fx.resolver.clear(&txt_record_name("shop.example.com"));
+    let row = fx
+        .broker
+        .verify_domain(&fx.token_a.id, "shop.example.com")
+        .unwrap();
+    assert_eq!(row.status, DomainStatus::Failed);
+    let mut client = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client.hello_http().await;
+    let response = visitor(fx.broker.http_addr(), &get("shop.example.com")).await;
+    assert!(response.contains("404"), "{response}");
+    fx.broker.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Host-header spoofing
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_spoofing_shapes_never_route() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    let mut client = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client.hello_http().await;
+    let addr = fx.broker.http_addr();
+
+    // Duplicate Host = 400 (existing smuggling guard).
+    let response = visitor(
+        addr,
+        "GET / HTTP/1.1\r\nHost: shop.example.com\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("400"), "{response}");
+    // Absolute-form authority disagreeing with Host = 400.
+    let response = visitor(
+        addr,
+        "GET http://evil.example.com/ HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("400"), "{response}");
+    // Userinfo / underscore / garbage port / suffix tricks = 404.
+    for host in [
+        "shop.example.com@evil.example.com",
+        "shop_example.com",
+        "shop.example.com:abc",
+        "shop.example.com.evil.example.com",
+        "evilshop.example.com",
+        "shop.example.com..",
+    ] {
+        let response = visitor(addr, &get(host)).await;
+        assert!(response.contains("404"), "{host}: {response}");
+    }
+    // X-Forwarded-Host spoof does not reroute: Host is an unknown
+    // domain, XFH claims the verified one.
+    let response = visitor(
+        addr,
+        "GET / HTTP/1.1\r\nHost: unknown.example.com\r\nX-Forwarded-Host: shop.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("404"), "{response}");
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_case_port_and_trailing_dot_route_normalised() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    let mut client = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client.hello_http().await;
+    let (response, head) = routed(
+        &fx,
+        &mut client,
+        "GET / HTTP/1.1\r\nHost: SHOP.Example.COM.:8080\r\nX-Forwarded-Host: evil.example.com\r\nConnection: close\r\n\r\n".to_string(),
+        "normalised",
+    )
+    .await;
+    assert!(response.ends_with("normalised"), "{response}");
+    assert!(
+        head.contains("X-Forwarded-Host: shop.example.com"),
+        "forwarded host must be normalised, head: {head}"
+    );
+    assert!(!head.contains("evil.example.com"), "{head}");
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn base_domain_space_never_custom_routes() {
+    // Defence in depth: even a hand-inserted verified row for a base
+    // subdomain must not route as a custom domain.
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-domain-base-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (a, raw_a) = store
+        .create_token(NewToken {
+            slug: Some("shop-a".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO custom_domains(domain, token_id, status, method, challenge, \
+             cert_status, created_at, updated_at) \
+             VALUES(?1, ?2, 'verified', 'txt', 'x', 'none', 0, 0)",
+            rusqlite::params![format!("sneaky.{BASE}"), a.id],
+        )
+        .unwrap();
+    }
+    let config = BrokerConfig {
+        tokens: vec![a],
+        store: Some(store),
+        base_domain: BASE.to_string(),
+        ..BrokerConfig::default()
+    };
+    let broker = start_broker(config).await.unwrap();
+    let mut client = connect_client(broker.ws_addr(), &raw_a).await;
+    client.hello_http().await;
+    let response = visitor(broker.http_addr(), &get(&format!("sneaky.{BASE}"))).await;
+    assert!(response.contains("404"), "{response}");
+    broker.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Mock ACME
+// ---------------------------------------------------------------------------
+
+struct BrokerFetcher {
+    http_addr: std::sync::Mutex<Option<SocketAddr>>,
+}
+
+impl AcmeHttpFetcher for BrokerFetcher {
+    fn fetch(&self, domain: &str, path: &str) -> Result<String, String> {
+        use std::io::{Read, Write};
+        let addr = self.http_addr.lock().unwrap().ok_or("fetcher not armed")?;
+        let mut stream = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {domain}\r\nConnection: close\r\n\r\n"
+        )
+        .map_err(|e| e.to_string())?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+        let (_, body) = raw.split_once("\r\n\r\n").ok_or("bad http response")?;
+        Ok(body.to_string())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acme_http01_mock_challenge_served_only_for_bound_host() {
+    let fetcher = Arc::new(BrokerFetcher {
+        http_addr: std::sync::Mutex::new(None),
+    });
+    let fx = start_with(|config| {
+        config.acme_http_fetcher = Some(fetcher.clone());
+    })
+    .await;
+    *fetcher.http_addr.lock().unwrap() = Some(fx.broker.http_addr());
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+
+    let challenge = fx
+        .broker
+        .begin_acme_mock(
+            &fx.token_a.id,
+            "shop.example.com",
+            AcmeChallengeType::Http01,
+        )
+        .unwrap();
+    let path = format!("/.well-known/acme-challenge/{}", challenge.token);
+    // Correct host gets the key authorization…
+    let response = visitor(
+        fx.broker.http_addr(),
+        &format!("GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(response.contains("200 OK"), "{response}");
+    assert!(
+        response.ends_with(&challenge.key_authorization),
+        "{response}"
+    );
+    // …any other host (including a slug host) gets a plain 404.
+    for host in ["evil.example.com", &format!("shop-a.{BASE}")] {
+        let response = visitor(
+            fx.broker.http_addr(),
+            &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(response.contains("404"), "{host}: {response}");
+        assert!(!response.contains(&challenge.key_authorization));
+    }
+    // Completion through the injected fetcher stamps issued_mock.
+    let row = fx
+        .broker
+        .complete_acme_mock(&fx.token_a.id, "shop.example.com")
+        .unwrap();
+    assert_eq!(row.cert_status, CertStatus::IssuedMock);
+    assert!(row.cert_not_after.is_some());
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acme_dns01_mock_and_failure_paths() {
+    let fx = start().await;
+    // ACME on a pending domain is refused.
+    fx.broker
+        .register_domain(
+            &fx.token_a.id,
+            "pending.example.com",
+            VerificationMethod::Txt,
+        )
+        .unwrap();
+    assert!(fx
+        .broker
+        .begin_acme_mock(
+            &fx.token_a.id,
+            "pending.example.com",
+            AcmeChallengeType::Dns01
+        )
+        .is_err());
+
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    // Wrong TXT -> completion fails, cert_status=failed.
+    let challenge = fx
+        .broker
+        .begin_acme_mock(&fx.token_a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    fx.resolver
+        .set_txt(&challenge.txt_name, vec!["wrong-value".into()]);
+    assert!(fx
+        .broker
+        .complete_acme_mock(&fx.token_a.id, "shop.example.com")
+        .is_err());
+    let row = fx.store.get_domain("shop.example.com").unwrap().unwrap();
+    assert_eq!(row.cert_status, CertStatus::Failed);
+    // Correct TXT -> issued_mock.
+    let challenge = fx
+        .broker
+        .begin_acme_mock(&fx.token_a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    fx.resolver
+        .set_txt(&challenge.txt_name, vec![challenge.txt_value.clone()]);
+    let row = fx
+        .broker
+        .complete_acme_mock(&fx.token_a.id, "shop.example.com")
+        .unwrap();
+    assert_eq!(row.cert_status, CertStatus::IssuedMock);
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acme_http01_without_fetcher_fails_honestly() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    fx.broker
+        .begin_acme_mock(
+            &fx.token_a.id,
+            "shop.example.com",
+            AcmeChallengeType::Http01,
+        )
+        .unwrap();
+    let err = fx
+        .broker
+        .complete_acme_mock(&fx.token_a.id, "shop.example.com")
+        .expect_err("no fetcher must not pass");
+    assert!(
+        err.to_string().contains("acme_http_fetcher_not_configured"),
+        "{err}"
+    );
+    fx.broker.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Audit redaction + migration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn audit_never_contains_domain_or_challenge() {
+    let store = TokenStore::open_in_memory().unwrap();
+    let (a, raw) = store.create_token(NewToken::default()).unwrap();
+    let resolver = StaticResolver::new();
+    let row = store
+        .register_domain(
+            &a.id,
+            "secret-shop.example.com",
+            VerificationMethod::Txt,
+            BASE,
+        )
+        .unwrap();
+    resolver.set_txt(
+        &txt_record_name("secret-shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    store
+        .verify_domain(&a.id, "secret-shop.example.com", BASE, &resolver)
+        .unwrap();
+    store
+        .revoke_domain(&a.id, "secret-shop.example.com")
+        .unwrap();
+    // Even a caller that tries to put identity into detail is redacted.
+    store
+        .audit(
+            "domain_register",
+            Some(&a.id),
+            &format!(
+                "domain=secret-shop.example.com challenge={} token={}",
+                row.challenge,
+                raw.as_str()
+            ),
+        )
+        .unwrap();
+    for entry in store.list_audit(50).unwrap() {
+        assert!(
+            !entry.detail.contains("secret-shop"),
+            "audit leaks domain: {entry:?}"
+        );
+        assert!(
+            !entry.detail.contains(&row.challenge),
+            "audit leaks challenge: {entry:?}"
+        );
+        assert!(
+            !entry.detail.contains(raw.as_str()),
+            "audit leaks token: {entry:?}"
+        );
+    }
+    let events: Vec<String> = store
+        .list_audit(50)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.event)
+        .collect();
+    for expected in ["domain_register", "domain_verify_ok", "domain_revoke"] {
+        assert!(events.iter().any(|e| e == expected), "missing {expected}");
+    }
+}
+
+#[test]
+fn v2_database_migrates_to_v3_with_domains_table() {
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-domain-migrate-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    // Hand-build a v2 database (schema as of Wave 3).
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tokens (
+                id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, slug TEXT,
+                scopes TEXT NOT NULL, max_streams INTEGER NOT NULL,
+                max_tunnels INTEGER NOT NULL, bandwidth_bps INTEGER,
+                monthly_bytes INTEGER, initial_window INTEGER NOT NULL,
+                expires_at INTEGER, created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL, tenant TEXT, max_sessions INTEGER,
+                revoked_at INTEGER);
+             CREATE TABLE usage_monthly (
+                token_id TEXT NOT NULL, period TEXT NOT NULL,
+                bytes_in INTEGER NOT NULL DEFAULT 0,
+                bytes_out INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (token_id, period));
+             CREATE TABLE audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                event TEXT NOT NULL, token_id TEXT, detail TEXT NOT NULL DEFAULT '');
+             CREATE TABLE slug_freezes (
+                slug TEXT PRIMARY KEY, token_hash TEXT NOT NULL,
+                frozen_until_unix INTEGER NOT NULL);
+             INSERT INTO tokens(id, token_hash, slug, scopes, max_streams, max_tunnels,
+                initial_window, created_at, updated_at)
+             VALUES('tok-legacy', printf('%064d', 7), 'legacy-app', 'http',
+                128, 2, 65536, 0, 0);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+    let store = TokenStore::open(&db).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(
+        store.list_tokens(false).unwrap().len(),
+        1,
+        "token preserved"
+    );
+    // Domains work on the migrated DB, and a pre-migration backup exists.
+    store
+        .register_domain(
+            "tok-legacy",
+            "shop.example.com",
+            VerificationMethod::Txt,
+            BASE,
+        )
+        .unwrap();
+    let backups: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".bak-v2-"))
+        .collect();
+    assert_eq!(backups.len(), 1, "pre-migration backup written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard + CLI
+// ---------------------------------------------------------------------------
+
+async fn admin_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    form: Option<&str>,
+) -> (u16, std::collections::HashMap<String, Vec<String>>, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect admin");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(cookie) = cookie {
+        req.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    if let Some(form) = form {
+        req.push_str(&format!(
+            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
+            form.len()
+        ));
+    }
+    req.push_str("\r\n");
+    if let Some(form) = form {
+        req.push_str(form);
+    }
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    timeout(Duration::from_secs(10), stream.read_to_end(&mut raw))
+        .await
+        .expect("admin response in time")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").expect("http shape");
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("status");
+    let mut headers: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers
+                .entry(k.trim().to_ascii_lowercase())
+                .or_default()
+                .push(v.trim().to_string());
+        }
+    }
+    (status, headers, body.to_string())
+}
+
+fn form_encode(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            let mut enc = String::new();
+            for b in v.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                        enc.push(b as char)
+                    }
+                    _ => enc.push_str(&format!("%{b:02X}")),
+                }
+            }
+            format!("{k}={enc}")
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn csrf_from(body: &str) -> String {
+    let marker = "name=\"csrf\" value=\"";
+    let start = body.find(marker).expect("csrf field") + marker.len();
+    let end = body[start..].find('"').expect("csrf end") + start;
+    body[start..end].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dashboard_domain_lifecycle() {
+    let fx = start_with(|config| {
+        let mut dashboard = DashboardConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            hash_admin_password(ADMIN_PASSWORD).unwrap(),
+        );
+        dashboard.demo_label = true;
+        config.dashboard = Some(dashboard);
+    })
+    .await;
+    let admin = fx.broker.admin_addr().unwrap();
+
+    // Unauthenticated: redirect, no domain data.
+    let (status, _, body) = admin_http(admin, "GET", "/domains", None, None).await;
+    assert_eq!(status, 303);
+    assert!(!body.contains("shop.example.com"));
+
+    // Login.
+    let (_, headers, body) = admin_http(admin, "GET", "/login", None, None).await;
+    let anon = headers["set-cookie"][0]
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_string();
+    let (status, headers, _) = admin_http(
+        admin,
+        "POST",
+        "/login",
+        Some(&format!("tunnello_login_csrf={anon}")),
+        Some(&form_encode(&[
+            ("csrf", &csrf_from(&body)),
+            ("password", ADMIN_PASSWORD),
+        ])),
+    )
+    .await;
+    assert_eq!(status, 303);
+    let session = headers["set-cookie"][0]
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_string();
+    let cookie = format!("tunnello_admin={session}");
+    let (status, _, body) = admin_http(admin, "GET", "/domains", Some(&cookie), None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("Tên miền riêng"), "{body}");
+    assert_eq!(
+        body.matches("btn primary").count(),
+        1,
+        "exactly one primary action"
+    );
+    let csrf = csrf_from(&body);
+
+    // CSRF missing -> 403, nothing registered.
+    let (status, _, _) = admin_http(
+        admin,
+        "POST",
+        "/domains/create",
+        Some(&cookie),
+        Some(&form_encode(&[
+            ("domain", "shop.example.com"),
+            ("token_id", &fx.token_a.id),
+            ("method", "txt"),
+        ])),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(fx.store.list_domains(None, true).unwrap().is_empty());
+
+    // Add -> pending with publish instructions.
+    let (status, _, body) = admin_http(
+        admin,
+        "POST",
+        "/domains/create",
+        Some(&cookie),
+        Some(&form_encode(&[
+            ("csrf", &csrf),
+            ("domain", "shop.example.com"),
+            ("token_id", &fx.token_a.id),
+            ("method", "txt"),
+        ])),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Chờ xác minh"), "{body}");
+    assert!(body.contains("_tunnello-verify.shop.example.com"), "{body}");
+
+    // Publish proof in the mock resolver, verify via dashboard.
+    let row = fx.store.get_domain("shop.example.com").unwrap().unwrap();
+    fx.resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    let (status, _, body) = admin_http(
+        admin,
+        "POST",
+        "/domains/verify",
+        Some(&cookie),
+        Some(&form_encode(&[
+            ("csrf", &csrf),
+            ("domain", "shop.example.com"),
+            ("token_id", &fx.token_a.id),
+        ])),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Đã xác minh"), "{body}");
+    assert!(body.contains("Đang định tuyến"), "{body}");
+
+    // Revoke via dashboard closes routing immediately.
+    let mut client = connect_client(fx.broker.ws_addr(), &fx.raw_a).await;
+    client.hello_http().await;
+    let (status, _, body) = admin_http(
+        admin,
+        "POST",
+        "/domains/revoke",
+        Some(&cookie),
+        Some(&form_encode(&[
+            ("csrf", &csrf),
+            ("domain", "shop.example.com"),
+            ("token_id", &fx.token_a.id),
+        ])),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let response = visitor(fx.broker.http_addr(), &get("shop.example.com")).await;
+    assert!(response.contains("404"), "{response}");
+    fx.broker.shutdown().await;
+}
+
+/// Fake DNS server for the CLI test: answers TXT from a shared map.
+fn fake_dns_txt_server(
+    records: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+) -> SocketAddr {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((n, peer)) = socket.recv_from(&mut buf) else {
+                return;
+            };
+            let query = &buf[..n];
+            if query.len() < 13 {
+                continue;
+            }
+            // Decode qname.
+            let mut labels = Vec::new();
+            let mut offset = 12usize;
+            while offset < query.len() && query[offset] != 0 {
+                let len = query[offset] as usize;
+                labels.push(
+                    String::from_utf8_lossy(&query[offset + 1..offset + 1 + len]).into_owned(),
+                );
+                offset += 1 + len;
+            }
+            let qname = labels.join(".");
+            let question_end = offset + 5;
+            let value = records.lock().unwrap().get(&qname).cloned();
+            let mut response = Vec::new();
+            response.extend_from_slice(&query[0..2]);
+            let flags: u16 = if value.is_some() { 0x8180 } else { 0x8183 };
+            response.extend_from_slice(&flags.to_be_bytes());
+            response.extend_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&(value.is_some() as u16).to_be_bytes());
+            response.extend_from_slice(&0u16.to_be_bytes());
+            response.extend_from_slice(&0u16.to_be_bytes());
+            response.extend_from_slice(&query[12..question_end]);
+            if let Some(value) = value {
+                response.extend_from_slice(&[0xc0, 0x0c]);
+                response.extend_from_slice(&16u16.to_be_bytes());
+                response.extend_from_slice(&1u16.to_be_bytes());
+                response.extend_from_slice(&60u32.to_be_bytes());
+                let mut rdata = vec![value.len() as u8];
+                rdata.extend_from_slice(value.as_bytes());
+                response.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                response.extend_from_slice(&rdata);
+            }
+            let _ = socket.send_to(&response, peer);
+        }
+    });
+    addr
+}
+
+#[test]
+fn cli_domain_lifecycle_with_fake_dns() {
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-domain-cli-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    let bin = env!("CARGO_BIN_EXE_tunnello-broker");
+    let run = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .args(args)
+            .output()
+            .expect("run cli")
+    };
+    let db_str = db.to_str().unwrap();
+
+    let out = run(&[
+        "token", "create", "--db", db_str, "--slug", "cli-shop", "--scope", "http",
+    ]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let store = TokenStore::open(&db).unwrap();
+    let token_id = store.list_tokens(false).unwrap()[0].id.clone();
+
+    let out = run(&[
+        "domain",
+        "add",
+        "--db",
+        db_str,
+        "--token",
+        &token_id,
+        "--base-domain",
+        BASE,
+        "cli.example.com",
+    ]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("status=pending"), "{stdout}");
+    assert!(
+        stdout.contains("_tunnello-verify.cli.example.com"),
+        "{stdout}"
+    );
+
+    // Publish the proof to the fake DNS server, then verify via CLI.
+    let row = store.get_domain("cli.example.com").unwrap().unwrap();
+    let records = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+        txt_record_name("cli.example.com"),
+        txt_record_value(&row.challenge),
+    )])));
+    let dns = fake_dns_txt_server(records);
+    let out = run(&[
+        "domain",
+        "verify",
+        "--db",
+        db_str,
+        "--token",
+        &token_id,
+        "--base-domain",
+        BASE,
+        "--dns-server",
+        &dns.to_string(),
+        "cli.example.com",
+    ]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("status=verified"));
+
+    // Takeover via CLI by a second token is refused.
+    let out = run(&[
+        "token",
+        "create",
+        "--db",
+        db_str,
+        "--slug",
+        "cli-other",
+        "--scope",
+        "http",
+    ]);
+    assert!(out.status.success());
+    let other_id = store
+        .list_tokens(false)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id != token_id)
+        .unwrap()
+        .id;
+    let out = run(&[
+        "domain",
+        "add",
+        "--db",
+        db_str,
+        "--token",
+        &other_id,
+        "--base-domain",
+        BASE,
+        "cli.example.com",
+    ]);
+    assert!(!out.status.success(), "takeover must fail");
+
+    // ACME without --mock is refused; with --mock it starts.
+    let out = run(&[
+        "domain",
+        "acme-begin",
+        "--db",
+        db_str,
+        "--token",
+        &token_id,
+        "cli.example.com",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mock-only"));
+    let out = run(&[
+        "domain",
+        "acme-begin",
+        "--db",
+        db_str,
+        "--token",
+        &token_id,
+        "--mock",
+        "--challenge",
+        "dns-01",
+        "cli.example.com",
+    ]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("_acme-challenge.cli.example.com"));
+
+    // List + remove.
+    let out = run(&["domain", "list", "--db", db_str, "--json"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cli.example.com"));
+    let out = run(&[
+        "domain",
+        "remove",
+        "--db",
+        db_str,
+        "--token",
+        &token_id,
+        "cli.example.com",
+    ]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(store
+        .get_domain("cli.example.com")
+        .unwrap()
+        .unwrap()
+        .is_revoked());
+    let _ = std::fs::remove_dir_all(&dir);
+}

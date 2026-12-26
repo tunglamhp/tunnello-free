@@ -1,0 +1,2590 @@
+//! Embedded Tunnello admin dashboard + observability endpoints.
+//!
+//! One extra listener, separate from the public tunnel ports, serves:
+//! - six operator screens (Tổng quan, Tunnel, Token, Tên miền,
+//!   Quota, Nhật ký/Doctor), server-rendered, no JavaScript required;
+//! - `GET /metrics`, `GET /healthz`, `GET /readyz` fed by the
+//!   aggregate-only observability registry (no slug/token identity).
+//!
+//! Security posture (fail-closed):
+//! - The admin password is stored only as an Argon2id PHC hash
+//!   (`hash_admin_password`); verification uses the same library.
+//! - Sessions are server-side, random 256-bit ids, absolute expiry,
+//!   rotated on every login (fixation-proof), invalidated on logout
+//!   and on password change. Cookie: `HttpOnly; SameSite=Strict`,
+//!   plus `Secure` whenever the dashboard is served over TLS (or the
+//!   operator declares a TLS-terminating proxy in front).
+//! - Every POST needs a CSRF token bound to the session (the login
+//!   form uses a double-submit cookie issued with the form).
+//! - Login failures are rate-limited per source address with a
+//!   doubling lockout; error text never reveals whether a password
+//!   was close or an account exists (there is exactly one admin).
+//! - A plain-HTTP dashboard may only bind loopback. A non-loopback
+//!   bind requires dashboard TLS. Tokens/passwords are never accepted
+//!   or echoed in URLs; a freshly created/rotated token is rendered
+//!   exactly once in the POST response with `Cache-Control: no-store`.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+
+use tunnello_obs::doctor::CheckStatus as DoctorStatus;
+use tunnello_proto::{Limits, TunnelKind};
+
+use crate::store::{NewToken, QuotaUpdate};
+use crate::{now_unix_secs, BrokerError, BrokerState, TlsConfig, TokenRecord};
+
+/// Login brute-force policy for the dashboard.
+#[derive(Debug, Clone, Copy)]
+pub struct LoginPolicy {
+    /// Failures inside `window` that trigger a lockout.
+    pub max_failures: u32,
+    pub window: Duration,
+    /// First lockout length; doubles per repeat lockout up to `lock_max`.
+    pub lock_base: Duration,
+    pub lock_max: Duration,
+}
+
+impl Default for LoginPolicy {
+    fn default() -> Self {
+        Self {
+            max_failures: 5,
+            window: Duration::from_secs(60),
+            lock_base: Duration::from_secs(30),
+            lock_max: Duration::from_secs(900),
+        }
+    }
+}
+
+/// Embedded dashboard configuration. `None` in `BrokerConfig` means no
+/// admin listener at all (the broker then exposes no dashboard and no
+/// metrics endpoint).
+#[derive(Debug, Clone)]
+pub struct DashboardConfig {
+    pub bind: SocketAddr,
+    /// Argon2id PHC hash of the admin password, never the password.
+    pub password_hash: String,
+    /// When set, a password change from the dashboard rewrites this
+    /// file (mode 600) with the new hash. Without it, a change lasts
+    /// only for this process and the UI says so.
+    pub password_file: Option<PathBuf>,
+    /// TLS material for the admin listener. Required for any
+    /// non-loopback bind; also forces the `Secure` cookie flag.
+    pub tls: Option<TlsConfig>,
+    /// Set the `Secure` cookie flag even on a plain listener, for a
+    /// deployment where a TLS-terminating proxy fronts the dashboard.
+    pub secure_cookie: bool,
+    /// Absolute session lifetime.
+    pub session_ttl: Duration,
+    /// Show a visible "DEMO" badge (staging/screenshot data only).
+    pub demo_label: bool,
+    pub login_policy: LoginPolicy,
+}
+
+impl DashboardConfig {
+    pub fn new(bind: SocketAddr, password_hash: String) -> Self {
+        Self {
+            bind,
+            password_hash,
+            password_file: None,
+            tls: None,
+            secure_cookie: false,
+            session_ttl: Duration::from_secs(8 * 60 * 60),
+            demo_label: false,
+            login_policy: LoginPolicy::default(),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), BrokerError> {
+        if self.tls.is_none() && !self.bind.ip().is_loopback() {
+            return Err(BrokerError::Config(
+                "refusing plain-HTTP dashboard on a non-loopback bind; \
+                 bind loopback or configure dashboard TLS"
+                    .to_string(),
+            ));
+        }
+        if PasswordHash::new(&self.password_hash).is_err() {
+            return Err(BrokerError::Config(
+                "admin password hash is not a valid Argon2 PHC string".to_string(),
+            ));
+        }
+        if self.session_ttl.is_zero() || self.session_ttl > Duration::from_secs(7 * 24 * 3600) {
+            return Err(BrokerError::Config(
+                "dashboard session_ttl must be within 1s..=7d".to_string(),
+            ));
+        }
+        if self.login_policy.max_failures == 0
+            || self.login_policy.window.is_zero()
+            || self.login_policy.lock_base.is_zero()
+        {
+            return Err(BrokerError::Config(
+                "dashboard login policy values must be > 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn cookie_secure(&self) -> bool {
+        self.secure_cookie || self.tls.is_some()
+    }
+}
+
+/// Hash an admin password with Argon2id (library default parameters).
+/// The result is a PHC string safe to store in a mode-600 file.
+pub fn hash_admin_password(password: &str) -> Result<String, BrokerError> {
+    if password.chars().count() < 12 {
+        return Err(BrokerError::Config(
+            "admin password must be at least 12 characters".to_string(),
+        ));
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| BrokerError::Config(format!("cannot hash admin password: {e}")))
+}
+
+fn verify_admin_password(phc: &str, password: &str) -> bool {
+    match PasswordHash::new(phc) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256_hex(data: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Constant-time equality for CSRF tokens (lengths are fixed in
+/// practice; a length mismatch still scans the longer input).
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+    }
+    diff == 0
+}
+
+struct AdminSession {
+    csrf: String,
+    expires_at: i64,
+}
+
+#[derive(Default)]
+struct LoginGuardEntry {
+    failures: Vec<Instant>,
+    locked_until: Option<Instant>,
+    lock_level: u32,
+}
+
+pub(crate) struct DashboardState {
+    password_hash: RwLock<String>,
+    password_file: Option<PathBuf>,
+    secure_cookie: bool,
+    session_ttl: Duration,
+    demo_label: bool,
+    login_policy: LoginPolicy,
+    /// Keyed by SHA-256 of the session id, so the raw id never sits
+    /// in a map key that could be dumped or logged by accident.
+    sessions: Mutex<HashMap<String, AdminSession>>,
+    login_guard: Mutex<HashMap<IpAddr, LoginGuardEntry>>,
+}
+
+impl DashboardState {
+    pub(crate) fn from_config(config: &DashboardConfig) -> Self {
+        Self {
+            password_hash: RwLock::new(config.password_hash.clone()),
+            password_file: config.password_file.clone(),
+            secure_cookie: config.cookie_secure(),
+            session_ttl: config.session_ttl,
+            demo_label: config.demo_label,
+            login_policy: config.login_policy,
+            sessions: Mutex::new(HashMap::new()),
+            login_guard: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn session_cookie(&self, session_id: &str) -> String {
+        let mut cookie = format!(
+            "tunnello_admin={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+            self.session_ttl.as_secs()
+        );
+        if self.secure_cookie {
+            cookie.push_str("; Secure");
+        }
+        cookie
+    }
+
+    fn cleared_cookie(&self) -> String {
+        let mut cookie =
+            "tunnello_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string();
+        if self.secure_cookie {
+            cookie.push_str("; Secure");
+        }
+        cookie
+    }
+
+    fn create_session(&self) -> (String, String) {
+        let session_id = random_hex(32);
+        let csrf = random_hex(32);
+        let mut sessions = self.sessions.lock().unwrap();
+        let now = now_unix_secs();
+        sessions.retain(|_, s| s.expires_at > now);
+        sessions.insert(
+            sha256_hex(&session_id),
+            AdminSession {
+                csrf: csrf.clone(),
+                expires_at: now + self.session_ttl.as_secs() as i64,
+            },
+        );
+        (session_id, csrf)
+    }
+
+    /// Returns the session CSRF token when the presented id is a live
+    /// session. Expired sessions are removed and refused.
+    fn session_csrf(&self, session_id: &str) -> Option<String> {
+        let key = sha256_hex(session_id);
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.get(&key) {
+            Some(s) if s.expires_at > now_unix_secs() => Some(s.csrf.clone()),
+            Some(_) => {
+                sessions.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn drop_session(&self, session_id: &str) {
+        self.sessions
+            .lock()
+            .unwrap()
+            .remove(&sha256_hex(session_id));
+    }
+
+    fn drop_all_sessions(&self) {
+        self.sessions.lock().unwrap().clear();
+    }
+
+    fn login_locked(&self, ip: IpAddr) -> bool {
+        let guard = self.login_guard.lock().unwrap();
+        guard
+            .get(&ip)
+            .and_then(|e| e.locked_until)
+            .map(|until| until > Instant::now())
+            .unwrap_or(false)
+    }
+
+    /// Record a failed login; returns true when this failure started
+    /// a lockout.
+    fn record_login_failure(&self, ip: IpAddr) -> bool {
+        let policy = self.login_policy;
+        let mut guard = self.login_guard.lock().unwrap();
+        if guard.len() > 10_000 {
+            let now = Instant::now();
+            guard.retain(|_, e| e.locked_until.map(|u| u > now).unwrap_or(false));
+        }
+        let entry = guard.entry(ip).or_default();
+        let now = Instant::now();
+        entry
+            .failures
+            .retain(|t| now.duration_since(*t) < policy.window);
+        entry.failures.push(now);
+        if entry.failures.len() as u32 >= policy.max_failures {
+            let shift = entry.lock_level.min(10);
+            let lock = policy
+                .lock_base
+                .checked_mul(1u32 << shift)
+                .unwrap_or(policy.lock_max)
+                .min(policy.lock_max);
+            entry.locked_until = Some(now + lock);
+            entry.lock_level = entry.lock_level.saturating_add(1);
+            entry.failures.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_login_success(&self, ip: IpAddr) {
+        self.login_guard.lock().unwrap().remove(&ip);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP plumbing (hand-rolled like the rest of the broker; bounded head/body,
+// one request per connection, security headers on every response)
+// ---------------------------------------------------------------------------
+
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_BODY: usize = 64 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Request {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    form: HashMap<String, String>,
+    peer: SocketAddr,
+}
+
+impl Request {
+    fn cookie(&self, name: &str) -> Option<String> {
+        let raw = self.headers.get("cookie")?;
+        for part in raw.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if k == name && !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn theme(&self) -> &'static str {
+        match self.query.get("theme").map(|s| s.as_str()) {
+            Some("dark") => "dark",
+            Some("light") => "light",
+            _ => "auto",
+        }
+    }
+}
+
+struct Response {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+    headers: Vec<(String, String)>,
+}
+
+impl Response {
+    fn html(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8",
+            body: body.into_bytes(),
+            headers: Vec::new(),
+        }
+    }
+
+    fn text(status: u16, content_type: &'static str, body: String) -> Self {
+        Self {
+            status,
+            content_type,
+            body: body.into_bytes(),
+            headers: Vec::new(),
+        }
+    }
+
+    fn redirect(location: &str) -> Self {
+        let mut r = Self::html(
+            303,
+            format!(
+                "<!doctype html><html lang=\"vi\"><body><p>Đang chuyển tới \
+                 <a href=\"{}\">trang quản trị</a>…</p></body></html>",
+                esc(location)
+            ),
+        );
+        r.headers.push(("Location".into(), location.into()));
+        r
+    }
+
+    fn with_header(mut self, name: &str, value: String) -> Self {
+        self.headers.push((name.into(), value));
+        self
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        303 => "See Other",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+async fn write_response<S: AsyncWrite + Unpin>(stream: &mut S, resp: &Response) {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; \
+         form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n",
+        resp.status,
+        reason(resp.status),
+        resp.content_type,
+        resp.body.len()
+    );
+    for (name, value) in &resp.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&resp.body).await;
+    let _ = stream.shutdown().await;
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_pairs(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.entry(percent_decode(k))
+            .or_insert_with(|| percent_decode(v));
+    }
+    map
+}
+
+async fn read_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    peer: SocketAddr,
+) -> Result<Request, u16> {
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let head_len = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(431);
+        }
+        let mut chunk = [0u8; 4096];
+        match timeout(IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => return Err(400),
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            _ => return Err(400),
+        }
+    };
+    if head_len > MAX_HEAD {
+        return Err(431);
+    }
+    let head = String::from_utf8_lossy(&buf[..head_len]).into_owned();
+    let mut lines = head.lines();
+    let request_line = lines.next().ok_or(400u16)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or(400u16)?.to_string();
+    let target = parts.next().ok_or(400u16)?.to_string();
+    if !matches!(method.as_str(), "GET" | "POST") {
+        return Err(405);
+    }
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers
+                .entry(k.trim().to_ascii_lowercase())
+                .or_insert_with(|| v.trim().to_string());
+        }
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), parse_pairs(q)),
+        None => (target, HashMap::new()),
+    };
+    let mut body: Vec<u8> = buf[head_len..].to_vec();
+    if method == "POST" {
+        let length: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .ok_or(400u16)?;
+        if length > MAX_BODY {
+            return Err(413);
+        }
+        while body.len() < length {
+            let mut chunk = [0u8; 4096];
+            match timeout(IO_TIMEOUT, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => return Err(400),
+                Ok(Ok(n)) => body.extend_from_slice(&chunk[..n]),
+                _ => return Err(400),
+            }
+        }
+        body.truncate(length);
+    }
+    let form = if method == "POST" {
+        parse_pairs(&String::from_utf8_lossy(&body))
+    } else {
+        HashMap::new()
+    };
+    Ok(Request {
+        method,
+        path,
+        query,
+        headers,
+        form,
+        peer,
+    })
+}
+
+/// Admin accept loop. Spawned by `start_broker` when a dashboard is
+/// configured; stops on the broker shutdown signal.
+pub(crate) async fn run_admin_listener(
+    listener: TcpListener,
+    state: Arc<BrokerState>,
+    dash: Arc<DashboardState>,
+    tls_acceptor: Option<TlsAcceptor>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.changed() => break,
+            a = listener.accept() => a,
+        };
+        let (stream, peer) = match accepted {
+            Ok(v) => v,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let state = state.clone();
+        let dash = dash.clone();
+        let tls_acceptor = tls_acceptor.clone();
+        tokio::spawn(async move {
+            match tls_acceptor {
+                Some(acceptor) => {
+                    if let Ok(Ok(mut tls_stream)) =
+                        timeout(IO_TIMEOUT, acceptor.accept(stream)).await
+                    {
+                        serve_conn(&mut tls_stream, peer, &state, &dash).await;
+                    }
+                }
+                None => {
+                    let mut stream = stream;
+                    serve_conn(&mut stream, peer, &state, &dash).await;
+                }
+            }
+        });
+    }
+}
+
+async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    peer: SocketAddr,
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+) {
+    let resp = match read_request(stream, peer).await {
+        Ok(req) => handle(state, dash, req).await,
+        Err(status) => Response::html(
+            status,
+            simple_page(
+                "Yêu cầu không hợp lệ",
+                "Trình duyệt gửi yêu cầu mà bảng điều khiển không đọc được. \
+                 Hãy tải lại trang; nếu vẫn lỗi, kiểm tra kết nối tới broker.",
+            ),
+        ),
+    };
+    write_response(stream, &resp).await;
+}
+
+// ---------------------------------------------------------------------------
+// Routing + actions
+// ---------------------------------------------------------------------------
+
+/// Metrics are aggregate-only, but still operator data: loopback peers
+/// (the default bind) may scrape without a session; any other peer
+/// must hold a valid admin session.
+fn metrics_allowed(peer: IpAddr, authenticated: bool) -> bool {
+    peer.is_loopback() || authenticated
+}
+
+async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Request) -> Response {
+    let session_id = req.cookie("tunnello_admin");
+    let csrf = session_id.as_deref().and_then(|id| dash.session_csrf(id));
+    let theme = req.theme();
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/healthz") => {
+            state.refresh_obs();
+            Response::text(
+                state.health.live_http_status(),
+                "application/json",
+                state.health.render_json(),
+            )
+        }
+        ("GET", "/readyz") => {
+            state.refresh_obs();
+            Response::text(
+                state.health.ready_http_status(),
+                "application/json",
+                state.health.render_json(),
+            )
+        }
+        ("GET", "/metrics") => {
+            if !metrics_allowed(req.peer.ip(), csrf.is_some()) {
+                return Response::text(
+                    401,
+                    "text/plain; charset=utf-8",
+                    "unauthorized\n".to_string(),
+                );
+            }
+            state.refresh_obs();
+            Response::text(
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                state.metrics.render_prometheus(),
+            )
+        }
+        ("GET", "/login") => {
+            if csrf.is_some() {
+                return Response::redirect("/");
+            }
+            login_page(dash, theme, None, 200)
+        }
+        ("POST", "/login") => login_post(state, dash, &req, theme).await,
+        ("GET", "/") => {
+            if csrf.is_none() {
+                return Response::redirect("/login");
+            }
+            Response::redirect("/overview")
+        }
+        _ => {
+            // Everything below needs a live session.
+            let (Some(session_id), Some(csrf)) = (session_id, csrf) else {
+                return Response::redirect("/login");
+            };
+            if req.method == "POST" {
+                let presented = req.form.get("csrf").map(|s| s.as_str()).unwrap_or("");
+                if !ct_eq(presented, &csrf) {
+                    return Response::html(
+                        403,
+                        layout(
+                            dash,
+                            "Không thực hiện được",
+                            "",
+                            theme,
+                            &csrf,
+                            "<section class=\"card narrow\"><h2>Phiên làm việc đã thay đổi</h2>\
+                             <p>Yêu cầu thiếu mã xác nhận của phiên nên đã bị chặn để \
+                             bảo vệ tài khoản quản trị. Hãy quay lại trang trước, tải lại \
+                             rồi thử lại.</p>\
+                             <p><a class=\"btn primary\" href=\"/overview\">Về Tổng quan</a></p></section>",
+                        ),
+                    );
+                }
+            }
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/overview") => overview_page(state, dash, theme, &csrf, None),
+                ("GET", "/tunnels") => tunnels_page(state, dash, theme, &csrf),
+                ("GET", "/tokens") => tokens_page(state, dash, theme, &csrf, None),
+                ("GET", "/domains") => domains_page(state, dash, theme, &csrf, None),
+                ("GET", "/quota") => quota_page(state, dash, theme, &csrf, None),
+                ("GET", "/logs") => logs_page(state, dash, theme, &csrf),
+                ("POST", "/logout") => {
+                    dash.drop_session(&session_id);
+                    state.audit("admin_logout", None, "via=dashboard");
+                    Response::redirect("/login")
+                        .with_header("Set-Cookie", dash.cleared_cookie())
+                }
+                ("POST", "/tokens/create") => token_create(state, dash, &req, theme, &csrf),
+                ("POST", "/tokens/revoke") => token_revoke(state, dash, &req, theme, &csrf),
+                ("POST", "/tokens/rotate") => token_rotate(state, dash, &req, theme, &csrf),
+                ("POST", "/domains/create") => domain_create(state, dash, &req, theme, &csrf),
+                ("POST", "/domains/verify") => {
+                    domain_verify(state, dash, &req, theme, &csrf).await
+                }
+                ("POST", "/domains/revoke") => domain_revoke(state, dash, &req, theme, &csrf),
+                ("POST", "/domains/acme-begin") => {
+                    domain_acme_begin(state, dash, &req, theme, &csrf)
+                }
+                ("POST", "/domains/acme-complete") => {
+                    domain_acme_complete(state, dash, &req, theme, &csrf).await
+                }
+                ("POST", "/quota/set") => quota_set(state, dash, &req, theme, &csrf),
+                ("POST", "/password/change") => {
+                    password_change(state, dash, &req, theme, &csrf).await
+                }
+                ("GET", _) => Response::html(
+                    404,
+                    layout(
+                        dash,
+                        "Không tìm thấy trang",
+                        "",
+                        theme,
+                        &csrf,
+                        "<section class=\"card narrow\"><h2>Trang này không tồn tại</h2>\
+                         <p>Đường dẫn có thể đã cũ. Hãy chọn một mục ở thanh điều hướng.</p>\
+                         <p><a class=\"btn primary\" href=\"/overview\">Về Tổng quan</a></p></section>",
+                    ),
+                ),
+                _ => Response::html(
+                    405,
+                    layout(
+                        dash,
+                        "Không hỗ trợ",
+                        "",
+                        theme,
+                        &csrf,
+                        "<section class=\"card narrow\"><h2>Thao tác không được hỗ trợ</h2>\
+                         <p>Hãy quay lại trang trước và dùng nút trên giao diện.</p>\
+                         <p><a class=\"btn primary\" href=\"/overview\">Về Tổng quan</a></p></section>",
+                    ),
+                ),
+            }
+        }
+    }
+}
+
+fn login_page(dash: &DashboardState, theme: &str, error: Option<&str>, status: u16) -> Response {
+    // Double-submit CSRF for the login form: a fresh random value in
+    // both the cookie and the hidden field; POST must present both.
+    let anon_csrf = random_hex(32);
+    let error_html = match error {
+        Some(msg) => format!("<p class=\"alert danger\" role=\"alert\">{}</p>", esc(msg)),
+        None => String::new(),
+    };
+    let demo = if dash.demo_label {
+        "<span class=\"badge demo\">DEMO</span>"
+    } else {
+        ""
+    };
+    let body = format!(
+        "<main class=\"login-wrap\"><section class=\"card login-card\">\
+         <p class=\"brand\">Tunnello {demo}</p>\
+         <h1>Đăng nhập quản trị</h1>\
+         <p class=\"muted\">Bảng điều khiển của broker này. Chỉ người vận hành \
+         mới cần đăng nhập.</p>{error_html}\
+         <form method=\"post\" action=\"/login\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{anon_csrf}\">\
+         <label for=\"password\">Mật khẩu quản trị</label>\
+         <input id=\"password\" name=\"password\" type=\"password\" \
+         autocomplete=\"current-password\" required autofocus>\
+         <button class=\"btn primary block\" type=\"submit\">Đăng nhập</button>\
+         </form>\
+         <p class=\"muted small\">Quên mật khẩu? Đặt lại trên máy chủ bằng lệnh \
+         <code>tunnello-broker admin set-password</code>.</p>\
+         </section></main>"
+    );
+    let mut cookie = format!(
+        "tunnello_login_csrf={anon_csrf}; HttpOnly; SameSite=Strict; Path=/login; Max-Age=600"
+    );
+    if dash.secure_cookie {
+        cookie.push_str("; Secure");
+    }
+    Response::html(status, page_shell("Đăng nhập quản trị", theme, &body))
+        .with_header("Set-Cookie", cookie)
+}
+
+async fn login_post(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+) -> Response {
+    let cookie_csrf = req.cookie("tunnello_login_csrf").unwrap_or_default();
+    let form_csrf = req.form.get("csrf").cloned().unwrap_or_default();
+    if cookie_csrf.is_empty() || !ct_eq(&cookie_csrf, &form_csrf) {
+        return login_page(
+            dash,
+            theme,
+            Some("Phiên đăng nhập đã hết hạn. Hãy thử lại."),
+            403,
+        );
+    }
+    if dash.login_locked(req.peer.ip()) {
+        state.audit("admin_login_lockout", None, "via=dashboard");
+        return login_page(
+            dash,
+            theme,
+            Some("Đăng nhập sai nhiều lần. Hãy đợi một lúc rồi thử lại."),
+            429,
+        );
+    }
+    let password = req.form.get("password").cloned().unwrap_or_default();
+    let phc = dash.password_hash.read().unwrap().clone();
+    // Argon2 is deliberately expensive; keep it off the async workers.
+    let ok = tokio::task::spawn_blocking(move || verify_admin_password(&phc, &password))
+        .await
+        .unwrap_or(false);
+    if !ok {
+        if dash.record_login_failure(req.peer.ip()) {
+            state.audit("admin_login_lockout", None, "via=dashboard");
+        }
+        return login_page(dash, theme, Some("Mật khẩu chưa đúng. Hãy thử lại."), 401);
+    }
+    dash.record_login_success(req.peer.ip());
+    // Fixation-proof: any session id presented before login dies here;
+    // the authenticated session is always freshly minted.
+    if let Some(old) = req.cookie("tunnello_admin") {
+        dash.drop_session(&old);
+    }
+    let (session_id, _csrf) = dash.create_session();
+    state.audit("admin_login", None, "via=dashboard");
+    Response::redirect("/overview").with_header("Set-Cookie", dash.session_cookie(&session_id))
+}
+
+fn parse_optional_u64(raw: Option<&String>, field: &str) -> Result<Option<u64>, String> {
+    match raw.map(|s| s.trim()) {
+        None | Some("") => Ok(None),
+        Some(v) => v
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("{field} phải là số nguyên không âm.")),
+    }
+}
+
+fn token_create(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let tenant = req
+        .form
+        .get("tenant")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let slug = req
+        .form
+        .get("slug")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut scopes = Vec::new();
+    if req.form.contains_key("scope_http") {
+        scopes.push(TunnelKind::Http);
+    }
+    if req.form.contains_key("scope_tcp") {
+        scopes.push(TunnelKind::Tcp);
+    }
+    let monthly_mb = match parse_optional_u64(req.form.get("monthly_mb"), "Hạn mức tháng") {
+        Ok(v) => v,
+        Err(e) => return tokens_page(state, dash, theme, csrf, Some((400, e))),
+    };
+    let max_sessions = match parse_optional_u64(req.form.get("max_sessions"), "Số phiên") {
+        Ok(v) => v,
+        Err(e) => return tokens_page(state, dash, theme, csrf, Some((400, e))),
+    };
+    if scopes.is_empty() {
+        return tokens_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                400,
+                "Hãy chọn ít nhất một loại tunnel (HTTP hoặc TCP).".into(),
+            )),
+        );
+    }
+    let new = NewToken {
+        tenant,
+        slug,
+        scopes,
+        limits: Limits {
+            monthly_bytes: monthly_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+            ..NewToken::default().limits
+        },
+        max_sessions: max_sessions.map(|n| n.min(u32::MAX as u64) as u32),
+        expires_at: None,
+    };
+    match state.create_token_dashboard(new) {
+        Ok((record, token)) => {
+            token_once_page(dash, theme, csrf, "Đã tạo token", &record, token.as_str())
+        }
+        Err(e) => tokens_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                400,
+                format!("Chưa tạo được token: {e}. Hãy kiểm tra lại thông tin rồi thử lại."),
+            )),
+        ),
+    }
+}
+
+fn token_revoke(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let id = req.form.get("token_id").cloned().unwrap_or_default();
+    if id.is_empty() || !state.revoke_token_by_id(&id) {
+        return tokens_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                404,
+                "Không tìm thấy token này. Danh sách có thể đã thay đổi; hãy tải lại trang.".into(),
+            )),
+        );
+    }
+    tokens_page(
+        state,
+        dash,
+        theme,
+        csrf,
+        Some((
+            200,
+            "Đã thu hồi token và đóng các phiên đang dùng token đó.".into(),
+        )),
+    )
+}
+
+fn token_rotate(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let id = req.form.get("token_id").cloned().unwrap_or_default();
+    match state.rotate_token_by_id(&id) {
+        Ok(Some(token)) => {
+            let record = state
+                .token_records(true)
+                .ok()
+                .and_then(|records| records.into_iter().find(|r| r.id == id));
+            match record {
+                Some(record) => {
+                    token_once_page(dash, theme, csrf, "Đã xoay token", &record, token.as_str())
+                }
+                None => tokens_page(
+                    state,
+                    dash,
+                    theme,
+                    csrf,
+                    Some((
+                        500,
+                        "Đã xoay token nhưng không đọc lại được bản ghi. Hãy tạo token mới.".into(),
+                    )),
+                ),
+            }
+        }
+        Ok(None) => tokens_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                404,
+                "Không tìm thấy token đang hoạt động này. Hãy tải lại trang.".into(),
+            )),
+        ),
+        Err(e) => tokens_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                500,
+                format!("Chưa xoay được token: {e}. Token cũ vẫn còn hiệu lực."),
+            )),
+        ),
+    }
+}
+
+fn quota_set(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let id = req.form.get("token_id").cloned().unwrap_or_default();
+    if id.is_empty() {
+        return quota_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((400, "Hãy chọn token cần chỉnh hạn mức.".into())),
+        );
+    }
+    let monthly_mb = match parse_optional_u64(req.form.get("monthly_mb"), "Hạn mức tháng") {
+        Ok(v) => v,
+        Err(e) => return quota_page(state, dash, theme, csrf, Some((400, e))),
+    };
+    let bandwidth_mbps = match parse_optional_u64(req.form.get("bandwidth_mbps"), "Băng thông") {
+        Ok(v) => v,
+        Err(e) => return quota_page(state, dash, theme, csrf, Some((400, e))),
+    };
+    let max_sessions = match parse_optional_u64(req.form.get("max_sessions"), "Số phiên") {
+        Ok(v) => v,
+        Err(e) => return quota_page(state, dash, theme, csrf, Some((400, e))),
+    };
+    let max_streams = match parse_optional_u64(req.form.get("max_streams"), "Số stream") {
+        Ok(v) => v,
+        Err(e) => return quota_page(state, dash, theme, csrf, Some((400, e))),
+    };
+    // Blank = keep current value; 0 = explicitly unlimited (for the
+    // capped fields), matching the CLI contract.
+    let update = QuotaUpdate {
+        monthly_bytes: monthly_mb.map(|mb| {
+            if mb == 0 {
+                None
+            } else {
+                Some(mb.saturating_mul(1024 * 1024))
+            }
+        }),
+        bandwidth_bps: bandwidth_mbps.map(|mbps| {
+            if mbps == 0 {
+                None
+            } else {
+                Some(mbps.saturating_mul(1_000_000))
+            }
+        }),
+        max_sessions: max_sessions.map(|n| {
+            if n == 0 {
+                None
+            } else {
+                Some(n.min(u32::MAX as u64) as u32)
+            }
+        }),
+        max_streams: max_streams.map(|n| n.min(u32::MAX as u64) as u32),
+        max_tunnels: None,
+    };
+    match state.update_quota_dashboard(&id, &update) {
+        Ok(true) => quota_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                200,
+                "Đã lưu hạn mức mới. Phiên đang chạy áp dụng từ lần truyền dữ liệu kế tiếp.".into(),
+            )),
+        ),
+        Ok(false) => quota_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((404, "Không tìm thấy token này. Hãy tải lại trang.".into())),
+        ),
+        Err(e) => quota_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                400,
+                format!("Chưa lưu được hạn mức: {e}. Giá trị cũ vẫn giữ nguyên."),
+            )),
+        ),
+    }
+}
+
+async fn password_change(
+    state: &Arc<BrokerState>,
+    dash: &Arc<DashboardState>,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let current = req
+        .form
+        .get("current_password")
+        .cloned()
+        .unwrap_or_default();
+    let new = req.form.get("new_password").cloned().unwrap_or_default();
+    let confirm = req
+        .form
+        .get("confirm_password")
+        .cloned()
+        .unwrap_or_default();
+    if new != confirm {
+        return overview_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                400,
+                "Mật khẩu mới nhập hai lần chưa khớp. Hãy nhập lại.".into(),
+            )),
+        );
+    }
+    let phc = dash.password_hash.read().unwrap().clone();
+    let check = current.clone();
+    let ok = tokio::task::spawn_blocking(move || verify_admin_password(&phc, &check))
+        .await
+        .unwrap_or(false);
+    if !ok {
+        return overview_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                401,
+                "Mật khẩu hiện tại chưa đúng. Mật khẩu chưa thay đổi.".into(),
+            )),
+        );
+    }
+    let new_hash = match tokio::task::spawn_blocking(move || hash_admin_password(&new)).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => {
+            return overview_page(
+                state,
+                dash,
+                theme,
+                csrf,
+                Some((400, format!("Chưa đổi được mật khẩu: {e}."))),
+            )
+        }
+        Err(_) => {
+            return overview_page(
+                state,
+                dash,
+                theme,
+                csrf,
+                Some((500, "Chưa đổi được mật khẩu. Hãy thử lại.".into())),
+            )
+        }
+    };
+    if let Some(path) = &dash.password_file {
+        if let Err(e) = crate::atomic_write_600(path, new_hash.as_bytes(), "admin-password") {
+            return overview_page(
+                state,
+                dash,
+                theme,
+                csrf,
+                Some((
+                    500,
+                    format!("Không ghi được tệp mật khẩu: {e}. Mật khẩu cũ vẫn còn hiệu lực."),
+                )),
+            );
+        }
+    }
+    *dash.password_hash.write().unwrap() = new_hash;
+    // Every existing session dies; the operator signs in again with
+    // the new password. This also evicts any stolen session.
+    dash.drop_all_sessions();
+    state.audit("admin_password_change", None, "via=dashboard");
+    Response::redirect("/login").with_header("Set-Cookie", dash.cleared_cookie())
+}
+
+// ---------------------------------------------------------------------------
+// Rendering. One primary action per screen, tabular numbers, >=44px
+// targets, light/dark from the same semantic tokens. Every dynamic
+// string passes through `esc` — slug/tenant/audit are operator- or
+// client-influenced and must never become markup.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn esc(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn fmt_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Unix seconds -> "YYYY-MM-DD HH:MM UTC" (civil-from-days algorithm).
+fn fmt_time(unix: i64) -> String {
+    if unix <= 0 {
+        return "—".to_string();
+    }
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    let (hh, mm) = (secs / 3600, (secs % 3600) / 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02} UTC")
+}
+
+fn fmt_opt_bytes(v: Option<u64>) -> String {
+    v.map(fmt_bytes).unwrap_or_else(|| "Không giới hạn".into())
+}
+
+fn fmt_bps(v: Option<u64>) -> String {
+    match v {
+        None => "Không giới hạn".into(),
+        Some(bps) if bps >= 1_000_000 => format!("{:.1} Mbit/s", bps as f64 / 1_000_000.0),
+        Some(bps) => format!("{bps} bit/s"),
+    }
+}
+
+const CSS: &str = r#"
+*{box-sizing:border-box}
+:root{--bg:#f4f6f9;--surface:#ffffff;--surface2:#edf1f7;--text:#16233a;
+--muted:#43536b;--border:#d3dce8;--accent:#0b5cad;--btn:#1d5fc4;--btn-text:#ffffff;
+--danger:#b42318;--danger-bg:#fef3f2;--ok:#05603a;--ok-bg:#ecfdf3;
+--warn:#93370d;--warn-bg:#fffaeb;--gold:#8a5a00;--gold-bg:#fff6e0;--focus:#0b5cad}
+html[data-theme="dark"]{--bg:#0d1320;--surface:#151e30;--surface2:#1d2a44;
+--text:#edf2fa;--muted:#bcc9dd;--border:#2b3c5c;--accent:#8fbcff;--btn:#2563eb;
+--btn-text:#ffffff;--danger:#fda29b;--danger-bg:#3a1712;--ok:#6ce9a6;
+--ok-bg:#0c2b1d;--warn:#fec84b;--warn-bg:#33270a;--gold:#ffd166;
+--gold-bg:#33270a;--focus:#8fbcff}
+@media (prefers-color-scheme:dark){html[data-theme="auto"]{--bg:#0d1320;
+--surface:#151e30;--surface2:#1d2a44;--text:#edf2fa;--muted:#bcc9dd;
+--border:#2b3c5c;--accent:#8fbcff;--btn:#2563eb;--danger:#fda29b;
+--danger-bg:#3a1712;--ok:#6ce9a6;--ok-bg:#0c2b1d;--warn:#fec84b;
+--warn-bg:#33270a;--gold:#ffd166;--gold-bg:#33270a;--focus:#8fbcff}}
+body{margin:0;background:var(--bg);color:var(--text);
+font-family:system-ui,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+font-size:16px;line-height:1.5;font-variant-numeric:tabular-nums}
+a{color:var(--accent)}
+h1{font-size:28px;line-height:1.2;margin:0 0 8px;font-weight:700}
+h2{font-size:19px;line-height:1.3;margin:0 0 12px;font-weight:650}
+p{margin:0 0 12px}
+.muted{color:var(--muted)}
+.small{font-size:13px}
+.brand{font-size:20px;font-weight:750;letter-spacing:.2px;margin:0 0 16px}
+.badge{display:inline-block;white-space:nowrap;padding:2px 10px;border-radius:999px;font-size:13px;
+font-weight:650;line-height:1.6;vertical-align:middle}
+.badge.demo{background:var(--gold-bg);color:var(--gold)}
+.badge.ok{background:var(--ok-bg);color:var(--ok)}
+.badge.warn{background:var(--warn-bg);color:var(--warn)}
+.badge.danger{background:var(--danger-bg);color:var(--danger)}
+.badge.neutral{background:var(--surface2);color:var(--muted)}
+.card{background:var(--surface);border:1px solid var(--border);
+border-radius:16px;padding:20px;margin:0 0 16px}
+.card.narrow{max-width:560px}
+.alert{border-radius:12px;padding:12px 16px;margin:0 0 16px;font-weight:550}
+.alert.danger{background:var(--danger-bg);color:var(--danger)}
+.alert.ok{background:var(--ok-bg);color:var(--ok)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;
+min-height:44px;padding:10px 18px;border-radius:12px;border:1px solid var(--border);
+background:var(--surface);color:var(--text);font-size:15px;font-weight:600;
+text-decoration:none;cursor:pointer;font-family:inherit}
+.btn.primary{background:var(--btn);border-color:var(--btn);color:var(--btn-text)}
+.btn.danger{background:var(--danger-bg);border-color:var(--danger);color:var(--danger)}
+.btn.block{display:flex;width:100%}
+.btn:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,
+summary:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+label{display:block;font-weight:600;margin:14px 0 6px}
+input[type="text"],input[type="password"],input[type="number"],select{
+width:100%;min-height:44px;padding:10px 12px;border:1px solid var(--border);
+border-radius:12px;background:var(--surface);color:var(--text);font-size:16px;
+font-family:inherit}
+input[readonly]{background:var(--surface2);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px}
+.check{display:flex;align-items:center;gap:10px;min-height:44px;font-weight:550}
+.check input{width:22px;height:22px;flex:none}
+form .btn{margin-top:16px}
+.help{color:var(--muted);font-size:13px;margin:4px 0 0}
+.shell{display:flex;min-height:100vh}
+.sidebar{width:232px;flex:none;background:var(--surface);position:sticky;top:0;height:100vh;
+border-right:1px solid var(--border);padding:24px 16px;display:flex;
+flex-direction:column;gap:4px}
+.sidebar .brand{padding:0 8px}
+.nav a{display:flex;align-items:center;min-height:44px;padding:10px 12px;
+border-radius:12px;color:var(--text);text-decoration:none;font-weight:550}
+.nav a.active{background:var(--surface2);font-weight:700}
+.sidebar .spacer{flex:1}
+.sidebar form{margin:0}
+.sidebar form .btn{margin-top:8px;width:100%}
+.theme-row{display:flex;gap:8px;padding:8px}
+.theme-row a{display:inline-flex;align-items:center;min-height:44px;padding:6px 12px;
+border:1px solid var(--border);border-radius:999px;text-decoration:none;color:var(--text);font-size:14px}
+.main{flex:1;min-width:0;padding:32px;max-width:1160px;margin:0 auto;width:100%}
+.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+.page-head p{color:var(--muted);margin:0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin-bottom:16px}
+.stat .num{font-size:30px;font-weight:750;line-height:1.15;min-height:40px;display:flex;align-items:center;margin:0 0 6px}
+.stat .cap{color:var(--muted);font-weight:600;font-size:14px}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:620px}
+th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--border);vertical-align:middle}
+th{color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:.4px}
+td.num,th.num{text-align:right}
+tr:last-child td{border-bottom:none}
+.row-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row-actions form{margin:0}
+.row-actions .btn{margin-top:0}
+details.confirm summary{display:inline-flex;align-items:center;min-height:44px;
+padding:10px 18px;border-radius:12px;border:1px solid var(--danger);
+background:var(--danger-bg);color:var(--danger);font-weight:600;cursor:pointer;list-style:none}
+details.confirm summary::-webkit-details-marker{display:none}
+details.confirm .btn{margin-top:8px}
+.empty{text-align:left;padding:8px 0}
+.empty h2{margin-bottom:6px}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0 20px}
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-card{width:100%;max-width:420px;padding:28px;margin:0}
+code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;
+background:var(--surface2);padding:1px 6px;border-radius:6px}
+.token-once{font-size:15px;word-break:break-all}
+@media (max-width:760px){
+table{min-width:0}
+thead{display:none}
+tr{display:block;padding:8px 0;border-bottom:1px solid var(--border)}
+tr:last-child{border-bottom:none}
+td{display:flex;justify-content:space-between;align-items:center;gap:16px;
+border-bottom:none;padding:6px 2px;text-align:right;word-break:break-word}
+td::before{content:attr(data-label);color:var(--muted);font-weight:650;
+text-align:left;flex:none}
+td.num{text-align:right}
+.row-actions{justify-content:flex-end}
+.shell{flex-direction:column}
+.sidebar{width:auto;height:auto;border-right:none;border-bottom:1px solid var(--border);
+padding:14px 16px 10px;position:sticky;top:0;z-index:5}
+.sidebar .brand{margin:0;padding:0}
+.sidebar .spacer,.theme-row{display:none}
+.nav{position:fixed;left:0;right:0;bottom:0;background:var(--surface);
+border-top:1px solid var(--border);display:flex;z-index:6;
+padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
+.nav a{flex:1;justify-content:center;text-align:center;padding:10px 2px;font-size:13px;min-height:48px}
+.sidebar form .btn{width:auto;margin-top:0}
+.sidebar .logout-row{display:flex;justify-content:flex-end;margin-top:-40px}
+.main{padding:20px 16px 104px}
+h1{font-size:24px}
+.card{padding:16px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+"#;
+
+fn page_shell(title: &str, theme: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"vi\" data-theme=\"{theme}\"><head>\
+         <meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{} · Tunnello</title><style>{CSS}</style></head><body>{body}</body></html>",
+        esc(title)
+    )
+}
+
+fn simple_page(title: &str, message: &str) -> String {
+    page_shell(
+        title,
+        "auto",
+        &format!(
+            "<main class=\"login-wrap\"><section class=\"card login-card\">\
+             <p class=\"brand\">Tunnello</p><h1>{}</h1><p>{}</p>\
+             <p><a class=\"btn primary\" href=\"/\">Về trang quản trị</a></p>\
+             </section></main>",
+            esc(title),
+            esc(message)
+        ),
+    )
+}
+
+const NAV: [(&str, &str, &str); 6] = [
+    ("overview", "/overview", "Tổng quan"),
+    ("tunnels", "/tunnels", "Tunnel"),
+    ("tokens", "/tokens", "Token"),
+    ("domains", "/domains", "Tên miền"),
+    ("quota", "/quota", "Quota"),
+    ("logs", "/logs", "Nhật ký"),
+];
+
+fn layout(
+    dash: &DashboardState,
+    title: &str,
+    active: &str,
+    theme: &str,
+    csrf: &str,
+    content: &str,
+) -> String {
+    let demo = if dash.demo_label {
+        " <span class=\"badge demo\">DEMO</span>"
+    } else {
+        ""
+    };
+    let mut nav = String::new();
+    for (key, href, label) in NAV {
+        let class = if key == active {
+            " class=\"active\""
+        } else {
+            ""
+        };
+        nav.push_str(&format!("<a{class} href=\"{href}\">{label}</a>"));
+    }
+    let body = format!(
+        "<div class=\"shell\">\
+         <aside class=\"sidebar\">\
+         <p class=\"brand\">Tunnello{demo}</p>\
+         <nav class=\"nav\" aria-label=\"Điều hướng chính\">{nav}</nav>\
+         <div class=\"spacer\"></div>\
+         <div class=\"theme-row\" aria-label=\"Giao diện\">\
+         <a href=\"?theme=light\">Sáng</a><a href=\"?theme=dark\">Tối</a></div>\
+         <div class=\"logout-row\"><form method=\"post\" action=\"/logout\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <button class=\"btn\" type=\"submit\">Đăng xuất</button></form></div>\
+         </aside>\
+         <main class=\"main\">{content}</main></div>"
+    );
+    page_shell(title, theme, &body)
+}
+
+fn page_head(title: &str, subtitle: &str, primary: &str) -> String {
+    format!(
+        "<div class=\"page-head\"><div><h1>{}</h1><p>{}</p></div>{primary}</div>",
+        esc(title),
+        esc(subtitle)
+    )
+}
+
+fn notice_html(notice: &Option<(u16, String)>) -> String {
+    match notice {
+        Some((status, msg)) if *status >= 400 => {
+            format!("<p class=\"alert danger\" role=\"alert\">{}</p>", esc(msg))
+        }
+        Some((_, msg)) => format!("<p class=\"alert ok\" role=\"status\">{}</p>", esc(msg)),
+        None => String::new(),
+    }
+}
+
+fn notice_status(notice: &Option<(u16, String)>) -> u16 {
+    notice.as_ref().map(|(s, _)| *s).unwrap_or(200)
+}
+
+fn status_badge(record: &TokenRecord) -> String {
+    match record.status_at(now_unix_secs()) {
+        "active" => "<span class=\"badge ok\">Đang hoạt động</span>".into(),
+        "expired" => "<span class=\"badge warn\">Hết hạn</span>".into(),
+        _ => "<span class=\"badge danger\">Đã thu hồi</span>".into(),
+    }
+}
+
+fn scope_label(record: &TokenRecord) -> String {
+    record
+        .scopes
+        .iter()
+        .map(|s| match s {
+            TunnelKind::Http => "HTTP",
+            TunnelKind::Tcp => "TCP",
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn overview_page(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    theme: &str,
+    csrf: &str,
+    notice: Option<(u16, String)>,
+) -> Response {
+    state.refresh_obs();
+    let stats = state.stats_snapshot();
+    let snap = state.metrics.snapshot();
+    let records = state.token_records(true).unwrap_or_default();
+    let active_tokens = records
+        .iter()
+        .filter(|r| r.status_at(now_unix_secs()) == "active")
+        .count();
+    let health = state.health.body();
+    let health_badge = if health.ready && !state.health.degraded() {
+        "<span class=\"badge ok\">Sẵn sàng</span>"
+    } else if health.ready {
+        "<span class=\"badge warn\">Sẵn sàng, có cảnh báo</span>"
+    } else {
+        "<span class=\"badge danger\">Chưa sẵn sàng</span>"
+    };
+    let audit = state.audit_entries(5);
+    let audit_rows = if audit.is_empty() {
+        "<p class=\"muted\">Chưa có sự kiện nào. Sự kiện đăng nhập, tạo/thu hồi token \
+         và phiên tunnel sẽ xuất hiện tại đây.</p>"
+            .to_string()
+    } else {
+        let mut rows = String::new();
+        for entry in &audit {
+            rows.push_str(&format!(
+                "<tr><td data-label=\"Thời gian\">{}</td><td data-label=\"Sự kiện\">{}</td><td data-label=\"Token\">{}</td></tr>",
+                esc(&fmt_time(entry.ts)),
+                esc(&entry.event),
+                esc(entry.token_id.as_deref().unwrap_or("—"))
+            ));
+        }
+        format!(
+            "<div class=\"table-wrap\"><table><thead><tr><th>Thời gian</th>\
+             <th>Sự kiện</th><th>Token</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        )
+    };
+    let content = format!(
+        "{head}{notice}\
+         <div class=\"grid\">\
+         <section class=\"card stat\"><p class=\"cap\">Phiên tunnel đang mở</p>\
+         <p class=\"num\">{sessions}</p><p class=\"muted small\">{streams} stream đang truyền</p></section>\
+         <section class=\"card stat\"><p class=\"cap\">Token đang hoạt động</p>\
+         <p class=\"num\">{active_tokens}</p><p class=\"muted small\">trên tổng {total_tokens} token</p></section>\
+         <section class=\"card stat\"><p class=\"cap\">Dữ liệu đã truyền</p>\
+         <p class=\"num\">{bytes}</p><p class=\"muted small\">vào {bytes_in} · ra {bytes_out}</p></section>\
+         <section class=\"card stat\"><p class=\"cap\">Tình trạng broker</p>\
+         <p class=\"num\">{health_badge}</p><p class=\"muted small\">quota cảnh báo {qw} · đã cạn {qe}</p></section>\
+         </div>\
+         <section class=\"card\"><h2>Sự kiện gần đây</h2>{audit_rows}\
+         <p><a href=\"/logs\">Xem nhật ký và kiểm tra hệ thống</a></p></section>\
+         <section class=\"card narrow\"><h2>Đổi mật khẩu quản trị</h2>\
+         <p class=\"muted\">Đổi xong, mọi phiên đăng nhập hiện tại sẽ bị đăng xuất \
+         và cần đăng nhập lại bằng mật khẩu mới.</p>\
+         {password_file_note}\
+         <form method=\"post\" action=\"/password/change\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <label for=\"current_password\">Mật khẩu hiện tại</label>\
+         <input id=\"current_password\" name=\"current_password\" type=\"password\" autocomplete=\"current-password\" required>\
+         <label for=\"new_password\">Mật khẩu mới (ít nhất 12 ký tự)</label>\
+         <input id=\"new_password\" name=\"new_password\" type=\"password\" autocomplete=\"new-password\" required minlength=\"12\">\
+         <label for=\"confirm_password\">Nhập lại mật khẩu mới</label>\
+         <input id=\"confirm_password\" name=\"confirm_password\" type=\"password\" autocomplete=\"new-password\" required minlength=\"12\">\
+         <button class=\"btn\" type=\"submit\">Đổi mật khẩu</button></form></section>",
+        head = page_head(
+            "Tổng quan",
+            "Broker đang chạy thế nào, nhìn trong vài giây.",
+            "<a class=\"btn primary\" href=\"/tokens\">Tạo token mới</a>",
+        ),
+        notice = notice_html(&notice),
+        sessions = stats.sessions,
+        streams = stats.streams,
+        total_tokens = records.len(),
+        bytes = fmt_bytes(stats.bytes_in.saturating_add(stats.bytes_out)),
+        bytes_in = fmt_bytes(stats.bytes_in),
+        bytes_out = fmt_bytes(stats.bytes_out),
+        password_file_note = if dash.password_file.is_some() {
+            ""
+        } else {
+            "<p class=\"alert danger\" role=\"alert\">Broker chưa gắn tệp mật khẩu: \
+             mật khẩu mới chỉ có hiệu lực tới lần khởi động lại. Hãy chạy với \
+             --admin-password-file để lưu bền.</p>"
+        },
+        qw = snap.quota_accounts_warning,
+        qe = snap.quota_accounts_exhausted,
+    );
+    Response::html(
+        notice_status(&notice),
+        layout(dash, "Tổng quan", "overview", theme, csrf, &content),
+    )
+}
+
+fn tunnels_page(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let sessions = state.session_infos();
+    let body = if sessions.is_empty() {
+        "<section class=\"card empty\"><h2>Chưa có tunnel nào đang mở</h2>\
+         <p class=\"muted\">Khi client kết nối bằng một token hợp lệ, phiên tunnel \
+         sẽ xuất hiện tại đây kèm địa chỉ và số stream.</p>\
+         <p><a class=\"btn primary\" href=\"/tokens\">Tạo token để kết nối</a></p></section>"
+            .to_string()
+    } else {
+        let mut rows = String::new();
+        for s in &sessions {
+            let kinds = s
+                .kinds
+                .iter()
+                .map(|k| match k {
+                    TunnelKind::Http => "HTTP",
+                    TunnelKind::Tcp => "TCP",
+                })
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let address = match s.tcp_port {
+                Some(port) => format!("{}.{} · cổng TCP {}", s.slug, state.base_domain, port),
+                None => format!("{}.{}", s.slug, state.base_domain),
+            };
+            rows.push_str(&format!(
+                "<tr><td data-label=\"Địa chỉ\">{}</td><td data-label=\"Loại\">{}</td><td class=\"num\" data-label=\"Stream\">{}</td><td data-label=\"Token\">{}</td></tr>",
+                esc(&address),
+                esc(&kinds),
+                s.streams,
+                esc(&s.token_id)
+            ));
+        }
+        format!(
+            "<section class=\"card\"><div class=\"table-wrap\"><table>\
+             <thead><tr><th>Địa chỉ tunnel</th><th>Loại</th>\
+             <th class=\"num\">Stream</th><th>Token</th></tr></thead>\
+             <tbody>{rows}</tbody></table></div></section>"
+        )
+    };
+    let primary = if sessions.is_empty() {
+        ""
+    } else {
+        "<a class=\"btn primary\" href=\"/tokens\">Quản lý token</a>"
+    };
+    let content = format!(
+        "{}{}",
+        page_head(
+            "Tunnel",
+            "Các phiên client đang kết nối tới broker này.",
+            primary
+        ),
+        body
+    );
+    Response::html(
+        200,
+        layout(dash, "Tunnel", "tunnels", theme, csrf, &content),
+    )
+}
+
+fn tokens_page(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    theme: &str,
+    csrf: &str,
+    notice: Option<(u16, String)>,
+) -> Response {
+    let records = state.token_records(true).unwrap_or_default();
+    let usage = state.usage_map();
+    let list = if records.is_empty() {
+        "<section class=\"card empty\"><h2>Chưa có token nào</h2>\
+         <p class=\"muted\">Tạo token đầu tiên ở biểu mẫu bên dưới, rồi dùng token đó \
+         để client mở tunnel. Token chỉ hiện một lần khi tạo.</p></section>"
+            .to_string()
+    } else {
+        let mut rows = String::new();
+        for record in &records {
+            let used = usage.get(&record.id).map(|u| u.total()).unwrap_or(0);
+            let actions = if record.is_revoked() {
+                "<span class=\"muted small\">Đã đóng</span>".to_string()
+            } else {
+                format!(
+                    "<div class=\"row-actions\">\
+                     <form method=\"post\" action=\"/tokens/rotate\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <input type=\"hidden\" name=\"token_id\" value=\"{id}\">\
+                     <button class=\"btn\" type=\"submit\">Xoay token</button></form>\
+                     <details class=\"confirm\"><summary>Thu hồi</summary>\
+                     <form method=\"post\" action=\"/tokens/revoke\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <input type=\"hidden\" name=\"token_id\" value=\"{id}\">\
+                     <button class=\"btn danger\" type=\"submit\">Thu hồi ngay, đóng phiên</button>\
+                     </form></details></div>",
+                    id = esc(&record.id)
+                )
+            };
+            rows.push_str(&format!(
+                "<tr><td data-label=\"Slug\"><span><strong>{}</strong><br><span class=\"muted small\">{} · {}</span></span></td>\
+                 <td data-label=\"Trạng thái\">{}</td><td data-label=\"Phạm vi\">{}</td><td class=\"num\" data-label=\"Tháng này\">{} / {}</td><td data-label=\"Hành động\">{}</td></tr>",
+                esc(record.slug.as_deref().unwrap_or("(slug ngẫu nhiên)")),
+                esc(&record.id),
+                esc(record.tenant.as_deref().unwrap_or("không gắn khách")),
+                status_badge(record),
+                esc(&scope_label(record)),
+                fmt_bytes(used),
+                fmt_opt_bytes(record.limits.monthly_bytes),
+                actions
+            ));
+        }
+        format!(
+            "<section class=\"card\"><div class=\"table-wrap\"><table>\
+             <thead><tr><th>Slug · token</th><th>Trạng thái</th><th>Phạm vi</th>\
+             <th class=\"num\">Tháng này</th><th>Hành động</th></tr></thead>\
+             <tbody>{rows}</tbody></table></div></section>"
+        )
+    };
+    let content = format!(
+        "{head}{notice}{list}\
+         <section class=\"card\"><h2>Tạo token mới</h2>\
+         <p class=\"muted\">Token hiện đúng một lần sau khi tạo. Hãy sao chép và lưu \
+         vào nơi an toàn; broker chỉ lưu bản băm.</p>\
+         <form method=\"post\" action=\"/tokens/create\">\
+         <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+         <div class=\"form-grid\">\
+         <div><label for=\"tenant\">Khách / nhóm</label>\
+         <input id=\"tenant\" name=\"tenant\" type=\"text\" maxlength=\"128\" autocomplete=\"off\"><p class=\"help\">Không bắt buộc.</p></div>\
+         <div><label for=\"slug\">Slug cố định</label>\
+         <input id=\"slug\" name=\"slug\" type=\"text\" maxlength=\"63\" autocomplete=\"off\">\
+         <p class=\"help\">Để trống để cấp slug ngẫu nhiên.</p></div>\
+         <div><label for=\"monthly_mb\">Hạn mức tháng (MiB)</label>\
+         <input id=\"monthly_mb\" name=\"monthly_mb\" type=\"number\" min=\"1\" inputmode=\"numeric\"><p class=\"help\">Không bắt buộc.</p></div>\
+         <div><label for=\"max_sessions\">Số phiên đồng thời</label>\
+         <input id=\"max_sessions\" name=\"max_sessions\" type=\"number\" min=\"1\" inputmode=\"numeric\"><p class=\"help\">Không bắt buộc.</p></div>\
+         </div>\
+         <label class=\"check\"><input type=\"checkbox\" name=\"scope_http\" checked> Tunnel HTTP</label>\
+         <label class=\"check\"><input type=\"checkbox\" name=\"scope_tcp\" checked> Tunnel TCP</label>\
+         <button class=\"btn primary\" type=\"submit\">Tạo token</button></form></section>",
+        head = page_head(
+            "Token",
+            "Cấp, xoay và thu hồi quyền mở tunnel. Thu hồi đóng phiên ngay.",
+            "",
+        ),
+        notice = notice_html(&notice),
+    );
+    Response::html(
+        notice_status(&notice),
+        layout(dash, "Token", "tokens", theme, csrf, &content),
+    )
+}
+
+fn token_once_page(
+    dash: &DashboardState,
+    theme: &str,
+    csrf: &str,
+    title: &str,
+    record: &TokenRecord,
+    token: &str,
+) -> Response {
+    let content = format!(
+        "{head}\
+         <section class=\"card narrow\">\
+         <p class=\"alert warn\" role=\"alert\" style=\"background:var(--warn-bg);color:var(--warn)\">\
+         Token dưới đây chỉ hiện <strong>một lần duy nhất</strong>. Sao chép ngay và lưu \
+         vào trình quản lý mật khẩu; rời trang này là không xem lại được, chỉ có thể xoay token mới.</p>\
+         <label for=\"token_once\">Token cho {slug}</label>\
+         <input id=\"token_once\" class=\"token-once\" type=\"text\" readonly value=\"{token}\" autocomplete=\"off\">\
+         <p class=\"muted small\">Mã token: {id} · phạm vi {scope}</p>\
+         <p><a class=\"btn primary\" href=\"/tokens\">Đã lưu, về danh sách token</a></p>\
+         </section>",
+        head = page_head(title, "Lưu token ngay bây giờ.", ""),
+        slug = esc(record.slug.as_deref().unwrap_or("slug ngẫu nhiên")),
+        token = esc(token),
+        id = esc(&record.id),
+        scope = esc(&scope_label(record)),
+    );
+    Response::html(200, layout(dash, title, "tokens", theme, csrf, &content))
+}
+
+fn quota_page(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    theme: &str,
+    csrf: &str,
+    notice: Option<(u16, String)>,
+) -> Response {
+    let records = state.token_records(false).unwrap_or_default();
+    let usage = state.usage_map();
+    let snapshots: HashMap<String, crate::TokenQuotaSnapshot> = state
+        .quota_snapshots()
+        .into_iter()
+        .map(|s| (s.token_id.clone(), s))
+        .collect();
+    let (table, form) = if records.is_empty() {
+        (
+            "<section class=\"card empty\"><h2>Chưa có token để đặt hạn mức</h2>\
+             <p class=\"muted\">Tạo token trước; hạn mức tháng, băng thông và số phiên \
+             sẽ chỉnh được tại đây.</p>\
+             <p><a class=\"btn primary\" href=\"/tokens\">Tạo token</a></p></section>"
+                .to_string(),
+            String::new(),
+        )
+    } else {
+        let mut rows = String::new();
+        let mut options = String::new();
+        for record in &records {
+            let used = usage.get(&record.id).map(|u| u.total()).unwrap_or(0);
+            let pct = match record.limits.monthly_bytes {
+                Some(cap) if cap > 0 => {
+                    format!(" ({:.0}%)", used as f64 * 100.0 / cap as f64)
+                }
+                _ => String::new(),
+            };
+            let live = snapshots
+                .get(&record.id)
+                .map(|s| format!("{} phiên · {} stream", s.active_sessions, s.active_streams))
+                .unwrap_or_else(|| "0 phiên · 0 stream".into());
+            rows.push_str(&format!(
+                "<tr><td data-label=\"Token\"><span><strong>{}</strong><br><span class=\"muted small\">{}</span></span></td>\
+                 <td class=\"num\" data-label=\"Tháng này\">{} / {}{}</td><td class=\"num\" data-label=\"Băng thông\">{}</td>\
+                 <td data-label=\"Đang chạy\">{}</td><td class=\"num\" data-label=\"Tối đa phiên\">{}</td></tr>",
+                esc(record.slug.as_deref().unwrap_or("(slug ngẫu nhiên)")),
+                esc(&record.id),
+                fmt_bytes(used),
+                fmt_opt_bytes(record.limits.monthly_bytes),
+                pct,
+                fmt_bps(record.limits.bandwidth_bps),
+                esc(&live),
+                record
+                    .max_sessions
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into())
+            ));
+            options.push_str(&format!(
+                "<option value=\"{}\">{} ({})</option>",
+                esc(&record.id),
+                esc(record.slug.as_deref().unwrap_or("slug ngẫu nhiên")),
+                esc(&record.id)
+            ));
+        }
+        let table = format!(
+            "<section class=\"card\"><div class=\"table-wrap\"><table>\
+             <thead><tr><th>Token</th><th class=\"num\">Tháng này</th>\
+             <th class=\"num\">Băng thông</th><th>Đang chạy</th>\
+             <th class=\"num\">Tối đa phiên</th></tr></thead>\
+             <tbody>{rows}</tbody></table></div></section>"
+        );
+        let form = format!(
+            "<section class=\"card\"><h2>Chỉnh hạn mức</h2>\
+             <p class=\"muted\">Để trống ô nào là giữ nguyên giá trị đó. Nhập 0 để bỏ giới hạn \
+             (tháng, băng thông, số phiên).</p>\
+             <form method=\"post\" action=\"/quota/set\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <label for=\"token_id\">Token</label>\
+             <select id=\"token_id\" name=\"token_id\" required>{options}</select>\
+             <div class=\"form-grid\">\
+             <div><label for=\"q_monthly\">Hạn mức tháng, MiB</label>\
+             <input id=\"q_monthly\" name=\"monthly_mb\" type=\"number\" min=\"0\" inputmode=\"numeric\"></div>\
+             <div><label for=\"q_bw\">Băng thông, Mbit/s</label>\
+             <input id=\"q_bw\" name=\"bandwidth_mbps\" type=\"number\" min=\"0\" inputmode=\"numeric\"></div>\
+             <div><label for=\"q_sessions\">Số phiên đồng thời</label>\
+             <input id=\"q_sessions\" name=\"max_sessions\" type=\"number\" min=\"0\" inputmode=\"numeric\"></div>\
+             <div><label for=\"q_streams\">Số stream đồng thời</label>\
+             <input id=\"q_streams\" name=\"max_streams\" type=\"number\" min=\"1\" inputmode=\"numeric\"></div>\
+             </div>\
+             <button class=\"btn primary\" type=\"submit\">Lưu hạn mức</button></form></section>"
+        );
+        (table, form)
+    };
+    let content = format!(
+        "{}{}{}{}",
+        page_head(
+            "Quota",
+            "Hạn mức theo từng token, gộp mọi phiên của token đó.",
+            ""
+        ),
+        notice_html(&notice),
+        table,
+        form
+    );
+    Response::html(
+        notice_status(&notice),
+        layout(dash, "Quota", "quota", theme, csrf, &content),
+    )
+}
+
+fn doctor_label(name: &str) -> &'static str {
+    match name {
+        "cert" => "Chứng chỉ TLS",
+        "quota" => "Hạn mức",
+        "store" => "Kho token",
+        "clock" => "Đồng hồ hệ thống",
+        "disk" => "Dung lượng đĩa",
+        _ => "Kiểm tra",
+    }
+}
+
+fn first_number(detail: &str) -> Option<String> {
+    let mut num = String::new();
+    for c in detail.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+        } else if !num.is_empty() {
+            break;
+        }
+    }
+    (!num.is_empty()).then_some(num)
+}
+
+fn doctor_detail_vn(check: &tunnello_obs::DoctorCheck) -> String {
+    use DoctorStatus::*;
+    match (check.name, check.status) {
+        ("cert", Pass) => match first_number(&check.detail) {
+            Some(days) => format!("Chứng chỉ còn hạn {days} ngày."),
+            None => "Chứng chỉ còn hạn.".into(),
+        },
+        ("cert", Warn) => {
+            if check.detail.contains("not configured") {
+                "Broker chưa cấu hình TLS.".into()
+            } else {
+                match first_number(&check.detail) {
+                    Some(days) => format!("Chứng chỉ còn {days} ngày; nên lên lịch gia hạn."),
+                    None => "Chứng chỉ sắp hết hạn.".into(),
+                }
+            }
+        }
+        ("cert", Fail) => "Chứng chỉ hết hạn, chưa hiệu lực hoặc thiếu khi cần TLS.".into(),
+        ("quota", Pass) => "Mọi tài khoản còn dưới ngưỡng cảnh báo hạn mức.".into(),
+        ("quota", Warn) => "Có tài khoản gần hoặc đã cạn hạn mức tháng.".into(),
+        ("quota", Fail) => "Có hạn mức lưu không hợp lệ; hãy sửa cấu hình.".into(),
+        ("store", Pass) => "Kho token đọc/ghi được.".into(),
+        ("store", Warn) => "Đang dùng tệp token cũ; nên chuyển sang cơ sở dữ liệu.".into(),
+        ("store", Fail) => "Không truy cập được kho token.".into(),
+        ("clock", Pass) => "Đồng hồ hệ thống khớp mốc tham chiếu.".into(),
+        ("clock", Warn) => "Chưa có mốc giờ tin cậy để đối chiếu độ lệch.".into(),
+        ("clock", Fail) => "Đồng hồ lệch nhiều; hạn token/chứng chỉ có thể sai.".into(),
+        ("disk", Pass) => "Dung lượng đĩa còn đủ.".into(),
+        ("disk", Warn) => "Chưa đo dung lượng đĩa, hoặc đĩa bắt đầu chật.".into(),
+        ("disk", Fail) => "Đĩa sắp đầy.".into(),
+        _ => check.detail.clone(),
+    }
+}
+
+fn doctor_next_step(name: &str, status: DoctorStatus) -> &'static str {
+    match (name, status) {
+        (_, DoctorStatus::Pass) => "Không cần làm gì.",
+        ("cert", _) => "Kiểm tra gia hạn chứng chỉ trước khi hết hạn.",
+        ("quota", _) => "Xem trang Quota để nâng hạn mức cho khách sắp cạn.",
+        ("store", _) => "Kiểm tra tệp cơ sở dữ liệu và quyền truy cập của broker.",
+        ("clock", _) => "Bật đồng bộ giờ trên máy chủ rồi kiểm tra lại.",
+        ("disk", _) => "Giải phóng dung lượng hoặc mở rộng đĩa.",
+        _ => "Xem chi tiết và xử lý theo hướng dẫn vận hành.",
+    }
+}
+
+fn logs_page(state: &Arc<BrokerState>, dash: &DashboardState, theme: &str, csrf: &str) -> Response {
+    state.refresh_obs();
+    let report = state.doctor_report();
+    let mut doctor_rows = String::new();
+    for check in &report.checks {
+        let badge = match check.status {
+            DoctorStatus::Pass => "<span class=\"badge ok\">Đạt</span>",
+            DoctorStatus::Warn => "<span class=\"badge warn\">Cảnh báo</span>",
+            DoctorStatus::Fail => "<span class=\"badge danger\">Lỗi</span>",
+        };
+        doctor_rows.push_str(&format!(
+            "<tr><td data-label=\"Hạng mục\">{}</td><td data-label=\"Trạng thái\">{}</td><td data-label=\"Chi tiết\">{}</td><td data-label=\"Việc tiếp theo\">{}</td></tr>",
+            esc(doctor_label(check.name)),
+            badge,
+            esc(&doctor_detail_vn(check)),
+            esc(doctor_next_step(check.name, check.status))
+        ));
+    }
+    let audit = state.audit_entries(50);
+    let audit_body = if audit.is_empty() {
+        "<p class=\"muted\">Chưa có sự kiện nào được ghi. Đăng nhập, tạo/thu hồi token \
+         và phiên tunnel sẽ xuất hiện tại đây.</p>"
+            .to_string()
+    } else {
+        let mut rows = String::new();
+        for entry in &audit {
+            rows.push_str(&format!(
+                "<tr><td data-label=\"Thời gian\">{}</td><td data-label=\"Sự kiện\">{}</td><td data-label=\"Token\">{}</td><td data-label=\"Chi tiết\">{}</td></tr>",
+                esc(&fmt_time(entry.ts)),
+                esc(&entry.event),
+                esc(entry.token_id.as_deref().unwrap_or("—")),
+                esc(&entry.detail)
+            ));
+        }
+        format!(
+            "<div class=\"table-wrap\"><table><thead><tr><th>Thời gian</th>\
+             <th>Sự kiện</th><th>Token</th><th>Chi tiết</th></tr></thead>\
+             <tbody>{rows}</tbody></table></div>"
+        )
+    };
+    let content = format!(
+        "{head}\
+         <section class=\"card\"><h2>Kiểm tra hệ thống</h2>\
+         <div class=\"table-wrap\"><table><thead><tr><th>Hạng mục</th>\
+         <th>Trạng thái</th><th>Chi tiết</th><th>Việc tiếp theo</th></tr></thead>\
+         <tbody>{doctor_rows}</tbody></table></div></section>\
+         <section class=\"card\"><h2>Nhật ký sự kiện</h2>{audit_body}</section>",
+        head = page_head(
+            "Nhật ký / Doctor",
+            "Sức khỏe broker và sự kiện quản trị gần nhất. Nhật ký không chứa token hay mật khẩu.",
+            "<a class=\"btn primary\" href=\"/logs\">Tải lại</a>",
+        )
+    );
+    Response::html(
+        200,
+        layout(dash, "Nhật ký / Doctor", "logs", theme, csrf, &content),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Custom domains screen (Wave 4 Track B)
+// ---------------------------------------------------------------------------
+
+fn domain_status_badge(domain: &crate::CustomDomain) -> &'static str {
+    if domain.is_revoked() {
+        "<span class=\"badge danger\">Đã thu hồi</span>"
+    } else {
+        match domain.status {
+            crate::DomainStatus::Verified => "<span class=\"badge ok\">Đã xác minh</span>",
+            crate::DomainStatus::Pending => "<span class=\"badge warn\">Chờ xác minh</span>",
+            crate::DomainStatus::Failed => "<span class=\"badge danger\">Xác minh lỗi</span>",
+        }
+    }
+}
+
+fn cert_status_label(domain: &crate::CustomDomain) -> String {
+    match domain.cert_status {
+        crate::CertStatus::None => "Chưa có".to_string(),
+        crate::CertStatus::ChallengePending => format!(
+            "Đang chờ thử thách {} (mô phỏng)",
+            domain
+                .cert_challenge_type
+                .map(|t| t.as_str())
+                .unwrap_or("ACME")
+        ),
+        crate::CertStatus::IssuedMock => format!(
+            "Đã cấp mô phỏng, hết hạn {} (chưa phải chứng chỉ thật)",
+            domain
+                .cert_not_after
+                .map(fmt_time)
+                .unwrap_or_else(|| "—".into())
+        ),
+        crate::CertStatus::Failed => "Cấp mô phỏng lỗi".to_string(),
+    }
+}
+
+fn domains_page(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    theme: &str,
+    csrf: &str,
+    notice: Option<(u16, String)>,
+) -> Response {
+    let domains = match state.custom_domain_list(true) {
+        Ok(domains) => domains,
+        Err(e) => {
+            let content = format!(
+                "{}{}<section class=\"card empty\"><h2>Chưa dùng được tên miền riêng</h2>\
+                 <p class=\"muted\">{}</p>\
+                 <p><a class=\"btn primary\" href=\"/tokens\">Quản lý token</a></p></section>",
+                page_head(
+                    "Tên miền riêng",
+                    "Tên miền của khách trỏ về tunnel của đúng token sở hữu.",
+                    ""
+                ),
+                notice_html(&notice),
+                esc(&e.to_string())
+            );
+            return Response::html(
+                200,
+                layout(dash, "Tên miền riêng", "domains", theme, csrf, &content),
+            );
+        }
+    };
+    let records = state.token_records(false).unwrap_or_default();
+    let http_tokens: Vec<&TokenRecord> = records
+        .iter()
+        .filter(|r| r.scopes.contains(&TunnelKind::Http) && !r.is_revoked())
+        .collect();
+
+    let list = if domains.is_empty() {
+        "<section class=\"card empty\"><h2>Chưa có tên miền riêng nào</h2>\
+         <p class=\"muted\">Thêm tên miền của khách ở biểu mẫu bên dưới, rồi khách \
+         đăng bản ghi DNS xác minh sở hữu. Chỉ tên miền đã xác minh mới được \
+         định tuyến tới tunnel.</p></section>"
+            .to_string()
+    } else {
+        let mut rows = String::new();
+        for domain in &domains {
+            let (rec_name, rec_type, rec_value) = domain.verification_record(&state.base_domain);
+            let proof = if domain.is_revoked() {
+                "<span class=\"muted small\">Đã đóng định tuyến</span>".to_string()
+            } else {
+                format!(
+                    "<span class=\"small\">{} <code>{}</code><br>→ <code>{}</code></span>",
+                    rec_type,
+                    esc(&rec_name),
+                    esc(&rec_value)
+                )
+            };
+            let last_error = domain
+                .last_error
+                .as_deref()
+                .map(|e| {
+                    format!(
+                        "<br><span class=\"muted small\">Lỗi gần nhất: {}</span>",
+                        esc(e)
+                    )
+                })
+                .unwrap_or_default();
+            let actions = if domain.is_revoked() {
+                "<span class=\"muted small\">Đã đóng</span>".to_string()
+            } else {
+                let verify_label = if domain.status == crate::DomainStatus::Verified {
+                    "Kiểm tra lại"
+                } else {
+                    "Xác minh"
+                };
+                let acme = if domain.status == crate::DomainStatus::Verified {
+                    if domain.cert_status == crate::CertStatus::ChallengePending {
+                        format!(
+                            "<form method=\"post\" action=\"/domains/acme-complete\">\
+                             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                             <input type=\"hidden\" name=\"token_id\" value=\"{tid}\">\
+                             <input type=\"hidden\" name=\"domain\" value=\"{dom}\">\
+                             <button class=\"btn\" type=\"submit\">Hoàn tất ACME mô phỏng</button></form>",
+                            tid = esc(&domain.token_id),
+                            dom = esc(&domain.domain)
+                        )
+                    } else {
+                        format!(
+                            "<form method=\"post\" action=\"/domains/acme-begin\">\
+                             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                             <input type=\"hidden\" name=\"token_id\" value=\"{tid}\">\
+                             <input type=\"hidden\" name=\"domain\" value=\"{dom}\">\
+                             <input type=\"hidden\" name=\"challenge_type\" value=\"dns-01\">\
+                             <button class=\"btn\" type=\"submit\">ACME DNS-01 mô phỏng</button></form>\
+                             <form method=\"post\" action=\"/domains/acme-begin\">\
+                             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                             <input type=\"hidden\" name=\"token_id\" value=\"{tid}\">\
+                             <input type=\"hidden\" name=\"domain\" value=\"{dom}\">\
+                             <input type=\"hidden\" name=\"challenge_type\" value=\"http-01\">\
+                             <button class=\"btn\" type=\"submit\">ACME HTTP-01 mô phỏng</button></form>",
+                            tid = esc(&domain.token_id),
+                            dom = esc(&domain.domain)
+                        )
+                    }
+                } else {
+                    String::new()
+                };
+                format!(
+                    "<div class=\"row-actions\">\
+                     <form method=\"post\" action=\"/domains/verify\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <input type=\"hidden\" name=\"token_id\" value=\"{tid}\">\
+                     <input type=\"hidden\" name=\"domain\" value=\"{dom}\">\
+                     <button class=\"btn\" type=\"submit\">{verify_label}</button></form>\
+                     {acme}\
+                     <details class=\"confirm\"><summary>Thu hồi</summary>\
+                     <form method=\"post\" action=\"/domains/revoke\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <input type=\"hidden\" name=\"token_id\" value=\"{tid}\">\
+                     <input type=\"hidden\" name=\"domain\" value=\"{dom}\">\
+                     <button class=\"btn danger\" type=\"submit\">Thu hồi ngay, đóng định tuyến</button>\
+                     </form></details></div>",
+                    tid = esc(&domain.token_id),
+                    dom = esc(&domain.domain)
+                )
+            };
+            rows.push_str(&format!(
+                "<tr><td data-label=\"Tên miền\"><span><strong>{}</strong><br>\
+                 <span class=\"muted small\">token {}</span></span></td>\
+                 <td data-label=\"Trạng thái\">{}<br><span class=\"muted small\">{}</span>{}</td>\
+                 <td data-label=\"Bản ghi xác minh\">{}</td>\
+                 <td data-label=\"Chứng chỉ\">{}</td>\
+                 <td data-label=\"Hành động\">{}</td></tr>",
+                esc(&domain.domain),
+                esc(&domain.token_id),
+                domain_status_badge(domain),
+                if domain.routes() {
+                    "Đang định tuyến"
+                } else {
+                    "Chưa định tuyến"
+                },
+                last_error,
+                proof,
+                esc(&cert_status_label(domain)),
+                actions
+            ));
+        }
+        format!(
+            "<section class=\"card\"><div class=\"table-wrap\"><table>\
+             <thead><tr><th>Tên miền</th><th>Trạng thái</th>\
+             <th>Bản ghi xác minh</th><th>Chứng chỉ</th><th>Hành động</th></tr></thead>\
+             <tbody>{rows}</tbody></table></div>\
+             <p class=\"muted small\">Giữ bản ghi xác minh trên DNS: bấm Kiểm tra lại mà \
+             bản ghi đã bị gỡ thì tên miền bị hạ xuống lỗi và đóng định tuyến. \
+             Chứng chỉ ở đây là mô phỏng ACME, chưa phải chứng chỉ thật.</p></section>"
+        )
+    };
+
+    let form = if http_tokens.is_empty() {
+        "<section class=\"card empty\"><h2>Chưa có token HTTP nào</h2>\
+         <p class=\"muted\">Tên miền riêng chỉ gắn được vào token có phạm vi HTTP. \
+         Hãy tạo token trước.</p>\
+         <p><a class=\"btn primary\" href=\"/tokens\">Tạo token</a></p></section>"
+            .to_string()
+    } else {
+        let mut options = String::new();
+        for record in &http_tokens {
+            options.push_str(&format!(
+                "<option value=\"{}\">{} ({})</option>",
+                esc(&record.id),
+                esc(record.slug.as_deref().unwrap_or("slug ngẫu nhiên")),
+                esc(&record.id)
+            ));
+        }
+        format!(
+            "<section class=\"card\"><h2>Thêm tên miền riêng</h2>\
+             <p class=\"muted\">Sau khi thêm, khách đăng bản ghi TXT hoặc CNAME hiện trong \
+             danh sách để chứng minh sở hữu, rồi bấm Xác minh. Tên miền đã xác minh của \
+             token khác không đăng ký lại được.</p>\
+             <form method=\"post\" action=\"/domains/create\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <div class=\"form-grid\">\
+             <div><label for=\"domain\">Tên miền của khách</label>\
+             <input id=\"domain\" name=\"domain\" type=\"text\" maxlength=\"253\" \
+             autocomplete=\"off\" placeholder=\"shop.example.com\" required>\
+             <p class=\"help\">Tên miền đầy đủ, không có https:// hay cổng.</p></div>\
+             <div><label for=\"domain_token\">Token sở hữu</label>\
+             <select id=\"domain_token\" name=\"token_id\" required>{options}</select>\
+             <p class=\"help\">Chỉ tunnel của token này nhận lưu lượng của tên miền.</p></div>\
+             <div><label for=\"domain_method\">Cách xác minh</label>\
+             <select id=\"domain_method\" name=\"method\">\
+             <option value=\"txt\">Bản ghi TXT</option>\
+             <option value=\"cname\">Bản ghi CNAME</option></select>\
+             <p class=\"help\">Cả hai đều đặt tại _tunnello-verify của tên miền.</p></div>\
+             </div>\
+             <button class=\"btn primary\" type=\"submit\">Thêm tên miền</button></form></section>"
+        )
+    };
+
+    let content = format!(
+        "{}{}{}{}",
+        page_head(
+            "Tên miền riêng",
+            "Tên miền của khách, xác minh sở hữu bằng DNS, chỉ định tuyến khi đã xác minh.",
+            ""
+        ),
+        notice_html(&notice),
+        list,
+        form
+    );
+    Response::html(
+        notice_status(&notice),
+        layout(dash, "Tên miền riêng", "domains", theme, csrf, &content),
+    )
+}
+
+fn domain_form_fields(req: &Request) -> (String, String) {
+    (
+        req.form.get("token_id").cloned().unwrap_or_default(),
+        req.form
+            .get("domain")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+    )
+}
+
+fn domain_create(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let (token_id, domain) = domain_form_fields(req);
+    let method = crate::VerificationMethod::parse(
+        req.form.get("method").map(|s| s.as_str()).unwrap_or("txt"),
+    )
+    .unwrap_or(crate::VerificationMethod::Txt);
+    if token_id.is_empty() || domain.is_empty() {
+        return domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((400, "Hãy nhập tên miền và chọn token sở hữu.".into())),
+        );
+    }
+    match state.register_domain(&token_id, &domain, method) {
+        Ok(row) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                200,
+                format!(
+                    "Đã thêm {} ở trạng thái chờ xác minh. Hãy đăng bản ghi {} trong danh sách rồi bấm Xác minh.",
+                    row.domain,
+                    method.as_str().to_ascii_uppercase()
+                ),
+            )),
+        ),
+        Err(e) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((400, format!("Chưa thêm được tên miền: {e}"))),
+        ),
+    }
+}
+
+async fn domain_verify(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let (token_id, domain) = domain_form_fields(req);
+    // DNS is blocking I/O; keep it off the async workers.
+    let blocking_state = state.clone();
+    let result =
+        tokio::task::spawn_blocking(move || blocking_state.verify_domain(&token_id, &domain)).await;
+    match result {
+        Ok(Ok(row)) if row.status == crate::DomainStatus::Verified => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                200,
+                format!(
+                    "Đã xác minh {}. Tên miền này giờ định tuyến tới tunnel của token sở hữu khi client đang kết nối.",
+                    row.domain
+                ),
+            )),
+        ),
+        Ok(Ok(row)) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                400,
+                format!(
+                    "Chưa xác minh được {} ({}). Hãy kiểm tra bản ghi DNS đã đăng đúng và đã lan truyền, rồi thử lại.",
+                    row.domain,
+                    row.last_error.as_deref().unwrap_or("dns_mismatch")
+                ),
+            )),
+        ),
+        Ok(Err(e)) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((400, format!("Chưa xác minh được tên miền: {e}"))),
+        ),
+        Err(_) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((500, "Kiểm tra DNS bị gián đoạn. Hãy thử lại.".into())),
+        ),
+    }
+}
+
+fn domain_revoke(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let (token_id, domain) = domain_form_fields(req);
+    match state.revoke_domain(&token_id, &domain) {
+        Ok(true) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                200,
+                "Đã thu hồi tên miền và đóng định tuyến ngay. Token khác không đăng ký lại được trong thời gian đóng băng chống chiếm.".into(),
+            )),
+        ),
+        Ok(false) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                404,
+                "Không tìm thấy tên miền đang hoạt động của token này. Hãy tải lại trang.".into(),
+            )),
+        ),
+        Err(e) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((400, format!("Chưa thu hồi được tên miền: {e}"))),
+        ),
+    }
+}
+
+fn domain_acme_begin(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let (token_id, domain) = domain_form_fields(req);
+    let challenge_type = crate::AcmeChallengeType::parse(
+        req.form
+            .get("challenge_type")
+            .map(|s| s.as_str())
+            .unwrap_or("dns-01"),
+    )
+    .unwrap_or(crate::AcmeChallengeType::Dns01);
+    match state.begin_acme_mock(&token_id, &domain, challenge_type) {
+        Ok(challenge) => {
+            let instruction = match challenge_type {
+                crate::AcmeChallengeType::Dns01 => format!(
+                    "Đăng bản ghi TXT {} → {} rồi bấm Hoàn tất ACME mô phỏng.",
+                    challenge.txt_name, challenge.txt_value
+                ),
+                crate::AcmeChallengeType::Http01 => format!(
+                    "Broker đang phục vụ thử thách tại /.well-known/acme-challenge/{} cho đúng tên miền này; bấm Hoàn tất ACME mô phỏng để kiểm tra.",
+                    challenge.token
+                ),
+            };
+            domains_page(
+                state,
+                dash,
+                theme,
+                csrf,
+                Some((
+                    200,
+                    format!(
+                        "Đã bắt đầu ACME {} mô phỏng cho {}. {} Đây là mô phỏng, chưa cấp chứng chỉ thật.",
+                        challenge_type.as_str(),
+                        challenge.domain,
+                        instruction
+                    ),
+                )),
+            )
+        }
+        Err(e) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((400, format!("Chưa bắt đầu được ACME mô phỏng: {e}"))),
+        ),
+    }
+}
+
+async fn domain_acme_complete(
+    state: &Arc<BrokerState>,
+    dash: &DashboardState,
+    req: &Request,
+    theme: &str,
+    csrf: &str,
+) -> Response {
+    let (token_id, domain) = domain_form_fields(req);
+    let blocking_state = state.clone();
+    let result =
+        tokio::task::spawn_blocking(move || blocking_state.complete_acme_mock(&token_id, &domain))
+            .await;
+    match result {
+        Ok(Ok(row)) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                200,
+                format!(
+                    "ACME mô phỏng cho {} đã hoàn tất ({}). Chưa có chứng chỉ thật nào được cấp.",
+                    row.domain,
+                    cert_status_label(&row)
+                ),
+            )),
+        ),
+        Ok(Err(e)) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((400, format!("ACME mô phỏng chưa hoàn tất: {e}"))),
+        ),
+        Err(_) => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                500,
+                "Kiểm tra ACME mô phỏng bị gián đoạn. Hãy thử lại.".into(),
+            )),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_requires_auth_off_loopback() {
+        assert!(metrics_allowed("127.0.0.1".parse().unwrap(), false));
+        assert!(metrics_allowed("::1".parse().unwrap(), false));
+        assert!(!metrics_allowed("203.0.113.9".parse().unwrap(), false));
+        assert!(metrics_allowed("203.0.113.9".parse().unwrap(), true));
+    }
+
+    #[test]
+    fn esc_neutralises_markup() {
+        assert_eq!(
+            esc("<script>alert('x')</script>"),
+            "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"
+        );
+    }
+
+    #[test]
+    fn fmt_time_known_dates() {
+        assert_eq!(fmt_time(0), "—");
+        assert_eq!(fmt_time(1_767_225_600), "2026-01-01 00:00 UTC");
+        assert_eq!(fmt_time(1_700_000_000), "2023-11-14 22:13 UTC");
+    }
+}
