@@ -142,6 +142,7 @@ hosted sale is NO-GO and no money is charged. For now, self-host the
 MIT core on your own VPS.
 
 **How do I restore from a backup?** Stop the broker, `store restore`
-the SQLite store, put config/ACME state back with the right modes,
+the SQLite store, put config/ACME state/dns-token file/portal MFA
+key back with the right modes,
 start, run doctor. RPO equals the backup's age; details in
 [install.md](install.md) (Vietnamese).

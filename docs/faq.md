@@ -127,5 +127,6 @@ trùng tên Tunnello/Tunnelo, chưa luật sư clearance) nên hosted sale
 NO-GO, chưa thu tiền. Hiện chỉ tự host lõi MIT trên VPS của bạn.
 
 **Khôi phục từ bản sao lưu thế nào?** Dừng broker, `store restore`
-kho SQLite, đặt lại config/state ACME đúng mode, khởi động, chạy
+kho SQLite, đặt lại config/state ACME/file dns-token/khoá portal
+MFA đúng mode, khởi động, chạy
 doctor. RPO bằng tuổi bản sao lưu; chi tiết ở [install.md](install.md).

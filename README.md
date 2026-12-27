@@ -98,8 +98,9 @@ router, không cần IP tĩnh phía client.
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
   gỡ/rollback một lệnh (staging sandbox; chưa VPS/Internet thật);
-  sao lưu/khôi phục kho + config + state ACME (mã hoá bản sao lưu
-  offline) — [docs/install.md](docs/install.md), [docs/ha.md](docs/ha.md).
+  sao lưu/khôi phục kho + config + state ACME + file dns-token +
+  khoá portal MFA (mã hoá bản sao lưu offline) —
+  [docs/install.md](docs/install.md), [docs/ha.md](docs/ha.md).
 
 ## Số đo (kèm điều kiện — không phải số Internet)
 

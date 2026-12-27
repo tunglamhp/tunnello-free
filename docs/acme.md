@@ -143,14 +143,14 @@ sudo -u tunnello-acme tunnello-acme doctor \
   --zone acme.example.net --zone-id <zone-id> \
   --challenge-name _acme-challenge.acme.example.net \
   --state-dir /var/lib/tunnello-acme \
-  --dns-token-file /etc/tunnello-acme/cloudflare-token
+  --dns-token-file /etc/tunnello-acme/dns-token
 
 sudo -u tunnello-acme tunnello-acme ensure \
   --domain example.com --provider cloudflare \
   --zone acme.example.net --zone-id <zone-id> \
   --challenge-name _acme-challenge.acme.example.net \
   --state-dir /var/lib/tunnello-acme \
-  --dns-token-file /etc/tunnello-acme/cloudflare-token \
+  --dns-token-file /etc/tunnello-acme/dns-token \
   --contact ops@example.com \
   --reload-program /usr/bin/systemctl --reload-arg reload \
   --reload-arg tunnello-broker
@@ -171,6 +171,12 @@ sudo -u tunnello-acme tunnello-acme ensure \
 - ACME account key nằm trong `acme-account.json` (`0600`); mất file này thì
   tạo account mới được (không mất cert đang chạy), nhưng phải sao lưu cùng
   chính sách với state dir. Không đưa file này cho broker/dashboard.
+- Sao lưu vận hành ACME gồm: state dir + file dns-token riêng
+  (`/etc/tunnello-acme/dns-token`, `0600`, ngoài state) — với Porkbun là
+  **cả hai** file `--porkbun-key-file` + `--porkbun-secret-file` (`0600`)
+  hoặc secret store tương ứng. Thiếu các file này thì khôi phục không gia
+  hạn được cert; mã hoá bản sao lưu, giữ offline (danh sách đầy đủ:
+  [install.md](install.md)).
 
 ### Broker đọc key `0600` thế nào (quyết định đóng gói — Track B)
 

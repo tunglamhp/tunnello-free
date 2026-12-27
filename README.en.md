@@ -107,8 +107,9 @@ is configured). No inbound router ports, no static IP client-side.
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
   extraction, doctor, one-command uninstall/rollback (staging
-  sandbox; real VPS/Internet unproven); backup/restore of the store,
-  config and ACME state (encrypt backups, keep them offline) —
+  sandbox; real VPS/Internet unproven); backup/restore of the
+  store, config, ACME state, the dns-token file and the portal MFA
+  key (encrypt backups, keep them offline) —
   [docs/install.md](docs/install.md), [docs/ha.md](docs/ha.md)
   (Vietnamese).
 
