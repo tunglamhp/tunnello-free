@@ -135,7 +135,8 @@ RPO/`--force`/schema: [install.md](install.md); hai máy/snapshot:
 ## Chưa làm được (đừng kỳ vọng)
 
 Chứng chỉ ACME thật, ký số gói cài, dashboard có TLS thật, cổng tự
-đăng ký cho khách, tên miền riêng có TLS theo SNI, HA hai máy thật,
+đăng ký cho khách, cấp/gia hạn chứng chỉ tự động cho tên miền riêng
+(TLS theo SNI bằng file người vận hành tự cấp đã có từ lab.12), HA hai máy thật,
 SSO với IdP thật. Nhãn hiệu còn BLOCK (tiền lệ trùng tên, chưa luật
 sư clearance) nên chưa bán hosted (hosted sale NO-GO), chưa thu tiền.
 Danh sách đầy đủ kèm bằng chứng: [claim-register.md](claim-register.md).

@@ -54,8 +54,9 @@ different places.
 session (client dropped), the subdomain is wrong, or a custom domain
 has not verified ownership. Check the client still logs connected
 and the address is exactly `<slug>.<domain>`; for custom domains see
-[custom-domain.md](custom-domain.md) (plain HTTP only, no SNI TLS
-yet).
+[custom-domain.md](custom-domain.md) (HTTPS by SNI needs the
+operator to configure `--https-*` plus per-domain certificate
+files; issuance is not automatic yet).
 
 **429 / rate limited.** A per-IP/token/account rate limit or a
 monthly/session quota is exhausted — the broker answers a uniform

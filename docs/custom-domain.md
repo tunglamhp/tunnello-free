@@ -8,7 +8,9 @@ tunnel HTTP của **đúng token sở hữu**.
 > **Trạng thái thật:** đây là bản triển khai đầu tiên, chưa đủ điều
 > kiện production cho khách thật. Chứng chỉ ACME ở đây là **mô phỏng**
 > (mock): không có CA nào được liên hệ, không có chứng chỉ thật nào
-> được cấp, và broker chưa kết thúc TLS theo từng tên miền riêng.
+> được cấp cho tên miền riêng. Từ lab.12 broker kết thúc TLS theo
+> SNI cho tên miền riêng bằng file chứng chỉ người vận hành tự cấp
+> (mục "TLS theo SNI" dưới) — cấp/gia hạn tự động vẫn chưa có.
 > Xem mục "Chưa làm / BLOCK" ở cuối.
 
 ## Cách hoạt động
@@ -180,6 +182,45 @@ JSON cũ không có chỗ giữ trạng thái tên miền và giao diện nói r
 - Pebble (CA thử nghiệm cục bộ) không có sẵn trên máy phát triển nên
   chưa chạy; đường mock ở trên là bằng chứng duy nhất hiện có.
 
+## TLS theo SNI (lab.12, file chứng chỉ người vận hành cấp)
+
+Listener HTTPS khách truy cập là tuỳ chọn, tắt mặc định:
+
+```sh
+tunnello-broker serve --db <sqlite> --base-domain <domain> \
+  --https-bind 0.0.0.0:443 \
+  --https-tls-cert <fullchain.pem> --https-tls-key <privkey.pem> \
+  --custom-domain-tls shop.example.com=<cert.pem>:<key.pem> \
+  [--custom-domain-tls <domain>=<cert.pem>:<key.pem>]...
+```
+
+- Cặp mặc định phải phủ `<domain>` + `*.<domain>` (cặp wildcard
+  ACME ở [acme.md](acme.md)); chỉ trình cho apex và tên slug một
+  nhãn dưới base domain. Slug không tồn tại vẫn bắt tay TLS được
+  rồi nhận 404 chung như apex — không lộ slug nào tồn tại.
+- Mỗi tên miền riêng một cặp file riêng. Chứng chỉ chỉ được trình
+  khi tên miền đang `verified`, không bị đóng băng định tuyến, và
+  token sở hữu còn hoạt động có phạm vi HTTP — cùng cổng kiểm tra
+  với định tuyến HTTP. Chưa xác minh/thu hồi/đóng băng/token chết,
+  tên miền con của tên miền riêng, SNI lạ, SNI nhiều nhãn dưới base
+  domain, hoặc không có SNI: **bắt tay TLS bị huỷ**, không trình
+  chứng chỉ dự phòng của tenant khác hay wildcard.
+- `Host` phải khớp đúng tên SNI (đã chuẩn hoá hoa/thường + dấu
+  chấm cuối); lệch nhau nhận cùng 404 chung như host lạ. Ghép SNI
+  của tenant này với `Host` của tenant khác không định tuyến được.
+  Origin nhận `X-Forwarded-Proto: https`.
+- Chứng chỉ nạp một lần lúc khởi động; cặp cert/key lệch, trùng
+  tên miền, tên dành riêng, hoặc chồng lấn base domain đều từ chối
+  khởi động. Gia hạn = thay file + restart broker (chưa reload
+  nóng, gián đoạn ngắn là đã biết). Chứng chỉ hết hạn bị client
+  kiểm chứng từ chối ở bắt tay — cảnh báo/gia hạn thuộc doctor
+  ACME, broker không tự gia hạn.
+- Bằng chứng lab.12: ma trận SNI 10 ca trên broker thật loopback
+  với CA test + tên giả (`tunnels.test`, `*.example.com`), không
+  ACME/DNS/token thật — `crates/tunnello-broker/tests/sni_matrix.rs`
+  (4 test). Chưa chứng minh: chứng chỉ thật (LE staging/production),
+  DNS thật trỏ về broker, trình duyệt/thiết bị thật, SNI production.
+
 ## Nhật ký và riêng tư
 
 Sự kiện `domain_register`, `domain_verify_ok`, `domain_verify_fail`,
@@ -194,9 +235,12 @@ broker của lượt quét tự động chỉ in số đếm.
 
 ## Chưa làm / BLOCK trước production
 
-1. **Chứng chỉ thật + TLS theo tên miền**: chưa có ACME thật, chưa
-   chọn chứng chỉ theo SNI cho tên miền riêng, chưa gia hạn tự động.
-   Tên miền riêng hiện chỉ chạy trên cổng HTTP thường của broker.
+1. **Chứng chỉ thật + gia hạn tự động cho tên miền riêng**: TLS
+   theo SNI đã có từ lab.12 với file người vận hành tự cấp (mục
+   trên), nhưng ACME cho tên miền riêng vẫn là mock — chưa cấp/gia
+   hạn tự động, chưa reload nóng, chưa chứng chỉ LE staging/
+   production, chưa DNS/trình duyệt thật. Không cấu hình
+   `--https-*` thì tên miền riêng vẫn chỉ chạy HTTP thường.
 2. **DNSSEC mới ở mức stub resolver**: đã có DO/CD/AD + bogus
    fail-closed khi resolver đệ quy hỗ trợ xác thực, nhưng broker
    tin resolver đó và đường mạng tới nó — chưa xác thực chuỗi tin

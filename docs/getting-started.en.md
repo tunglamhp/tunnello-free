@@ -144,7 +144,9 @@ run doctor. Order and RPO/`--force`/schema warnings:
 
 Not yet available: real ACME certificates, signed packages, a
 dashboard with real TLS,
-a self-service sign-up portal, custom domains with SNI TLS, HA across
+a self-service sign-up portal, automatic certificate issuance/renewal
+for custom domains (SNI TLS from operator-supplied files exists
+since lab.12), HA across
 two real machines, SSO against a real IdP. The trademark is still
 BLOCKED (same-name prior art, no lawyer clearance yet), so there is
 no hosted sale (hosted sale NO-GO) and no money is charged. The full

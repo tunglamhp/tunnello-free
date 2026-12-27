@@ -51,7 +51,8 @@ hai nơi khác nhau.
 (client đã rớt), sai tên miền con, hoặc tên miền riêng chưa xác minh
 sở hữu. Kiểm client còn log connected không, đúng
 `<slug>.<tên-miền>` chưa; tên miền riêng xem
-[custom-domain.md](custom-domain.md) (chỉ HTTP thường, chưa TLS SNI).
+[custom-domain.md](custom-domain.md) (HTTPS theo SNI cần người
+vận hành cấu hình `--https-*` + file chứng chỉ riêng; chưa cấp tự động).
 
 **429 / bị giới hạn tốc độ.** Rate-limit theo IP/token/tài khoản
 hoặc quota tháng/phiên đã chạm trần — broker trả 429 đồng nhất, cố ý

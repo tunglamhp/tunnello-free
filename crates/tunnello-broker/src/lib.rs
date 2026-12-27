@@ -39,7 +39,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -145,6 +145,35 @@ pub struct TlsConfig {
     pub cert_pem: PathBuf,
     pub key_pem: PathBuf,
 }
+
+/// Operator-supplied certificate for one custom domain, served only
+/// while that domain is verified (and not routing-frozen) for a
+/// token that is still active with HTTP scope. The files are loaded
+/// once at startup; renewal means replacing the files and restarting
+/// the broker (no hot reload in this build).
+#[derive(Debug, Clone)]
+pub struct CustomDomainTlsConfig {
+    pub domain: String,
+    pub tls: TlsConfig,
+}
+
+/// Public HTTPS (visitor) TLS termination with SNI certificate
+/// selection (lab.12). `default_cert` must cover the base domain and
+/// `*.<base-domain>` (the wildcard ACME pair); it is presented only
+/// for the apex and single-label slug names under the base domain.
+/// A custom domain gets its own certificate from `custom_certs`, and
+/// only while verified and routable — an unknown, missing,
+/// unverified, revoked or frozen SNI aborts the handshake instead of
+/// falling back to another tenant's (or the wildcard) certificate.
+#[derive(Debug, Clone)]
+pub struct PublicTlsConfig {
+    pub default_cert: TlsConfig,
+    pub custom_certs: Vec<CustomDomainTlsConfig>,
+}
+
+/// Hard cap on operator-configured custom-domain certificates, so a
+/// config mistake cannot make startup load unbounded key material.
+pub const MAX_CUSTOM_DOMAIN_CERTS: usize = 256;
 
 /// One operator-issued token as stored by the broker: hash only, never the
 /// raw token.
@@ -276,6 +305,12 @@ pub struct BrokerConfig {
     pub tcp_bind_ip: IpAddr,
     pub base_domain: String,
     pub tls: Option<TlsConfig>,
+    /// Public HTTPS visitor listener (lab.12 SNI termination).
+    /// `https_bind` and `https_tls` must be set together; with
+    /// neither set there is no HTTPS listener and custom domains
+    /// stay plain-HTTP only, exactly as before.
+    pub https_bind: Option<SocketAddr>,
+    pub https_tls: Option<PublicTlsConfig>,
     pub tokens: Vec<TokenRecord>,
     pub limits: Limits,
     pub max_sessions: usize,
@@ -367,6 +402,11 @@ impl std::fmt::Debug for BrokerConfig {
             .field("ws_bind", &self.ws_bind)
             .field("http_bind", &self.http_bind)
             .field("base_domain", &self.base_domain)
+            .field("https_bind", &self.https_bind)
+            .field(
+                "https_custom_certs",
+                &self.https_tls.as_ref().map(|t| t.custom_certs.len()),
+            )
             .field("tokens", &self.tokens.len())
             .field("max_sessions", &self.max_sessions)
             .field("store", &self.store.is_some())
@@ -385,6 +425,8 @@ impl Default for BrokerConfig {
             tcp_bind_ip: "127.0.0.1".parse().unwrap(),
             base_domain: "localhost".to_string(),
             tls: None,
+            https_bind: None,
+            https_tls: None,
             tokens: Vec::new(),
             limits: Limits::default(),
             max_sessions: 1024,
@@ -1805,6 +1847,25 @@ impl BrokerState {
         self.custom_domains.read().unwrap().get(host).cloned()
     }
 
+    /// True when `host` is a verified, non-frozen custom domain
+    /// whose owning token is still active with HTTP scope. This is
+    /// the single gate shared by HTTP routing and by SNI
+    /// certificate selection, so a domain that stops routing also
+    /// stops being presented its certificate at the next handshake.
+    fn custom_domain_routable(&self, host: &str) -> bool {
+        let Some(token_id) = self.custom_domain_owner(host) else {
+            return false;
+        };
+        let now = now_unix_secs();
+        self.tokens.read().unwrap().iter().any(|record| {
+            record.id == token_id
+                && !record.is_revoked()
+                && !record.account_suspended
+                && !record.is_expired_at(now)
+                && record.scopes.contains(&TunnelKind::Http)
+        })
+    }
+
     /// Key authorization for a mock HTTP-01 challenge token, only
     /// when the request host is exactly the bound domain and the
     /// challenge has not expired (host-spoofing guard).
@@ -1826,6 +1887,7 @@ impl BrokerState {
 pub struct BrokerHandle {
     ws_addr: SocketAddr,
     http_addr: SocketAddr,
+    https_addr: Option<SocketAddr>,
     admin_addr: Option<SocketAddr>,
     state: Arc<BrokerState>,
     /// Dashboard auth state, when the dashboard is enabled. Held so
@@ -1843,6 +1905,11 @@ impl BrokerHandle {
 
     pub fn http_addr(&self) -> SocketAddr {
         self.http_addr
+    }
+
+    /// Public HTTPS (SNI) listener address, when configured.
+    pub fn https_addr(&self) -> Option<SocketAddr> {
+        self.https_addr
     }
 
     /// Wave 6 HA identity of this broker in the shared store.
@@ -2248,6 +2315,34 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
                 .to_string(),
         ));
     }
+    match (&config.https_bind, &config.https_tls) {
+        (Some(_), Some(public)) => {
+            if public.custom_certs.len() > MAX_CUSTOM_DOMAIN_CERTS {
+                return Err(BrokerError::Config(format!(
+                    "https custom_certs exceeds {MAX_CUSTOM_DOMAIN_CERTS} entries"
+                )));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for entry in &public.custom_certs {
+                // Same rules as domain registration: reserved names
+                // and anything overlapping the base-domain space can
+                // never hold a custom certificate here.
+                let domain = validate_custom_domain(&entry.domain, &base_domain)?;
+                if !seen.insert(domain) {
+                    return Err(BrokerError::Config(format!(
+                        "duplicate https custom cert for {:?}",
+                        entry.domain
+                    )));
+                }
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(BrokerError::Config(
+                "https_bind and https_tls must be configured together".to_string(),
+            ));
+        }
+    }
     let mut ids = std::collections::HashSet::new();
     let mut hashes = std::collections::HashSet::new();
     for record in &config.tokens {
@@ -2286,7 +2381,15 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
     Ok(base_domain)
 }
 
-fn build_tls_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, BrokerError> {
+fn load_cert_and_key(
+    tls: &TlsConfig,
+) -> Result<
+    (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ),
+    BrokerError,
+> {
     use rustls::pki_types::pem::PemObject as _;
     let cert_pem = fs::read(&tls.cert_pem).map_err(|e| {
         BrokerError::Tls(format!("cannot open cert {}: {e}", tls.cert_pem.display()))
@@ -2302,17 +2405,109 @@ fn build_tls_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, BrokerError> {
         .map_err(|e| BrokerError::Tls(format!("cannot open key {}: {e}", tls.key_pem.display())))?;
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_pem)
         .map_err(|e| BrokerError::Tls(format!("cannot parse key PEM: {e}")))?;
+    Ok((certs, key))
+}
+
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     // One explicit crypto provider: ring, as pinned in the workspace
     // dependencies (SEC-23). Upstream deprecates ring for lacking
     // post-quantum groups; switching providers is a workspace decision.
     #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn build_tls_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, BrokerError> {
+    let (certs, key) = load_cert_and_key(tls)?;
+    let server_config = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| BrokerError::Tls(format!("tls protocol versions: {e}")))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| BrokerError::Tls(format!("tls cert/key mismatch: {e}")))?;
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+fn load_certified_key(tls: &TlsConfig) -> Result<Arc<rustls::sign::CertifiedKey>, BrokerError> {
+    let (certs, key) = load_cert_and_key(tls)?;
+    // from_der verifies the key matches the end-entity certificate;
+    // a mismatched pair refuses startup instead of serving a
+    // certificate whose key the broker does not hold.
+    let certified = rustls::sign::CertifiedKey::from_der(certs, key, &ring_provider())
+        .map_err(|e| BrokerError::Tls(format!("tls cert/key mismatch: {e}")))?;
+    Ok(Arc::new(certified))
+}
+
+/// SNI certificate selection for the public HTTPS listener
+/// (lab.12). Fail-closed by construction: only the apex and
+/// single-label slug names under the base domain get the default
+/// (wildcard) certificate, only a currently verified + routable
+/// custom domain gets its own certificate, and everything else —
+/// no SNI, a foreign name, a multi-label name the wildcard does
+/// not cover, an unverified/revoked/frozen custom domain — returns
+/// `None`, which aborts the handshake. There is no fallback
+/// certificate to leak across tenants.
+struct SniCertResolver {
+    base_domain: String,
+    default_key: Arc<rustls::sign::CertifiedKey>,
+    custom_keys: HashMap<String, Arc<rustls::sign::CertifiedKey>>,
+    state: Arc<BrokerState>,
+}
+
+impl std::fmt::Debug for SniCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SniCertResolver")
+            .field("base_domain", &self.base_domain)
+            .field("custom_certs", &self.custom_keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl rustls::server::ResolvesServerCert for SniCertResolver {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let sni = normalize_hostname(client_hello.server_name()?)?;
+        if sni == self.base_domain {
+            return Some(self.default_key.clone());
+        }
+        if let Some(slug) = sni
+            .strip_suffix(&format!(".{}", self.base_domain))
+            .filter(|slug| !slug.is_empty() && !slug.contains('.'))
+        {
+            let _ = slug;
+            return Some(self.default_key.clone());
+        }
+        let key = self.custom_keys.get(&sni)?;
+        if self.state.custom_domain_routable(&sni) {
+            Some(key.clone())
+        } else {
+            None
+        }
+    }
+}
+
+fn build_https_acceptor(
+    public: &PublicTlsConfig,
+    base_domain: &str,
+    state: Arc<BrokerState>,
+) -> Result<TlsAcceptor, BrokerError> {
+    let mut custom_keys = HashMap::new();
+    for entry in &public.custom_certs {
+        let domain = validate_custom_domain(&entry.domain, base_domain)?;
+        custom_keys.insert(domain, load_certified_key(&entry.tls)?);
+    }
+    let resolver = Arc::new(SniCertResolver {
+        base_domain: base_domain.to_string(),
+        default_key: load_certified_key(&public.default_cert)?,
+        custom_keys,
+        state,
+    });
+    let server_config = rustls::ServerConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| BrokerError::Tls(format!("tls protocol versions: {e}")))?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
@@ -2336,6 +2531,18 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
     let http_listener = TcpListener::bind(config.http_bind).await?;
     let ws_addr = ws_listener.local_addr()?;
     let http_addr = http_listener.local_addr()?;
+    // Public HTTPS listener binds up front too (a bind failure must
+    // refuse startup, not half-start); its SNI acceptor is built
+    // after the state exists because certificate selection reads
+    // live custom-domain routing state.
+    let (https_listener, https_addr) = match config.https_bind {
+        Some(bind) => {
+            let listener = TcpListener::bind(bind).await?;
+            let addr = listener.local_addr()?;
+            (Some(listener), Some(addr))
+        }
+        None => (None, None),
+    };
     // Admin listener binds before anything spawns, so a dashboard
     // misconfiguration fails startup instead of half-starting.
     let (admin_listener, admin_tls_acceptor, admin_addr) = match &config.dashboard {
@@ -2429,7 +2636,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         next_owner: AtomicU64::new(1),
         auth_guard: Mutex::new(AuthGuard::new(config.auth_policy)),
         quota: Arc::new(QuotaRegistry::new(config.store.clone())),
-        tls_configured: config.tls.is_some(),
+        tls_configured: config.tls.is_some() || config.https_tls.is_some(),
         store: config.store.clone(),
         broker_id: config
             .broker_id
@@ -2480,6 +2687,14 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
     // that cannot be read refuses startup instead of silently
     // dropping (or inventing) domain routing.
     state.refresh_custom_domains()?;
+    let https_acceptor = match &config.https_tls {
+        Some(public) => Some(build_https_acceptor(
+            public,
+            &state.base_domain.clone(),
+            state.clone(),
+        )?),
+        None => None,
+    };
     let ws_task = tokio::spawn(ws_accept_loop(
         ws_listener,
         state.clone(),
@@ -2492,6 +2707,14 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         shutdown_rx.clone(),
     ));
     let mut tasks = vec![ws_task, http_task];
+    if let (Some(listener), Some(acceptor)) = (https_listener, https_acceptor) {
+        tasks.push(tokio::spawn(https_accept_loop(
+            listener,
+            state.clone(),
+            acceptor,
+            shutdown_rx.clone(),
+        )));
+    }
     if let Some(store) = &config.store {
         // Daily audit-retention prune for long-running brokers.
         let store = store.clone();
@@ -2665,6 +2888,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
     Ok(BrokerHandle {
         ws_addr,
         http_addr,
+        https_addr,
         admin_addr,
         state,
         dashboard: dashboard_state,
@@ -3417,7 +3641,70 @@ async fn http_accept_loop(
         let state = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            handle_http_conn(stream, peer, state).await;
+            handle_http_conn(stream, peer, state, None, "http").await;
+        });
+    }
+}
+
+/// Public HTTPS visitor listener: TLS termination with SNI
+/// certificate selection, then the same HTTP routing as the plain
+/// listener — except the request `Host` must equal the SNI name the
+/// certificate was selected for, so a visitor cannot pair one
+/// tenant's SNI/certificate with another tenant's Host routing.
+async fn https_accept_loop(
+    listener: TcpListener,
+    state: Arc<BrokerState>,
+    tls_acceptor: TlsAcceptor,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.changed() => break,
+            a = listener.accept() => a,
+        };
+        let (stream, peer) = match accepted {
+            Ok(v) => v,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        if !state
+            .public_ip_limiter
+            .lock()
+            .unwrap()
+            .check(peer.ip())
+            .is_allowed()
+        {
+            state.note_anomaly(AK::PublicRateLimited);
+            continue;
+        }
+        let permit = match state.public_semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let state = state.clone();
+        let tls_acceptor = tls_acceptor.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let deadline = state.handshake_timeout;
+            let accepted = timeout(deadline, tls_acceptor.accept(stream)).await;
+            let Ok(Ok(tls_stream)) = accepted else {
+                // Unknown/missing/unverified SNI, a stalled or
+                // malformed handshake: drop the connection. No
+                // certificate fallback, no HTTP error oracle.
+                return;
+            };
+            let Some(sni) = tls_stream
+                .get_ref()
+                .1
+                .server_name()
+                .and_then(normalize_hostname)
+            else {
+                return;
+            };
+            handle_http_conn(tls_stream, peer, state, Some(sni), "https").await;
         });
     }
 }
@@ -3484,12 +3771,15 @@ async fn tcp_accept_loop(
     // Listener dropped here: the public TCP port closes with the session.
 }
 
-async fn write_http_error(
-    stream: &mut TcpStream,
+async fn write_http_error<S>(
+    stream: &mut S,
     status: u16,
     reason: &str,
     body: &str,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}\n",
         body.len() + 1
@@ -3522,7 +3812,12 @@ struct ParsedHead {
     rest: Vec<u8>,
 }
 
-fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<ParsedHead, u16> {
+fn parse_http_head(
+    buf: &[u8],
+    head_len: usize,
+    peer: SocketAddr,
+    proto: &str,
+) -> Result<ParsedHead, u16> {
     // Lane A fuzz hardening: this head is forwarded verbatim to the
     // origin, so anything an origin might parse differently than we
     // do is a smuggling/injection shape and is refused here — bare
@@ -3683,7 +3978,7 @@ fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<Pars
         forwarded.push_str("\r\n");
     }
     forwarded.push_str(&format!("X-Forwarded-For: {}\r\n", peer.ip()));
-    forwarded.push_str("X-Forwarded-Proto: http\r\n");
+    forwarded.push_str(&format!("X-Forwarded-Proto: {proto}\r\n"));
     // Normalised host only: raw visitor bytes (case, port, trailing
     // dot) never reach the origin as a forwarding header.
     let forwarded_host = normalize_host_header(&host).unwrap_or_else(|| host.clone());
@@ -3697,7 +3992,15 @@ fn parse_http_head(buf: &[u8], head_len: usize, peer: SocketAddr) -> Result<Pars
         rest: buf[head_len..].to_vec(),
     })
 }
-async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<BrokerState>) {
+async fn handle_http_conn<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    state: Arc<BrokerState>,
+    expected_host: Option<String>,
+    proto: &'static str,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Read the head with a hard size cap and deadline (slowloris guard).
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let head_len = {
@@ -3746,7 +4049,7 @@ async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<Br
         }
     };
 
-    let parsed = match parse_http_head(&buf, head_len, peer) {
+    let parsed = match parse_http_head(&buf, head_len, peer, proto) {
         Ok(p) => p,
         Err(status) => {
             let _ = write_http_error(&mut stream, status, "Bad Request", "bad request head").await;
@@ -3768,6 +4071,22 @@ async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<Br
         .await;
         return;
     };
+    // HTTPS only: the Host must be the exact name the SNI
+    // certificate was selected for (both normalised, so case and a
+    // trailing dot agree). A mismatch gets the same generic 404 as
+    // an unknown host — never another tenant's tunnel.
+    if let Some(expected) = &expected_host {
+        if &host != expected {
+            let _ = write_http_error(
+                &mut stream,
+                404,
+                "Not Found",
+                "tunnello: no tunnel for this host",
+            )
+            .await;
+            return;
+        }
+    }
 
     // Mock ACME HTTP-01 responder: exact bound host + unguessable
     // token only. Checked before tunnel routing so a challenge can
@@ -3832,15 +4151,7 @@ async fn handle_http_conn(mut stream: TcpStream, peer: SocketAddr, state: Arc<Br
         // of the owning token, and only while that token is still
         // active with HTTP scope (revoke/rotate/expiry close
         // sessions, this check closes the gap before they die).
-        let now = now_unix_secs();
-        let token_ok = state.tokens.read().unwrap().iter().any(|record| {
-            record.id == token_id
-                && !record.is_revoked()
-                && !record.account_suspended
-                && !record.is_expired_at(now)
-                && record.scopes.contains(&TunnelKind::Http)
-        });
-        if !token_ok {
+        if !state.custom_domain_routable(&host) {
             let _ = write_http_error(
                 &mut stream,
                 404,
@@ -3933,13 +4244,16 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// client backpressures the visitor instead of broker memory); inbound
 /// bytes are written to the visitor and credit is re-granted after each
 /// drained chunk. Half-close is propagated in both directions.
-async fn relay(session: Arc<SessionHandle>, conn: StreamConn, stream: TcpStream, initial: Vec<u8>) {
+async fn relay<S>(session: Arc<SessionHandle>, conn: StreamConn, stream: S, initial: Vec<u8>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let StreamConn {
         state: stream_state,
         mut inbound_rx,
     } = conn;
     let stream_id = stream_state.id;
-    let (mut read_half, mut write_half) = stream.into_split();
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
 
     if !initial.is_empty()
         && session
@@ -4134,7 +4448,7 @@ mod http_head_fuzz_tests {
         let head_len = find_subslice(buf, b"\r\n\r\n")
             .map(|p| p + 4)
             .unwrap_or(buf.len());
-        if let Ok(parsed) = parse_http_head(buf, head_len, peer) {
+        if let Ok(parsed) = parse_http_head(buf, head_len, peer, "http") {
             let fwd = &parsed.forwarded_head;
             for (i, &b) in fwd.iter().enumerate() {
                 assert!(
@@ -4245,16 +4559,16 @@ mod http_head_fuzz_tests {
                 .map(|p| p + 4)
                 .unwrap_or(raw.len());
             assert!(
-                parse_http_head(raw, head_len, peer).is_err(),
+                parse_http_head(raw, head_len, peer, "http").is_err(),
                 "must reject: {:?}",
                 String::from_utf8_lossy(raw)
             );
         }
         // head_len beyond the buffer must be an error, never a panic.
-        assert!(parse_http_head(b"GET / HTTP/1.1\r\n\r\n", 9999, peer).is_err());
+        assert!(parse_http_head(b"GET / HTTP/1.1\r\n\r\n", 9999, peer, "http").is_err());
         // A normal request still passes.
         let ok = b"POST /x HTTP/1.1\r\nHost: a.b\r\nContent-Length: 5\r\nX-A: 1\r\n\r\nhello";
         let head_len = find_subslice(ok, b"\r\n\r\n").unwrap() + 4;
-        assert!(parse_http_head(ok, head_len, peer).is_ok());
+        assert!(parse_http_head(ok, head_len, peer, "http").is_ok());
     }
 }
