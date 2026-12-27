@@ -1,6 +1,6 @@
 # Kiểm tra xác định (deterministic checks) + SBOM validator
 
-Lab.8 Lane B, mở rộng lab.9. Mục đích: lỗi báo cáo lặp lại phải bị máy chặn, không
+Lab.8 Lane B, mở rộng lab.9, siết tiếp lab.10. Mục đích: lỗi báo cáo lặp lại phải bị máy chặn, không
 phụ thuộc trí nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
 
@@ -12,10 +12,10 @@ ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
 | README giữ dòng "quét OSV 177 package ngoài" không nhãn lịch sử tới lab.7 trong khi lock đã 336 package registry | Số cũ chỉ được ở lại khi câu ghi rõ nhãn lịch sử (`lab.N`, "số cũ", "lúc đó", "historical"); nhãn mơ hồ kiểu "đợt lab" không được miễn |
 | SBOM SPDX lab.7 chưa qua validator chính thức và thực tế **không hợp lệ**: thiếu quan hệ `SPDXRef-DOCUMENT DESCRIBES ...` | `scripts/validate-sbom.sh` chạy validator chính thức CycloneDX + SPDX, gắn CI |
 | Generator SBOM ad-hoc lab.7 để đồ thị CycloneDX trỏ tới 7 crate workspace không có trong components (dangling ref), SPDX ID chứa `+` từ version wasi (`0.11.1+wasi-...`) bị validator SPDX từ chối | SBOM phải khớp tập package của `Cargo.lock` chính xác, mọi ref phải resolve, checksum khớp lock |
-| Tuyên bố marketing sai sự thật từng xuất hiện ở website/seed cũ ("unlimited", server public MIT...) | Danh sách claim cấm quét README + `docs/*.md`; chỉ qua khi phủ định/BLOCK **cùng mệnh đề** và cách claim ≤200 ký tự (lab.9 siết từ xét theo đoạn: đoạn dài chứa phủ định không liên quan ở câu khác không còn qua oan; self-test trồng đúng dạng "rửa claim" đó + phủ định xa + BLOCK ở ô bảng khác) |
+| Tuyên bố marketing sai sự thật từng xuất hiện ở website/seed cũ ("unlimited", server public MIT...) | Danh sách claim cấm quét README + `docs/*.md`; chỉ qua khi phủ định/BLOCK **quản trị claim trong cùng mệnh đề** và cách claim ≤100 ký tự (lab.9 siết từ xét theo đoạn xuống ≤200; lab.10 siết tiếp ≤100 + biên mệnh đề + phủ định yếu sau claim dương/idiom khẳng định không còn miễn trừ — phủ định không liên quan nghĩa trong cửa sổ không còn rửa được claim; self-test trồng 12 dạng rửa claim đó) |
 | OSV chỉ quét 177 package đợt lab.1, lock đã 336 registry mà README không nói rõ tới lab.8 | Lab.9 quét lại toàn bộ bằng `scripts/osv-scan.py`; checker bắt README phải nêu số quét OSV khớp registry hiện tại kèm kết quả advisory (0 advisory hoặc mã RUSTSEC) |
 | Licence SBOM `NOASSERTION` toàn bộ (lock không có dữ liệu licence) | Licence thật từ `cargo metadata` vào `scripts/sbom-licences.json` (refresh bằng `scripts/refresh-sbom-licences.py`); generator từ chối manifest thiếu/thừa so với lock, checker đối chiếu licence từng component/package với manifest |
-| Phụ thuộc pip bắc cầu của spdx-tools không ghim (validator ghim, cây phụ thuộc trôi) | `scripts/spdx-tools-requirements.txt` ghim đúng phiên bản + SHA-256 mọi artifact PyPI của 12 package, cài `--require-hashes`, venv đặt tên theo hash requirements và freeze đối chiếu đúng tập ghim; checker bắt requirements thiếu hash/lệch phiên bản |
+| Phụ thuộc pip bắc cầu của spdx-tools không ghim (validator ghim, cây phụ thuộc trôi) | `scripts/spdx-tools-requirements.txt` ghim đúng phiên bản + SHA-256 mọi artifact PyPI của 13 package (lab.10 ghim cả pip bootstrap 26.3.1 bằng hash, venv `--without-pip`, cài `--require-hashes --only-binary=:all:`), venv đặt tên theo hash requirements và freeze đối chiếu đúng tập ghim 13 package, không ngoại lệ pip/setuptools/wheel; checker bắt requirements thiếu hash/lệch phiên bản/thiếu pin pip/bootstrap trôi |
 | Guard thương mại từng là lệnh chạy tay, dễ quên | Guard + self-test của nó chạy trong check tổng và CI |
 | Ngân sách size binary (broker/acme 6 MiB, client 3 MiB) chỉ kiểm ở CI ARM64 | Check tổng kiểm size ghi trong README và binary thật khi có `--bin-dir`; CI ARM64 gọi check này trên artifact vừa build |
 
@@ -30,13 +30,15 @@ scratch ngoài repo như các đợt lab trước):
 - SPDX 2.3: 1 package cho mỗi package trong lock + 1 root package,
   `DESCRIBES` root, root `DEPENDS_ON` các crate workspace, mỗi
   package `DEPENDS_ON` phụ thuộc đã resolve từ lock.
-- Tại lock lab.7 (`dfc39de3…adf96`): 343 mục = 336 registry + 7
-  workspace → CycloneDX 343 component, SPDX 344 package (343 + root).
-  SBOM lab.7 cũ là 336/336 (chỉ registry) — số cũ đó là lịch sử,
+- Tại lock lab.10: 337 mục = 330 registry + 7 workspace →
+  CycloneDX 337 component, SPDX 338 package (337 + root). Số cũ:
+  lock lab.7 (`dfc39de3…adf96`) 343 mục = 336 registry + 7
+  workspace → CycloneDX 343 component, SPDX 344 package; SBOM
+  lab.7 cũ là 336/336 (chỉ registry) — các số cũ đó là lịch sử,
   không so trực tiếp với số mới.
 - Licence (lab.9): biểu thức thật mỗi crate khai trong manifest,
   trích từ `cargo metadata` vào `scripts/sbom-licences.json`
-  (343/343 mục tại lock hiện tại, gồm 7 crate workspace MIT);
+  (337/337 mục tại lock lab.10 hiện tại, gồm 7 crate workspace MIT);
   cú pháp gạch chéo cũ của Cargo (`MIT/Apache-2.0`) chuẩn hoá thành
   `MIT OR Apache-2.0`; mã licence lạ bị từ chối cho tới khi người
   kiểm chứng thêm vào danh sách đã biết. Manifest lệch lock là lỗi
@@ -50,10 +52,13 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 - CycloneDX CLI 0.33.1 (dự án CycloneDX), tải từ GitHub release,
   kiểm SHA-256 ghim trước khi chạy.
 - spdx-tools 0.8.5 / `pyspdxtools` (dự án SPDX), cài vào venv cục
-  bộ từ `scripts/spdx-tools-requirements.txt`: 12 package (spdx-tools
-  + 11 bắc cầu) ghim đúng phiên bản kèm SHA-256, `--require-hashes`,
-  freeze sau cài đối chiếu đúng tập ghim. Giới hạn còn lại: chính
-  `pip` lấy từ ensurepip của Python máy chủ, chưa ghim.
+  bộ từ `scripts/spdx-tools-requirements.txt`: 13 package (spdx-tools
+  + 11 bắc cầu + pip 26.3.1) ghim đúng phiên bản kèm SHA-256,
+  venv tạo `--without-pip` rồi bootstrap pip từ wheel đã verify
+  hash, cài `--require-hashes --only-binary=:all:`, freeze sau cài
+  đối chiếu đúng tuyệt đối tập ghim (setuptools/wheel phải vắng
+  mặt). Giới hạn còn lại: interpreter `python3` và curl/wget của
+  máy chủ chưa ghim (không ghim được từ script).
 
 ## Chạy tay (giống hệt CI)
 
@@ -87,10 +92,12 @@ Cargo.lock) + bước size trong `.github/workflows/ci-arm64.yml`.
   số đó vẫn từ lượt chạy QC thật.
 - Claim cấm là danh sách đóng: claim sai mới ngoài danh sách vẫn
   lọt; thêm vào danh sách khi phát hiện, kèm self-test.
-- Phủ định xét theo mệnh đề + khoảng cách ≤200 ký tự (lab.9):
-  phủ định cùng mệnh đề nhưng không liên quan về nghĩa vẫn có thể
-  qua oan trong cửa sổ đó; viết mệnh đề ngắn, phủ định sát claim.
-  Claim cấm vẫn là danh sách đóng như trên.
+- Phủ định xét theo quản trị mệnh đề + khoảng cách ≤100 ký tự
+  (lab.10): vẫn là kiểm tra cú pháp danh sách đóng, không phải
+  ngữ nghĩa — phủ định cú pháp quản trị claim nhưng ý khác vẫn có
+  thể qua oan; claim bắt đầu bằng phủ định giữ ngoại lệ list song
+  song cho văn bản kỹ thuật trung thực. Viết mệnh đề ngắn, phủ
+  định sát claim. Claim cấm vẫn là danh sách đóng như trên.
 - Validator chứng minh SBOM hợp lệ về cấu trúc/ngữ nghĩa theo
   chuẩn, không chứng minh SBOM đầy đủ so với binary đã build —
   phần khớp lock do check tổng đảm nhiệm.

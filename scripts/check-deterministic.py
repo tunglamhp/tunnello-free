@@ -15,13 +15,28 @@ Born from concrete lab.7 errors, not generic lint:
     exactly and every dependency ref must resolve.
   * forbidden marketing claims (production-ready, unlimited, no
     logs, officially released, signed packages, ...) must not appear
-    in README/docs except in the same clause that negates/blocks
-    them (chưa/không/BLOCK/NO-GO/not/no/never/...), with the
-    negation within 200 characters of the claim. Lab.8 judged
-    negation per paragraph, so a long paragraph could launder a
-    claim with an unrelated negation sentences away; lab.9 scopes
-    it to the clause and plants that exact laundering shape in the
-    self-test.
+    in README/docs except where a negation/BLOCK actually governs
+    them. Lab.8 judged negation per paragraph (a long paragraph
+    could launder a claim with an unrelated negation sentences
+    away); lab.9 scoped it to the clause within 200 characters.
+    Lab.10 closes the remaining shape -- a negation in the same
+    clause and window but negating something else ("production-
+    ready with no hidden fees", "không cần cài client, đang mở
+    bán", "not signed but production-ready"): the window is 100
+    characters, a proposition boundary (but/nhưng/and/và/dash/
+    non-governing colon, or a comma outside a colon-governed list
+    such as "Cấm dùng: ..." / "Not yet available: ...") between
+    negation and claim breaks the exemption, a weak negation
+    AFTER a positive claim no longer exempts it (strong postposed
+    BLOCK/NO-GO/neither still does, e.g. a competitor named as
+    selling inside a trademark-BLOCK clause), and affirming idioms
+    (not only / no doubt / không chỉ) are not negations. This is
+    still a closed-list syntactic check, not semantics: a negation
+    syntactically governing the claim but meant otherwise can
+    still pass, and neg-initial claims (không giới hạn / không
+    ghi log / no logs) keep the parallel-list exemption honest
+    technical text relies on. The self-test plants each laundering
+    shape plus the honest shapes that must keep passing.
   * the commercial guard (scripts/check-public-snapshot.sh) runs
     with its self-test, and binary size budgets (broker/acme 6 MiB,
     client 3 MiB — same numbers as scripts/ci-arm64.sh) are checked
@@ -57,8 +72,8 @@ README_SIZE_BUDGETS = {"broker": BUDGETS["tunnello-broker"],
                        "acme": BUDGETS["tunnello-acme"]}
 
 # Strong claims that are false for this project today (see
-# docs/claim-register.md BLOCK rows). A paragraph containing one of
-# these passes only if the same paragraph also negates/blocks it.
+# docs/claim-register.md BLOCK rows). An occurrence passes only if
+# a negation/BLOCK governs it under _claim_exempt() below.
 FORBIDDEN = [
     (r"production[- ]ready", "production-ready"),
     (r"sẵn sàng (cho )?production", "sẵn sàng production"),
@@ -84,7 +99,41 @@ NEGATION = re.compile(
 # Negation further than this from the claim (in characters, either
 # direction, same clause) does not exempt it: in a 1,000-character
 # table-row sentence a distant "không" is not negating this claim.
-NEGATION_MAX_DISTANCE = 200
+# Lab.10 tightened 200 -> 100: the furthest honest governing
+# negation on the real tree measured 80 chars (competitor "đang
+# bán" ... BLOCK in claim-register), the next 72 ("Cấm dùng:" list).
+NEGATION_MAX_DISTANCE = 100
+# Affirming idioms that contain a negation word but assert the
+# claim: "not only production-ready", "no doubt: ...", "không chỉ
+# đang bán mà còn ...". Such a match never exempts.
+AFFIRMING_IDIOM = re.compile(
+    r"not only|not just|no doubt|no longer|no wonder|"
+    r"không chỉ|chẳng những", re.IGNORECASE)
+# Words that start a new proposition: a negation on the other side
+# of one of these is negating that proposition, not this claim
+# ("not signed but production-ready", "không thu phí và đang bán",
+# "production-ready -- no telemetry"). "yet" is deliberately NOT a
+# boundary: "not yet available: signed packages" is honest.
+PROPOSITION_BOUNDARY = re.compile(
+    r"—|–|\bbut\b|\bhowever\b|\balthough\b|\band\b|"
+    r"nhưng|tuy nhiên|mặc dù|mà còn|mà là|\bvà\b", re.IGNORECASE)
+# Markers strong enough to exempt when they come AFTER the claim
+# ("... đang bán ... (tiền lệ nằm trong BLOCK nhãn hiệu)",
+# "unlimited bandwidth?** We claim neither"). A weak postposed
+# negation ("production-ready with no hidden fees", "đang bán
+# không thu phí ẩn") negates the following noun, not the claim.
+STRONG_POSTPOSED = {"block", "no-go", "neither", "cấm", "forbidden",
+                    "prohibited", "unsigned", "chưa ký"}
+# A colon-governed list: "Cấm dùng: a, b, <claim>" / "Not yet
+# available: a, <claim>" -- the governing phrase before the colon
+# scopes over the comma list, so commas (and a final "and") inside
+# the list do not break the exemption. The governing segment must
+# be short and comma-free so "chưa có ARM64, tính năng: <claim>"
+# does not qualify. BLOCK/NO-GO as a label ("BLOCK: <claim>") only
+# governs a comma-free claim, so "BLOCK: trademark pending,
+# signed packages available" is still caught.
+LIST_GOVERNING = re.compile(r"cấm|forbidden|prohibited|not yet|chưa",
+                            re.IGNORECASE)
 # Tight on purpose: a vague "đợt lab" in the same long sentence must
 # NOT exempt a stale count (that is exactly how README's unlabelled
 # "OSV 177" survived to lab.7). The label must name the round or say
@@ -235,6 +284,53 @@ class Checker:
                     if clause.strip():
                         yield clause
 
+    @staticmethod
+    def _claim_exempt(clause, m):
+        """True if some negation/BLOCK in the clause governs the
+        claim match m (lab.10 rules; see module docstring)."""
+        claim_text = m.group(0).lower()
+        # Neg-initial claims (không giới hạn / không ghi log / no
+        # logs) appear in honest parallel negated lists and defect
+        # descriptions ("không qua argv, không ghi log"; "verify
+        # không giới hạn tốc độ, phiên không trần ... đã vá"), so a
+        # comma or a following parallel negation does not break
+        # their exemption. Positive claims get no such allowance.
+        neg_initial = claim_text.startswith(("không", "no ", "zero"))
+        for neg in NEGATION.finditer(clause):
+            if neg.start() < m.end() and neg.end() > m.start():
+                continue  # negation inside the claim itself
+            if AFFIRMING_IDIOM.match(clause, neg.start()):
+                continue  # "not only ..." asserts, not negates
+            distance = max(m.start() - neg.end(),
+                           neg.start() - m.end(), 0)
+            if distance > NEGATION_MAX_DISTANCE:
+                continue
+            before = neg.end() <= m.start()
+            between = (clause[neg.end():m.start()] if before
+                       else clause[m.end():neg.start()])
+            strong = neg.group(0).lower() in STRONG_POSTPOSED
+            # Colon-governed list / BLOCK label (see LIST_GOVERNING).
+            colon_list = False
+            if before and ":" in between:
+                head = clause[neg.start():neg.end() + between.index(":")]
+                if (len(head) <= 32 and "," not in head
+                        and LIST_GOVERNING.search(head)):
+                    colon_list = True
+                elif (neg.group(0).lower() in ("block", "no-go")
+                        and "," not in between):
+                    colon_list = True
+                else:
+                    continue  # non-governing colon: new proposition
+            if not colon_list and PROPOSITION_BOUNDARY.search(between):
+                continue
+            if "," in between and not colon_list and not neg_initial \
+                    and not (strong and not before):
+                continue  # comma starts a new proposition/list item
+            if not before and not strong and not neg_initial:
+                continue  # weak postposed negation negates what follows
+            return True
+        return False
+
     def check_forbidden_claims(self):
         files = [self.root / "README.md", self.root / "README.en.md"]
         docs = self.root / "docs"
@@ -251,27 +347,15 @@ class Checker:
             for clause in self._clauses(path.read_text()):
                 for pat, label in FORBIDDEN:
                     for m in re.finditer(pat, clause, re.IGNORECASE):
-                        # Negation must sit in the SAME clause, outside
-                        # the claim itself ("không giới hạn" / "no
-                        # logs" contain their own negation word and
-                        # must still fail), within the distance cap.
-                        exempt = False
-                        for neg in NEGATION.finditer(clause):
-                            if neg.start() < m.end() and neg.end() > m.start():
-                                continue  # negation inside the claim
-                            distance = max(m.start() - neg.end(),
-                                           neg.start() - m.end(), 0)
-                            if distance <= NEGATION_MAX_DISTANCE:
-                                exempt = True
-                                break
-                        if exempt:
+                        if self._claim_exempt(clause, m):
                             continue
                         snippet = re.sub(r"\s+", " ", clause).strip()[:140]
                         self.fail(f"{rel}: forbidden claim {label!r} without "
-                                  f"negation/BLOCK in same clause: "
+                                  f"governing negation/BLOCK: "
                                   f"{snippet!r}")
         self.ok(f"forbidden-claim scan over {scanned} README/docs files "
-                f"(clause-scoped negation, <={NEGATION_MAX_DISTANCE} chars)")
+                f"(governing negation, <={NEGATION_MAX_DISTANCE} chars, "
+                f"proposition-boundary aware)")
 
     # --------------------------------------------------------- sizes
     def check_readme_sizes(self):
@@ -473,8 +557,12 @@ class Checker:
                           f"(0 advisory or RUSTSEC id) near the claim")
 
     def check_pinned_validator(self):
-        """spdx-tools transitive deps must stay exact-pinned + hashed
-        (lab.9). Only applies where validate-sbom.sh exists."""
+        """spdx-tools transitive deps + pip bootstrap must stay
+        exact-pinned + hashed (lab.9 deps, lab.10 pip: the venv is
+        --without-pip and bootstrapped from the pinned pip wheel,
+        never the host ensurepip, installing --only-binary=:all:
+        so no sdist build backend runs unpinned). Only applies
+        where validate-sbom.sh exists."""
         validate = self.root / "scripts" / "validate-sbom.sh"
         if not validate.is_file():
             return
@@ -497,7 +585,8 @@ class Checker:
             return
         vtext = validate.read_text()
         m = re.search(r'SPDX_TOOLS_VERSION="([^"]+)"', vtext)
-        pin_map = {name.lower(): ver for name, ver in pins}
+        pin_map = {re.sub(r"[-_.]+", "-", name).lower(): ver
+                   for name, ver in pins}
         if not m or pin_map.get("spdx-tools") != m.group(1):
             self.fail("spdx-tools pin in requirements != "
                       "SPDX_TOOLS_VERSION in validate-sbom.sh")
@@ -506,8 +595,47 @@ class Checker:
             self.fail("validate-sbom.sh does not install with "
                       "--require-hashes")
             return
-        self.ok(f"spdx-tools transitive deps pinned+hashed "
-                f"({len(pins)} packages, spdx-tools {m.group(1)})")
+        # pip bootstrap pin (lab.10): pip must be a pinned package
+        # and the bootstrap wheel constants in validate-sbom.sh
+        # must agree with it, or the bootstrap silently drifts back
+        # to an unpinned pip.
+        pip_ver = pin_map.get("pip")
+        if not pip_ver:
+            self.fail("pip not pinned in spdx-tools-requirements.txt: "
+                      "validator bootstrap pip would be unpinned "
+                      "(host ensurepip)")
+            return
+        bv = re.search(r'PIP_BOOTSTRAP_VERSION="([^"]+)"', vtext)
+        bh = re.search(r'PIP_BOOTSTRAP_SHA256="([0-9a-f]{64})"', vtext)
+        if not bv or not bh:
+            self.fail("validate-sbom.sh missing PIP_BOOTSTRAP_VERSION/"
+                      "PIP_BOOTSTRAP_SHA256 pip bootstrap pin")
+            return
+        if bv.group(1) != pip_ver:
+            self.fail(f"pip bootstrap version {bv.group(1)} != pip pin "
+                      f"{pip_ver} in requirements")
+            return
+        pip_block = next(
+            (b for b in blocks
+             if re.match(r"pip==", b, re.IGNORECASE)), "")
+        if f"--hash=sha256:{bh.group(1)}" not in pip_block:
+            self.fail("pip bootstrap SHA-256 in validate-sbom.sh is "
+                      "not among the pip hashes in "
+                      "spdx-tools-requirements.txt")
+            return
+        if "--without-pip" not in vtext:
+            self.fail("validate-sbom.sh does not create the venv "
+                      "--without-pip (host ensurepip pip would run)")
+            return
+        if "--only-binary" not in vtext:
+            self.fail("validate-sbom.sh does not install "
+                      "--only-binary=:all: (an sdist build would run "
+                      "an unpinned build backend)")
+            return
+        self.ok(f"spdx-tools + pip bootstrap pinned+hashed "
+                f"({len(pins)} packages, spdx-tools {m.group(1)}, "
+                f"pip {pip_ver}, --without-pip --only-binary "
+                f"--require-hashes)")
 
     # --------------------------------------------------------- guard
     def check_guard(self):
@@ -633,6 +761,70 @@ def self_test():
                  docs={"x.md": "| Production-ready unlimited | "
                                "BLOCK: not sold |\n"}),
              "forbidden claim")
+    # Lab.10: negation in the same clause/window but negating
+    # something else must not launder a claim. Every shape below
+    # passed the lab.9 rule (same clause, <=200 chars).
+    for name, text in (
+        ("postposed weak negation laundering caught (lab.10)",
+         "\nTunnello is production-ready with no hidden fees.\n"),
+        ("postposed weak negation laundering vi caught (lab.10)",
+         "\nTunnello đang bán, không thu phí ẩn.\n"),
+        ("unrelated preposed negation + comma caught (lab.10)",
+         "\nNo telemetry is collected, and Tunnello is "
+         "production-ready.\n"),
+        ("unrelated preposed negation + comma vi caught (lab.10)",
+         "\nKhông cần cài client riêng, Tunnello đang mở bán "
+         "cho mọi người.\n"),
+        ("contrast-but laundering caught (lab.10)",
+         "\nThe lab build is not signed but Tunnello is "
+         "production-ready.\n"),
+        ("contrast-nhưng laundering caught (lab.10)",
+         "\nChưa có bản ARM64 thật nhưng bản x86 đã sẵn sàng "
+         "cho production.\n"),
+        ("dash laundering caught (lab.10)",
+         "\nTunnello is production-ready — no telemetry "
+         "collected.\n"),
+        ("affirming idiom not-only caught (lab.10)",
+         "\nTunnello is not only production-ready but also "
+         "unlimited.\n"),
+        ("affirming idiom no-doubt caught (lab.10)",
+         "\nNo doubt: Tunnello is production-ready.\n"),
+        ("unrelated BLOCK list laundering caught (lab.10)",
+         "\nBLOCK: trademark review pending, signed packages "
+         "are available now.\n"),
+        ("and-new-proposition laundering caught (lab.10)",
+         "\nTunnello does not collect telemetry and is "
+         "production-ready.\n"),
+        ("non-governing colon laundering caught (lab.10)",
+         "\nNo hidden fees: Tunnello is commercially "
+         "available.\n"),
+    ):
+        run_case(name,
+                 lambda r, t=text: _fixture(r, GOOD_VI, GOOD_EN + t),
+                 "forbidden claim")
+    # Honest shapes the tighter rule must keep passing (all occur
+    # in this form on the real tree).
+    for name, vi, en in (
+        ("colon-governed cấm list passes (lab.10)",
+         GOOD_VI + "\nCấm dùng: băng thông vô hạn, sẵn sàng cho "
+                   "production, đang bán.\n", GOOD_EN),
+        ("colon-governed not-yet list passes (lab.10)",
+         GOOD_VI,
+         GOOD_EN + "\nNot yet available: signed packages, real "
+                   "ACME certificates.\n"),
+        ("postposed BLOCK competitor passes (lab.10)",
+         GOOD_VI + "\nĐối thủ đang bán dịch vụ tương tự, tiền lệ "
+                   "nằm trong BLOCK nhãn hiệu.\n", GOOD_EN),
+        ("neg-initial parallel list passes (lab.10)",
+         GOOD_VI + "\nToken không qua argv, không ghi log dạng "
+                   "rõ.\n", GOOD_EN),
+        ("postposed neither passes (lab.10)",
+         GOOD_VI,
+         GOOD_EN + "\n**Is it free / unlimited bandwidth?** We "
+                   "claim neither.\n"),
+    ):
+        run_case(name,
+                 lambda r, v=vi, e=en: _fixture(r, v, e))
     run_case("stale OSV claim caught (lab.9)",
              lambda r: _fixture(
                  r, GOOD_VI.replace("OSV 1 package", "OSV 177 package"),
@@ -741,6 +933,39 @@ def self_test():
                       "; ".join(checker.failures)))
         print(f"self-test {'PASS' if ok else 'FAIL'}: "
               f"unhashed validator requirements caught")
+
+    # Lab.10 pip bootstrap pin: missing pip pin and bootstrap
+    # hash/version drift must be caught deterministically.
+    _validate_fixture = (
+        'SPDX_TOOLS_VERSION="0.8.5"\n'
+        'PIP_BOOTSTRAP_VERSION="26.3.1"\n'
+        'PIP_BOOTSTRAP_SHA256="' + "b" * 64 + '"\n'
+        'python3 -m venv --without-pip "$VENV"\n'
+        'pip install --require-hashes --only-binary=:all:\n')
+    for name, req_text, expect in (
+        ("unpinned pip bootstrap caught (lab.10)",
+         "spdx-tools==0.8.5 \\\n"
+         "    --hash=sha256:" + "a" * 64 + "\n",
+         "pip not pinned"),
+        ("pip bootstrap hash drift caught (lab.10)",
+         "spdx-tools==0.8.5 \\\n"
+         "    --hash=sha256:" + "a" * 64 + "\n"
+         "pip==26.3.1 \\\n"
+         "    --hash=sha256:" + "c" * 64 + "\n",
+         "not among the pip hashes"),
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _fixture(root, GOOD_VI, GOOD_EN)
+            (root / "scripts").mkdir(exist_ok=True)
+            (root / "scripts" / "validate-sbom.sh").write_text(
+                _validate_fixture)
+            (root / "scripts" / "spdx-tools-requirements.txt"
+             ).write_text(req_text)
+            checker = Checker(root).run(skip_guard=True)
+            ok = any(expect in f for f in checker.failures)
+            cases.append((name, ok, "; ".join(checker.failures)))
+            print(f"self-test {'PASS' if ok else 'FAIL'}: {name}")
 
     failed = [c for c in cases if not c[1]]
     print(f"check-deterministic self-test: "

@@ -21,9 +21,9 @@ router, không cần IP tĩnh phía client.
 > **Trạng thái: lab/preview `v0.1.0-lab.9`, chưa phát hành chính
 > thức.** Kiểm chứng nội bộ: 504 test workspace đạt 3 lần chạy QC
 > độc lập liên tiếp (lab.8; lab.9 không đổi mã Rust), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
-> parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 336
-> package registry, Cargo.lock 343 mục, licence thật cho cả 343
-> mục (không còn NOASSERTION). Quét OSV 336 package registry ngày
+> parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 330
+> package registry, Cargo.lock 337 mục, licence thật cho cả 337
+> mục (không còn NOASSERTION). Quét OSV 330 package registry ngày
 > 2026-12-27 (`scripts/osv-scan.py`): 1 advisory thông tin
 > RUSTSEC-2026-0543 (chrono 0.4.46 hết bảo trì, vào lock qua
 > phụ thuộc tuỳ chọn của serde_with, tính năng chrono tắt nên
@@ -80,10 +80,11 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.9)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.10)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
-  (lab.9: phủ định phải cùng mệnh đề, cách claim ≤200 ký tự —
-  đoạn dài không còn "rửa" claim bằng phủ định không liên quan),
+  (lab.10: phủ định phải quản trị claim trong cùng mệnh đề,
+  cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
+  còn "rửa" được claim),
   guard thương mại và ngân sách size binary bị máy chặn trong CI;
   SBOM CycloneDX/SPDX licence thật từ metadata crate qua validator
   chính thức của CycloneDX/SPDX, phụ thuộc bắc cầu của spdx-tools
