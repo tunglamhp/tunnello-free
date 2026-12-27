@@ -18,9 +18,9 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.9`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 504 test workspace đạt 3 lần chạy QC
-> độc lập liên tiếp (lab.8; lab.9 không đổi mã Rust), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
+> **Trạng thái: lab/preview `v0.1.0-lab.10`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 504 test workspace đạt QC độc lập
+> lab.10 (504/0/0, 42 suite; deterministic self-test 36/36), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
 > parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 330
 > package registry, Cargo.lock 337 mục, licence thật cho cả 337
 > mục (không còn NOASSERTION). Quét OSV 330 package registry ngày
@@ -93,12 +93,13 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.9 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.10 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
-  gỡ/rollback một lệnh (staging sandbox; chưa VPS/Internet thật) —
-  [docs/install.md](docs/install.md).
+  gỡ/rollback một lệnh (staging sandbox; chưa VPS/Internet thật);
+  sao lưu/khôi phục kho + config + state ACME (mã hoá bản sao lưu
+  offline) — [docs/install.md](docs/install.md), [docs/ha.md](docs/ha.md).
 
 ## Số đo (kèm điều kiện — không phải số Internet)
 
@@ -106,9 +107,8 @@ Loopback cùng máy, WebSocket không TLS, đóng cổng Wave 6 load1
 ~2,9–4,7: độ trễ thêm p95 trung vị 0,143 ms; throughput 3.024,7
 Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream); 1.000 stream theo
 đợt không rò fd; reconnect sau restart trung vị 0,58s. Binary
-stripped đợt lab: broker 5.584.344 B lab.9 (trần 6 MiB; lab.8 cũng 5.584.344 B, lab.7 là
-5.584.472 B, lab.6 là 4.676.568 B, passkey/webauthn-rs cộng ~908 KB), client 2.228.528 B
-(trần 3 MiB), acme 2.863.752 B. Build cần Rust ≥ 1.89.
+stripped lab.10: broker 5.262.200 B (trần 6 MiB), client 2.217.432 B
+(trần 3 MiB), acme 2.864.136 B. Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng
@@ -116,8 +116,6 @@ thời (+4 chờ, quá thì 429) chặn đỉnh 8 login đồng thời từ
 162.552 KiB xuống ~46,7 MiB VmHWM; ngân sách RAM ba mức đã chốt
 (rỗi ≤16 MiB, đỉnh ≤64 MiB ở ≤50 phiên — **đừng đặt giới hạn bộ
 nhớ cứng 16 MiB**) — [docs/resource-budget.md](docs/resource-budget.md).
-ARM64 musl stripped (lab.4): broker 4.107.264 B, client
-2.035.272 B (dưới ngân sách; qemu emulation, chưa máy ARM64 thật).
 
 ## Bảo mật nói thẳng
 
@@ -147,4 +145,8 @@ website/CMS cập nhật theo bản này.
 Logo ở [`assets/logo/`](assets/logo/) (dark nền tối, light nền
 sáng, mono, favicon SVG; 16px chỉ dùng dark/favicon; chữ lockup là
 font hệ thống chưa outline). Lõi MIT ([LICENSE](LICENSE)); tính
-năng thương mại (nếu có) nằm ngoài lõi MIT.
+năng thương mại (nếu có) nằm ngoài lõi MIT. Phụ thuộc: 5 crate
+MPL-2.0 (webauthn-rs và họ hàng, crypto-glue), r-efi chọn nhánh
+MIT/Apache-2.0 trong biểu thức OR của nó, SBOM kèm bản lab —
+nghĩa vụ thực hành khi phân phối ở [docs/licences.md](docs/licences.md)
+(không phải kết luận pháp lý; BLOCK luật sư trước thương mại/hosted).

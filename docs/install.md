@@ -1,9 +1,9 @@
 # Cài đặt Tunnello (một lệnh, verify checksum trước)
 
-> **Trạng thái: lab/preview `v0.1.0-lab.7`, chưa phát hành chính thức.**
+> **Trạng thái: lab/preview `v0.1.0-lab.10`, chưa phát hành chính thức.**
 > Tài liệu này mô tả cơ chế đóng gói/cài đặt đã test staging trong sandbox
 > (xem mục "Bằng chứng"). Đã có GitHub prerelease lab (gói chưa ký số
-> `signed=0`), chưa ký số production, chưa cài systemd thật trên máy sạch. Những phần chưa chứng minh ghi rõ ở cuối — không suy diễn
+> `signed=0 signed2=0`), chưa ký số production, chưa cài systemd thật trên máy sạch. Những phần chưa chứng minh ghi rõ ở cuối — không suy diễn
 > thành "đã production".
 
 ## Nguyên tắc an toàn của trình cài
@@ -104,14 +104,14 @@ bash scripts/package.sh --include-echo  # gói test/playbook (có tunnello-echo)
 
 ## Cài đặt
 
-### Từ GitHub release (bản lab `v0.1.0-lab.7` đã có; bản chính thức chưa)
+### Từ GitHub release (bản lab `v0.1.0-lab.10` đã có; bản chính thức chưa)
 
 ```bash
 # Tải installer + checksum, verify installer trước khi chạy:
-curl -fsSLO https://github.com/<owner>/<repo>/releases/download/v<version>/install.sh
-curl -fsSLO https://github.com/<owner>/<repo>/releases/download/v<version>/SHA256SUMS
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.10/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.10/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh phải OK
-bash install.sh --version <version> --repo <owner>/<repo>
+bash install.sh --version 0.1.0-lab.10 --repo tunglamhp/tunnello-free
 ```
 
 Repo không hard-code trong script: `--repo` hoặc biến `TUNNELLO_REPO`
@@ -292,6 +292,46 @@ bản cũ → upgrade → rollback → doctor PASS → tunnel thật chạy lạ
 binary đã rollback. `scripts/test-packaging.sh` làm đúng diễn tập này
 trong sandbox mỗi lần chạy.
 
+## Sao lưu và khôi phục
+
+Sao lưu định kỳ những thứ này (thiếu một thứ là khôi phục không trọn):
+
+- **Kho SQLite của broker** (`--db`, ví dụ `/var/lib/tunnello/store.db`):
+  token (chỉ hash), slug, quota, tài khoản, tên miền riêng, audit.
+  Nếu còn dùng kho JSON cũ (`--store`), sao lưu file JSON đó thay thế.
+- **Config** `/etc/tunnello/*.env` (mode 600).
+- **State ACME** `/var/lib/tunnello-acme/` — chứa DNS token, nhạy cảm
+  nhất trong các mục này; và cert đã export ở `/var/lib/tunnello-certs/`.
+- **File token phía client** (mode 600) trên từng máy client.
+
+```bash
+# Sao lưu kho (từ chối ghi đè file đã có; đặt tên theo ngày):
+tunnello-broker store backup --db /var/lib/tunnello/store.db --to store-2026-12-27.db
+# Khôi phục (kiểm integrity + schema + bảng token trước khi ghi;
+# từ chối ghi đè đích có dữ liệu nếu không có --force; xoá lease cũ):
+tunnello-broker store restore --from store-2026-12-27.db --db /var/lib/tunnello/store.db
+```
+
+Thứ tự khôi phục: dừng broker → khôi phục kho bằng lệnh trên → đặt lại
+config/ACME state/cert với đúng mode (config + file token 600, state
+ACME 0700) → khởi động broker → chạy doctor (mục trên) và kiểm một
+tunnel thật. Chi tiết hai máy/snapshot + promote: [ha.md](ha.md).
+
+Cảnh báo thẳng:
+
+- **RPO bằng tuổi bản sao lưu**: thay đổi sau lần sao lưu gần nhất
+  (token mới, thu hồi, quota) sẽ mất khi khôi phục.
+- `--force` ghi đè kho đích đang có dữ liệu — chỉ dùng khi chắc chắn
+  bản sao lưu mới hơn/đúng hơn bản đang chạy.
+- `--purge` khi uninstall xoá cả config + data; sao lưu trước khi purge.
+- Kho có **schema mới hơn** bản build hiểu sẽ bị từ chối mở/khôi phục,
+  không tự hạ cấp: khôi phục bằng bản broker bằng hoặc mới hơn bản đã
+  tạo bản sao lưu.
+- Bản sao lưu chứa metadata nhạy cảm (slug, tài khoản, audit) và state
+  ACME chứa DNS token: **mã hoá bản sao lưu và giữ offline**, mode 600,
+  không để cạnh máy đang chạy. Thử khôi phục định kỳ vào máy/thư mục
+  lab — bản sao lưu chưa từng khôi phục thử thì chưa tính là có.
+
 ## Test staging
 
 ```bash
@@ -344,7 +384,7 @@ Chưa chứng minh / BLOCK:
    sandbox trong test + `systemd-analyze verify` tư vấn. Chưa chứng minh
    enable/start/restart, `LoadCredential`, capability bind 443, hay
    `StateDirectory` trên hệ thống đích.
-3. **Mới có GitHub prerelease lab `v0.1.0-lab.9`** (`signed=0 signed2=0`,
+3. **Mới có GitHub prerelease lab `v0.1.0-lab.10`** (`signed=0 signed2=0`,
    tarball/hash ở trang release): chưa có bản phát hành chính thức/ký
    số; cài từ release lab trên VPS/Internet thật chưa được kiểm chứng
    đầu-cuối.

@@ -62,7 +62,7 @@ tunnel) and treat the broker as a relay untrusted for content.
 
 ## What does not exist yet — do not assume it does
 
-- **Packages are unsigned** (`signed=0`): a checksum proves the file
+- **Packages are unsigned** (`signed=0 signed2=0`): a checksum proves the file
   was not altered after `SHA256SUMS` was created, not who published
   it. The offline signing key does not exist yet.
 - **No real ACME certificate issued**; custom domains have no SNI
@@ -85,7 +85,10 @@ tunnel) and treat the broker as a relay untrusted for content.
    tickets; revoke immediately on suspected leak (it closes live
    sessions).
 3. Patch the VPS, keep certificates valid, run doctor regularly,
-   back up the token store (hashes only) and config.
+   back up the token store (hashes only) and config. A backup still
+   holds sensitive metadata (slugs, accounts, audit) and the ACME
+   state holds the DNS token: encrypt backups, keep them offline,
+   mode 600 — see [install.md](install.md) (Vietnamese).
 4. Expose only the service you need; `--allow-private-target` is a
    decision to open a LAN service to the Internet — weigh it like
    opening a router port.
