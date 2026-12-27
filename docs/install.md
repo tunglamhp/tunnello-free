@@ -328,7 +328,8 @@ Thứ tự khôi phục: dừng broker → khôi phục kho bằng lệnh trên 
 config/ACME state/cert/file DNS token (hoặc key+secret Porkbun)/
 file khoá portal MFA/file mật khẩu+TOTP admin với đúng mode (config
 + file token + dns-token/Porkbun + khoá portal MFA + mật khẩu/TOTP
-admin 600, state ACME 0700) → khởi động broker → chạy doctor (mục trên) và kiểm một
+admin 600, state ACME 0700) → khởi động broker → chạy doctor
+(mục trên) và kiểm một
 tunnel thật. Chi tiết hai máy/snapshot + promote: [ha.md](ha.md).
 
 Cảnh báo thẳng:

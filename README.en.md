@@ -18,9 +18,10 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.10`, not an official release.**
+> **Status: lab/preview `v0.1.0-lab.11`, not an official release.**
 > Internal verification: 504 workspace tests passed independent QC
-> in lab.10 (504/0/0, 42 suites; deterministic self-test 36/36), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
+> in lab.11 (504/0/0, 42 suites; deterministic self-test 82/82;
+> lab.10 was 36/36), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
 > quick parser/auth pentest in the lab round, packaging 14/14. SBOM
 > shipped with the lab build: 330 registry packages, 337 entries in
 > Cargo.lock, real licences for all 337 entries (no more

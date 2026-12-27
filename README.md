@@ -18,9 +18,10 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.10`, chưa phát hành chính
+> **Trạng thái: lab/preview `v0.1.0-lab.11`, chưa phát hành chính
 > thức.** Kiểm chứng nội bộ: 504 test workspace đạt QC độc lập
-> lab.10 (504/0/0, 42 suite; deterministic self-test 36/36), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
+> lab.11 (504/0/0, 42 suite; deterministic self-test 82/82; lab.10
+> là 36/36), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
 > parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 330
 > package registry, Cargo.lock 337 mục, licence thật cho cả 337
 > mục (không còn NOASSERTION). Quét OSV 330 package registry ngày

@@ -115,7 +115,8 @@ kiện trong claim-register. Ai trích số đó thành tốc độ Internet là
 trích sai.
 
 **Có miễn phí không?** Không tuyên bố miễn phí vĩnh viễn hay
-băng thông vô hạn. Lõi MIT tự host trên VPS của bạn; băng thông là của VPS và hạn mức token
+băng thông vô hạn. Lõi MIT tự host trên VPS của bạn; băng thông
+là của VPS và hạn mức token
 do người vận hành đặt. Chưa có gói hosted để bán, chưa thu tiền.
 
 **Dữ liệu của tôi có bị xem không?** Broker chấm dứt TLS: lưu lượng
