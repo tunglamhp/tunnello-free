@@ -2,7 +2,8 @@
 
 [English](licences.en.md)
 
-Nguồn: `scripts/sbom-licences.json` ở lab.10 — licence thật cho cả
+Nguồn: `scripts/sbom-licences.json` tại lock lab.12 (không đổi từ
+lab.10) — licence thật cho cả
 337/337 mục trong `Cargo.lock` (330 package registry + 7 crate
 workspace), lấy từ trường licence khai trong manifest từng crate qua
 `cargo metadata`, validator SBOM chính thức PASS. SBOM kèm bản lab
@@ -75,7 +76,7 @@ BSD-1-Clause, BSD-3-Clause, Apache-2.0 AND ISC). Tổng 337.
 - Văn bản licence MPL-2.0 + MIT/Apache-2.0 kèm gói.
 - Đường lấy mã nguồn 5 crate MPL đúng phiên bản đã dùng.
 - Ghi lựa chọn MIT/Apache-2.0 cho r-efi trong notices.
-- SBOM CycloneDX/SPDX kèm gói như bản lab.10.
+- SBOM CycloneDX/SPDX kèm gói như bản lab.12.
 - Không dùng nhãn hiệu của upstream.
 - Trạng thái unsigned (`signed=0 signed2=0`) ghi riêng — không liên
   quan licence, và không gỡ BLOCK ký số/nhãn hiệu/hosted.

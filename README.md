@@ -55,8 +55,11 @@ router, không cần IP tĩnh phía client.
   split-brain, client tự chuyển endpoint (loopback: failover
   ~2,6–3,8s timing nhanh, ~9–10s mặc định; chưa hai máy thật) —
   [docs/ha.md](docs/ha.md).
-- **Chống lạm dụng hosted**, **tên miền riêng** (HTTP thường, ACME
-  mock/lab — chưa TLS SNI; lab.5 thêm DNSSEC stub-resolver
+- **Chống lạm dụng hosted**, **tên miền riêng** (định tuyến HTTP;
+  từ lab.12 thêm listener HTTPS theo SNI bằng file chứng chỉ người
+  vận hành tự cấp, fail-closed — ACME cho tên miền riêng vẫn
+  mock/lab, chưa cấp/gia hạn tự động, chưa chứng chỉ thật; lab.5
+  thêm DNSSEC stub-resolver
   authenticated/insecure/bogus fail-closed + re-verify tự động
   24h/ân hạn 72h/đóng băng định tuyến), **observability + doctor** —
   [docs/abuse.md](docs/abuse.md), [docs/custom-domain.md](docs/custom-domain.md),
@@ -84,11 +87,11 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.10)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.11)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
-  (lab.10: phủ định phải quản trị claim trong cùng mệnh đề,
+  (lab.11: phủ định phải quản trị claim trong cùng mệnh đề,
   cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
-  còn "rửa" được claim),
+  còn "rửa" được claim; gồm claim cấm "băng thông vô hạn"),
   guard thương mại và ngân sách size binary bị máy chặn trong CI;
   SBOM CycloneDX/SPDX licence thật từ metadata crate qua validator
   chính thức của CycloneDX/SPDX, phụ thuộc bắc cầu của spdx-tools
@@ -97,7 +100,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.10 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.12 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -138,7 +141,12 @@ nhà cung cấp VPS của bạn. **Không** mã hoá đầu-cuối, **không**
 
 ## Chưa xong (cổng còn chặn)
 
-Phát hành chính thức + ký số; ACME thật + TLS SNI tên miền riêng;
+Phát hành chính thức + ký số vẫn BLOCK; ACME thật + SNI
+production vẫn BLOCK (cơ chế TLS SNI bằng file người vận hành cấp
+đã có từ lab.12, nhưng chưa chứng chỉ LE staging/production, chưa
+cấp/gia hạn tự động cho tên miền riêng, chưa reload cert nóng —
+gia hạn là thay file + restart broker, và cert tên miền riêng
+chưa có kênh cảnh báo hết hạn);
 dashboard TLS thật + nghiệm thu UI thiết bị thật; HA hai máy thật +
 WSS Internet; IdP thật; billing + mở cổng khách cho khách thật
 (SMTP thật/điều khoản/pháp lý); DNSSEC xác thực cục bộ/DoH/DoT

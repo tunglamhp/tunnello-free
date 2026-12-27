@@ -1,7 +1,8 @@
 # Kiểm tra xác định (deterministic checks) + SBOM validator
 
 Lab.8 Lane B, mở rộng lab.9, siết tiếp lab.10, lab.11 đóng residual
-rửa claim của QC lab.10. Mục đích: lỗi báo cáo lặp lại phải bị máy chặn, không
+rửa claim của QC lab.10, lab.13 lane C đóng residual tiếp theo +
+thêm kiểm tra nhất quán phiên bản lab hiện tại. Mục đích: lỗi báo cáo lặp lại phải bị máy chặn, không
 phụ thuộc trí nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
 
@@ -19,6 +20,9 @@ ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
 | Phụ thuộc pip bắc cầu của spdx-tools không ghim (validator ghim, cây phụ thuộc trôi) | `scripts/spdx-tools-requirements.txt` ghim đúng phiên bản + SHA-256 mọi artifact PyPI của 13 package (lab.10 ghim cả pip bootstrap 26.3.1 bằng hash, venv `--without-pip`, cài `--require-hashes --only-binary=:all:`), venv đặt tên theo hash requirements và freeze đối chiếu đúng tập ghim 13 package, không ngoại lệ pip/setuptools/wheel; checker bắt requirements thiếu hash/lệch phiên bản/thiếu pin pip/bootstrap trôi |
 | Guard thương mại từng là lệnh chạy tay, dễ quên | Guard + self-test của nó chạy trong check tổng và CI |
 | Ngân sách size binary (broker/acme 6 MiB, client 3 MiB) chỉ kiểm ở CI ARM64 | Check tổng kiểm size ghi trong README và binary thật khi có `--bin-dir`; CI ARM64 gọi check này trên artifact vừa build |
+| Link cài đặt lab.10 sống sót qua lab.11+lab.12 trong install/getting-started trong khi README đã lab.12; README còn gọi gói lab.10 là gói chưa ký hiện tại | Lab.13: README vi/en phải khớp `v0.1.0-lab.N` hiện tại, README/install/getting-started không được trỏ `0.1.0-lab.M` cũ (trừ dòng ghi rõ lịch sử/bản cũ), và claim "gói lab.M vẫn chưa ký" phải nêu đúng lab hiện tại |
+| Claim cấm trong claim-register nhưng chưa vào danh sách máy kiểm (miễn phí vĩnh viễn), cùng các claim sai ngoài danh sách: zero-downtime/không downtime, official release, E2EE/mã hóa đầu-cuối, unmetered, ready for production, available for purchase/for sale, buy/subscribe/mua ngay, 100% secure/bảo mật tuyệt đối, bank/military/enterprise-grade, guaranteed uptime/SLA 99.x, fastest/nhanh nhất, GDPR/SOC2 compliant, completely anonymous/no tracking, tốt nhất/best tunnel, bán hosted/now selling, đăng ký ngay, certified secure, và claim tính năng chưa có reload nóng/hot reload + gia hạn/cấp tự động | Lab.13 đưa tất cả vào danh sách claim cấm (phủ định quản trị cùng mệnh đề vẫn qua: "not an official release", "không tuyên bố miễn phí vĩnh viễn", "no hosted plan for sale"); quét thêm `packaging/**` (config/unit/hook mẫu là văn bản công khai) |
+| Rửa claim bằng chính tả/markup: bỏ dấu tiếng Việt (san sang production, dang ban, goi da ky so), chèn markdown/HTML/zero-width/gạch unicode vào giữa claim (production-**ready**, signed <b>packages</b>), phủ định đôi khẳng định claim (not not production-ready, không phải không sẵn sàng production), danh sách hai chấm phạm vi cho người khác (not yet available to anyone else:, chưa có ở đâu khác:), chủ thể đối thủ ngoài danh sách cũ (no other tunnel, không giải pháp nào khác), BLOCK trần sau dấu phẩy rửa claim của chính Tunnello (production-ready, BLOCK on trademark only) | Lab.13: pattern không dấu + phủ định chua/khong, chuẩn hoá markup/zero-width/gạch unicode/NBSP trước khi quét, phủ định đôi trực tiếp trước claim không còn miễn trừ, đầu danh sách hai chấm chứa anyone else/ở đâu khác/đối thủ không còn quản trị, mở rộng danh sách chủ thể đối thủ, BLOCK sau dấu phẩy chỉ miễn trừ khi có bên thứ ba được nêu trước claim (dạng tiền lệ đối thủ trung thực vẫn qua) |
 
 ## SBOM: phạm vi và số đếm
 
@@ -31,7 +35,7 @@ scratch ngoài repo như các đợt lab trước):
 - SPDX 2.3: 1 package cho mỗi package trong lock + 1 root package,
   `DESCRIBES` root, root `DEPENDS_ON` các crate workspace, mỗi
   package `DEPENDS_ON` phụ thuộc đã resolve từ lock.
-- Tại lock lab.10: 337 mục = 330 registry + 7 workspace →
+- Tại lock lab.12 (không đổi từ lab.10): 337 mục = 330 registry + 7 workspace →
   CycloneDX 337 component, SPDX 338 package (337 + root). Số cũ:
   lock lab.7 (`dfc39de3…adf96`) 343 mục = 336 registry + 7
   workspace → CycloneDX 343 component, SPDX 344 package; SBOM
@@ -39,7 +43,7 @@ scratch ngoài repo như các đợt lab trước):
   không so trực tiếp với số mới.
 - Licence (lab.9): biểu thức thật mỗi crate khai trong manifest,
   trích từ `cargo metadata` vào `scripts/sbom-licences.json`
-  (337/337 mục tại lock lab.10 hiện tại, gồm 7 crate workspace MIT);
+  (337/337 mục tại lock lab.12 hiện tại, gồm 7 crate workspace MIT);
   cú pháp gạch chéo cũ của Cargo (`MIT/Apache-2.0`) chuẩn hoá thành
   `MIT OR Apache-2.0`; mã licence lạ bị từ chối cho tới khi người
   kiểm chứng thêm vào danh sách đã biết. Manifest lệch lock là lỗi
@@ -65,7 +69,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.9 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.12 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
@@ -78,16 +82,20 @@ python3 scripts/refresh-sbom-licences.py /tmp/metadata.json
 python3 scripts/check-deterministic.py --bin-dir dist/arm64
 ```
 
-`--self-test` (82/82 tại lab.11) trồng từng lỗi (số package sai,
-claim cấm gồm "băng thông vô hạn", "rửa claim" bằng phủ định
-đoạn dài/xa/ô bảng khác/chưa-trần hai chấm/chủ thể đối thủ/
-BLOCK không phải nhãn/idiom chưa-từng-dễ, số OSV cũ, lệch số
-test vi/en, binary quá ngân sách, SBOM bị cắt component/mất
-DESCRIBES/licence bị đổi thành NOASSERTION, requirements validator
-thiếu hash) và chứng minh check bắt được, đồng thời văn bản phủ
-định cùng mệnh đề/nhãn lịch sử trung thực vẫn qua. CI:
-`.github/workflows/ci-checks.yml` (push/PR chạm README/docs/scripts/
-Cargo.lock) + bước size trong `.github/workflows/ci-arm64.yml`.
+`--self-test` (151/151 tại lab.13 lane C, chưa merge; 82/82 tại
+lab.11) trồng từng lỗi (số package sai, claim cấm gồm "băng thông
+vô hạn"/"miễn phí vĩnh viễn"/zero-downtime/official release/E2EE
+và các claim lab.13 ở bảng trên, "rửa claim" bằng phủ định đoạn
+dài/xa/ô bảng khác/chưa-trần hai chấm/chủ thể đối thủ/BLOCK không
+phải nhãn/idiom chưa-từng-dễ/phủ định đôi/markup chèn giữa claim/
+bỏ dấu tiếng Việt/BLOCK trần sau dấu phẩy, link phiên bản lab cũ,
+số OSV cũ, lệch số test vi/en, binary quá ngân sách, SBOM bị cắt
+component/mất DESCRIBES/licence bị đổi thành NOASSERTION,
+requirements validator thiếu hash) và chứng minh check bắt được,
+đồng thời văn bản phủ định cùng mệnh đề/nhãn lịch sử trung thực
+vẫn qua. CI: `.github/workflows/ci-checks.yml` (push/PR chạm
+README/docs/packaging/scripts/Cargo.lock) + bước size trong
+`.github/workflows/ci-arm64.yml`.
 
 ## Giới hạn nói thẳng
 
@@ -101,10 +109,13 @@ Cargo.lock) + bước size trong `.github/workflows/ci-arm64.yml`.
   thể qua oan; claim bắt đầu bằng phủ định giữ ngoại lệ list song
   song cho văn bản kỹ thuật trung thực. Viết mệnh đề ngắn, phủ
   định sát claim. Claim cấm vẫn là danh sách đóng như trên.
-  Residual lab.11 nói thẳng: dạng chủ thể đối thủ ngoài danh sách
-  đóng (kể cả đứng trước phủ định) vẫn có thể qua,
-  và phủ định cú pháp quản trị claim nhưng ý nghĩa khác vẫn qua
-  oan được — QC người vẫn phải đọc diff claim mới.
+  Residual sau lab.13 nói thẳng: dạng chủ thể/cụm đồng nghĩa
+  ngoài danh sách đóng vẫn có thể qua (claim sai mới phải thêm vào
+  danh sách kèm self-test khi phát hiện), phủ định đôi cách xa
+  claim hơn vài từ vẫn qua, và phủ định cú pháp quản trị claim
+  nhưng ý nghĩa khác vẫn qua oan được — QC người vẫn phải đọc
+  diff claim mới. Kiểm tra phiên bản chỉ phủ README/install/
+  getting-started; số test/size vẫn từ lượt QC thật.
 - Validator chứng minh SBOM hợp lệ về cấu trúc/ngữ nghĩa theo
   chuẩn, không chứng minh SBOM đầy đủ so với binary đã build —
   phần khớp lock do check tổng đảm nhiệm.

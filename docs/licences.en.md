@@ -2,7 +2,8 @@
 
 [Tiếng Việt](licences.md)
 
-Source: `scripts/sbom-licences.json` at lab.10 — real licences for
+Source: `scripts/sbom-licences.json` at the lab.12 lock (unchanged
+since lab.10) — real licences for
 all 337/337 `Cargo.lock` entries (330 registry packages + 7
 workspace crates), from the licence field declared in each crate
 manifest via `cargo metadata`; the official SBOM validators PASS.
@@ -75,7 +76,7 @@ BSD-1-Clause, BSD-3-Clause, Apache-2.0 AND ISC. Total 337.
 - MPL-2.0 + MIT/Apache-2.0 licence texts in the package.
 - A way to get the exact source of the 5 MPL crates as used.
 - The MIT/Apache-2.0 choice for r-efi recorded in the notices.
-- CycloneDX/SPDX SBOM in the package, as in the lab.10 build.
+- CycloneDX/SPDX SBOM in the package, as in the lab.12 build.
 - No use of upstream trademarks.
 - Unsigned status (`signed=0 signed2=0`) stated separately — it is
   unrelated to licences and lifts no signing/trademark/hosted BLOCK.

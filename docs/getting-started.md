@@ -4,7 +4,7 @@
 [Bảo mật nói thẳng](security-plain.md)
 
 > **Đọc trước, 30 giây:** Tunnello hiện là bản **lab/preview
-> `v0.1.0-lab.10`, chưa phát hành chính thức, gói chưa ký số
+> `v0.1.0-lab.12`, chưa phát hành chính thức, gói chưa ký số
 > (`signed=0 signed2=0`)**. Chứng chỉ ACME mới cấp được qua Pebble lab local
 > (không được tin công khai), chưa cấp chứng chỉ thật, chưa kiểm chứng
 > WSS qua Internet thật. Chỉ cài trong môi trường lab của chính bạn;
@@ -53,11 +53,11 @@ Tải installer + checksum từ bản lab, **kiểm checksum trước khi chạy
 bất kỳ thứ gì**, không `curl | bash` mù:
 
 ```bash
-# Từ https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.10
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.10/install.sh
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.10/SHA256SUMS
+# Từ https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.12
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.12/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.12/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh phải OK
-bash install.sh --version 0.1.0-lab.10 --repo tunglamhp/tunnello-free
+bash install.sh --version 0.1.0-lab.12 --repo tunglamhp/tunnello-free
 ```
 
 Trình cài tự verify SHA-256 của tarball **trước khi giải nén**; sai
@@ -126,17 +126,20 @@ Sao lưu kho SQLite, config `/etc/tunnello/*.env`, state ACME
 cert/key, không chứa DNS token), file DNS token riêng
 `/etc/tunnello-acme/dns-token` (0600), file khoá portal MFA
 (`--portal-mfa-key-file`, mode 600 — mất khoá là khách đã bật MFA
-không đăng nhập được) và file token client; mã hoá bản sao lưu, giữ
-offline. Khôi
+không đăng nhập được), file cert/key tên miền riêng nếu bật HTTPS
+SNI, và file token client; mã hoá bản sao lưu, giữ offline. Khôi
 phục bằng `store restore` rồi chạy doctor. Thứ tự, cảnh báo
 RPO/`--force`/schema: [install.md](install.md); hai máy/snapshot:
 [ha.md](ha.md).
 
 ## Chưa làm được (đừng kỳ vọng)
 
-Chứng chỉ ACME thật, ký số gói cài, dashboard có TLS thật, cổng tự
-đăng ký cho khách, cấp/gia hạn chứng chỉ tự động cho tên miền riêng
-(TLS theo SNI bằng file người vận hành tự cấp đã có từ lab.12), HA hai máy thật,
+Chứng chỉ ACME thật, ký số gói cài, dashboard có TLS thật, mở cổng
+khách tự phục vụ cho khách thật (bản staging mặc định tắt đã có),
+cấp/gia hạn chứng chỉ tự động cho tên miền riêng
+(TLS theo SNI bằng file người vận hành tự cấp đã có từ lab.12;
+gia hạn là thay file + restart broker, chưa reload nóng, cert tên
+miền riêng chưa có cảnh báo hết hạn), HA hai máy thật,
 SSO với IdP thật. Nhãn hiệu còn BLOCK (tiền lệ trùng tên, chưa luật
 sư clearance) nên chưa bán hosted (hosted sale NO-GO), chưa thu tiền.
 Danh sách đầy đủ kèm bằng chứng: [claim-register.md](claim-register.md).

@@ -1,6 +1,6 @@
 # Cài đặt Tunnello (một lệnh, verify checksum trước)
 
-> **Trạng thái: lab/preview `v0.1.0-lab.10`, chưa phát hành chính thức.**
+> **Trạng thái: lab/preview `v0.1.0-lab.12`, chưa phát hành chính thức.**
 > Tài liệu này mô tả cơ chế đóng gói/cài đặt đã test staging trong sandbox
 > (xem mục "Bằng chứng"). Đã có GitHub prerelease lab (gói chưa ký số
 > `signed=0 signed2=0`), chưa ký số production, chưa cài systemd thật trên máy sạch. Những phần chưa chứng minh ghi rõ ở cuối — không suy diễn
@@ -104,14 +104,14 @@ bash scripts/package.sh --include-echo  # gói test/playbook (có tunnello-echo)
 
 ## Cài đặt
 
-### Từ GitHub release (bản lab `v0.1.0-lab.10` đã có; bản chính thức chưa)
+### Từ GitHub release (bản lab `v0.1.0-lab.12` đã có; bản chính thức chưa)
 
 ```bash
 # Tải installer + checksum, verify installer trước khi chạy:
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.10/install.sh
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.10/SHA256SUMS
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.12/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.12/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh phải OK
-bash install.sh --version 0.1.0-lab.10 --repo tunglamhp/tunnello-free
+bash install.sh --version 0.1.0-lab.12 --repo tunglamhp/tunnello-free
 ```
 
 Repo không hard-code trong script: `--repo` hoặc biến `TUNNELLO_REPO`
@@ -262,6 +262,48 @@ giữ cặp cũ trong bộ nhớ, còn restart đúng lúc đó sẽ fail-closed
 nạp được cặp không khớp) — chạy lại hook/ensure để export cặp khớp rồi
 mới restart.
 
+### Vận hành cert/gia hạn ở trạng thái hiện tại (restart, chưa reload nóng)
+
+Có hai loại cert, cảnh báo hết hạn khác nhau — đừng trộn:
+
+- **Wildcard ACME** (`domain` + `*.domain`, tiến trình
+  `tunnello-acme`): timer chạy `ensure` 12 giờ/lần; mặc định gia
+  hạn khi còn < 30 ngày, cảnh báo khi còn < 45 ngày. Cảnh báo chỉ
+  là dòng `warning:` trên stderr của `ensure`/`doctor` và outcome
+  trong log — **chưa có email/webhook**, và `ensure` khi cert còn
+  trong cửa sổ cảnh báo nhưng chưa tới hạn gia hạn vẫn exit `0`.
+  Monitoring phải đọc stderr/log hoặc chạy `doctor` định kỳ, không
+  chỉ nhìn exit code; exit `3` nghĩa là gia hạn đã thử và lỗi
+  nhưng cert cũ còn hạn (phải báo động ngay), exit `1` là lỗi/
+  doctor unhealthy, exit `2` là lỗi cấu hình. ACME thật
+  (LE staging/production) vẫn BLOCK chưa chạy — cơ chế trên mới
+  chứng minh bằng mock + Pebble lab local.
+- **Cert tên miền riêng** (file `--custom-domain-tls` người vận
+  hành tự cấp): broker nạp một lần lúc khởi động, **không tự gia
+  hạn và không có kênh cảnh báo hết hạn** cho các file này. Người
+  vận hành tự đặt lịch/monitoring ngoài (ví dụ kiểm tra
+  `openssl x509 -enddate` theo lịch) với mốc cảnh báo riêng trước
+  khi hết hạn; cert hết hạn sẽ bị client/trình duyệt từ chối ở bắt
+  tay TLS.
+
+Quy trình thay cert (cả hai loại, khi chưa có reload nóng thật):
+
+1. Chuẩn bị cặp cert/key mới khớp nhau, đúng SAN, còn hạn; với
+   wildcard ACME để `ensure` + hook export xong trước, kiểm tra
+   thư mục export là cặp khớp (export chỉ atomic từng file — xem
+   giới hạn ở trên; nghi lệch cặp thì chạy lại hook/`ensure`).
+2. Restart broker trong cửa sổ bảo trì ngắn
+   (`systemctl restart tunnello-broker` hoặc đặt
+   `TUNNELLO_BROKER_RESTART=1` cho hook nếu đã cấp quyền hẹp);
+   tunnel đang mở sẽ gián đoạn ngắn và client tự nối lại. Cặp
+   cert/key lệch sẽ làm broker từ chối khởi động (fail-closed) —
+   giữ cặp cũ để quay lui ngay nếu khởi động lỗi.
+3. Sau restart kiểm chứng: broker lên (`/readyz`/log khởi động),
+   một tunnel thật nối lại, và bắt tay HTTPS với SNI đúng tên
+   (apex/slug và từng tên miền riêng) trình cert mới còn hạn;
+   SNI lạ vẫn phải bị huỷ bắt tay. Chưa kiểm chứng bước này thì
+   chưa tính gia hạn xong.
+
 ## Upgrade, rollback, uninstall
 
 ```bash
@@ -320,6 +362,10 @@ Sao lưu định kỳ những thứ này (thiếu một thứ là khôi phục k
 - **Key + secret Porkbun** (`--porkbun-key-file` +
   `--porkbun-secret-file`, mode 600) nếu dùng Porkbun thay cho file
   dns-token Cloudflare ở trên — cần cả hai mới gia hạn được cert.
+- **File cert/key tên miền riêng** (`--custom-domain-tls`, mode
+  600 cho key) nếu bật listener HTTPS SNI — broker không tự cấp
+  lại được các file này; mất là tên miền riêng mất TLS tới khi
+  người vận hành cấp lại.
 - **File token phía client** (mode 600) trên từng máy client.
 
 ```bash
@@ -416,14 +462,16 @@ Chưa chứng minh / BLOCK:
    sandbox trong test + `systemd-analyze verify` tư vấn. Chưa chứng minh
    enable/start/restart, `LoadCredential`, capability bind 443, hay
    `StateDirectory` trên hệ thống đích.
-3. **Mới có GitHub prerelease lab `v0.1.0-lab.10`** (`signed=0 signed2=0`,
+3. **Mới có GitHub prerelease lab `v0.1.0-lab.12`** (`signed=0 signed2=0`,
    tarball/hash ở trang release): chưa có bản phát hành chính thức/ký
    số; cài từ release lab trên VPS/Internet thật chưa được kiểm chứng
    đầu-cuối.
 4. **WSS qua Internet chưa đo**: tunnel test là WSS loopback cùng máy
    với cert tự ký test; hiệu năng/độ ổn định qua mạng thật, ACME thật
-   (staging/production/Pebble), và DNS wildcard thật đều chưa chạy.
-5. **Reload cert không downtime chưa có** phía broker (mục ACME ở trên);
-   gia hạn hiện cần restart broker.
+   (LE staging/production) và DNS wildcard thật đều chưa chạy
+   (Pebble lab local đã chạy PASS, cert không được tin công khai).
+5. **Chưa có reload cert nóng** phía broker (mục ACME ở trên);
+   gia hạn hiện cần restart broker, và cert tên miền riêng chưa có
+   kênh cảnh báo hết hạn.
 6. Thời gian cài đo trong sandbox cùng máy, không phải thời gian tải
    qua Internet.
