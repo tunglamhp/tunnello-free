@@ -18,6 +18,8 @@
 //!   exponential backoff with full jitter, expiry warnings, `doctor` checks.
 //! - Secrets only from env / 0600 files; never argv, logs, or `Debug`.
 
+#![deny(unsafe_code)]
+
 pub mod backoff;
 pub mod cert;
 pub mod config;

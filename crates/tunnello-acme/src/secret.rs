@@ -44,8 +44,15 @@ impl fmt::Display for SecretString {
 }
 
 impl Drop for SecretString {
+    // The crate denies unsafe_code; this is the single audited
+    // exception (lab.13 lane B).
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         // Best-effort scrub; not a substitute for process isolation.
+        // SAFETY: the bytes are only overwritten with zeroes and
+        // the String is dropped immediately after; no code reads
+        // it as UTF-8 again, so the broken invariant is never
+        // observed.
         let bytes = unsafe { self.0.as_bytes_mut() };
         for b in bytes.iter_mut() {
             *b = 0;

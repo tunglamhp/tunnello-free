@@ -179,8 +179,10 @@ JSON cũ không có chỗ giữ trạng thái tên miền và giao diện nói r
   hệ, khóa riêng không được sinh. Hoàn tất HTTP-01 qua CLI/dashboard
   trong bản này thất bại trung thực khi chưa gắn fetcher kiểm chứng
   (bản này không tự truy vấn tên miền thật của khách).
-- Pebble (CA thử nghiệm cục bộ) không có sẵn trên máy phát triển nên
-  chưa chạy; đường mock ở trên là bằng chứng duy nhất hiện có.
+- Pebble (CA thử nghiệm cục bộ) đã chạy PASS cho ACME wildcard
+  của broker ([acme.md](acme.md) mục 7), nhưng **chưa** cấp chứng
+  chỉ cho tên miền riêng; với tên miền riêng, đường mock ở trên là
+  bằng chứng duy nhất hiện có.
 
 ## TLS theo SNI (lab.12, file chứng chỉ người vận hành cấp)
 
@@ -209,12 +211,21 @@ tunnello-broker serve --db <sqlite> --base-domain <domain> \
   chấm cuối); lệch nhau nhận cùng 404 chung như host lạ. Ghép SNI
   của tenant này với `Host` của tenant khác không định tuyến được.
   Origin nhận `X-Forwarded-Proto: https`.
-- Chứng chỉ nạp một lần lúc khởi động; cặp cert/key lệch, trùng
-  tên miền, tên dành riêng, hoặc chồng lấn base domain đều từ chối
-  khởi động. Gia hạn = thay file + restart broker (chưa reload
-  nóng, gián đoạn ngắn là đã biết). Chứng chỉ hết hạn bị client
-  kiểm chứng từ chối ở bắt tay — cảnh báo/gia hạn thuộc doctor
-  ACME, broker không tự gia hạn.
+- Cặp cert/key lệch, trùng tên miền, tên dành riêng, hoặc chồng
+  lấn base domain đều từ chối khởi động. Gia hạn = thay file
+  cert/key, broker **nạp nóng không restart** (lab.13, poll mặc định
+  30 giây, ứng viên ổn định qua hai lần poll): ứng viên phải parse
+  được, khớp key, còn hạn và SAN phủ đúng tên miền mới được swap cho
+  bắt tay mới; hỏng/hết hạn/lệch key/sai SAN thì giữ chứng chỉ cũ
+  phục vụ, ghi log + doctor/metrics báo lỗi nạp, kết nối đang mở
+  không bị cắt. Sau khi thay file, kiểm chứng bắt tay HTTPS với SNI
+  đúng tên miền trình cert mới còn hạn và SNI lạ vẫn bị huỷ bắt tay.
+  Cảnh báo hết hạn ở ngưỡng 45/14/3 ngày qua doctor, `/metrics`,
+  health, dashboard và log broker. Broker không tự cấp/gia hạn
+  chứng chỉ — việc đó thuộc ACME/operator; sao lưu file cert/key
+  (key mode 600) cùng bản sao lưu hệ thống — mất file là broker
+  không tự cấp lại được. Chứng chỉ hết hạn bị client kiểm chứng từ
+  chối ở bắt tay.
 - Bằng chứng lab.12: ma trận SNI 10 ca trên broker thật loopback
   với CA test + tên giả (`tunnels.test`, `*.example.com`), không
   ACME/DNS/token thật — `crates/tunnello-broker/tests/sni_matrix.rs`
@@ -235,31 +246,38 @@ broker của lượt quét tự động chỉ in số đếm.
 
 ## Chưa làm / BLOCK trước production
 
-1. **Chứng chỉ thật + gia hạn tự động cho tên miền riêng**: TLS
+1. **Chứng chỉ thật + gia hạn tự động cho tên miền riêng vẫn BLOCK**: TLS
    theo SNI đã có từ lab.12 với file người vận hành tự cấp (mục
-   trên), nhưng ACME cho tên miền riêng vẫn là mock — chưa cấp/gia
-   hạn tự động, chưa reload nóng, chưa chứng chỉ LE staging/
-   production, chưa DNS/trình duyệt thật. Không cấu hình
+   trên; nạp nóng khi thay file + cảnh báo hết hạn 45/14/3 từ
+   lab.13), nhưng ACME cho tên miền riêng vẫn là mock — chưa cấp/gia
+   hạn tự động, chưa chứng chỉ LE staging/production, chưa
+   DNS/trình duyệt thật. Không cấu hình
    `--https-*` thì tên miền riêng vẫn chỉ chạy HTTP thường.
 2. **DNSSEC mới ở mức stub resolver**: đã có DO/CD/AD + bogus
    fail-closed khi resolver đệ quy hỗ trợ xác thực, nhưng broker
    tin resolver đó và đường mạng tới nó — chưa xác thực chuỗi tin
-   cậy cục bộ, chưa DoH/DoT, chưa fallback TCP khi TC, chưa diễn
-   tập với resolver/zone DNSSEC thật ngoài đời (mới mock + fake DNS
-   server loopback). Zone chưa ký vẫn là `insecure` và vẫn được
-   tính bằng chứng như trước.
+   cậy cục bộ, chưa DoH/DoT trong binary, chưa fallback TCP khi
+   TC. Lab.6 đã diễn tập logic phân loại qua DoH tới resolver xác
+   thực thật, nhưng binary chạy thật trên zone/resolver thật vẫn
+   BLOCK. Zone chưa ký vẫn là `insecure` và vẫn được tính bằng
+   chứng như trước.
 3. **Cảnh báo re-verify chưa tới khách**: ân hạn/đóng băng/bogus mới
    vào audit + log số đếm + `domain list`; chưa email/webhook, chưa
    hiển thị trạng thái ân hạn/đóng băng/DNSSEC trên dashboard (màn
    Tên miền chưa sửa trong đợt này), chưa diễn tập dài hạn trên
    staging thật.
-4. **Chưa có cổng tự phục vụ cho khách**: đăng ký/xác minh hiện qua
-   người vận hành (dashboard/CLI). API theo token đã có sẵn trong
-   store để xây cổng khách sau này, nhưng chưa có xác thực khách,
-   hạn mức theo gói, hay thanh toán.
+4. **Cổng tự phục vụ mới ở staging**: cổng khách (`--portal`,
+   mặc định tắt, lab.5–lab.8) đã cho khách tự quản lý tên miền của
+   mình trong staging, nhưng mở cho khách thật vẫn BLOCK (chưa
+   SMTP thật/điều khoản/thu tiền/pháp lý — xem [portal.md](portal.md));
+   ngoài staging, đăng ký/xác minh vẫn qua người vận hành
+   (dashboard/CLI).
 5. **Nhiều broker cùng DB**: định tuyến đọc cache nạp từ DB (poll
    0,5 giây ở CLI serve), lease re-verify chống hai worker cùng
    kiểm tra một tên miền; chưa có cơ chế đẩy thay đổi tức thì giữa
    các broker, và chưa diễn tập hai broker thật cùng một DB.
-6. Chưa pentest thật cho bề mặt tên miền (DNS rebinding phía khách,
-   chiếm đoạt sau khi tên miền hết hạn đăng ký ở nhà đăng ký, v.v.).
+6. Pentest nội bộ đã phủ SNI chéo tenant/đóng băng/thu hồi
+   (lab.12) và DNSSEC/re-verify (lab.5–lab.6), nhưng chưa pentest
+   độc lập bên ngoài cho bề mặt tên miền (DNS rebinding phía
+   khách, chiếm đoạt sau khi tên miền hết hạn đăng ký ở nhà đăng
+   ký, v.v.).

@@ -115,10 +115,16 @@ TOTP MFA is owner-only, and there are no recovery codes. Losing the
 TOTP device means server-side owner intervention — read
 [sso.md](sso.md) before enabling it.
 
-**Tunnel interruption after certificate renewal.** The broker does
-not yet reload certificates while running; renewal currently needs a
-broker restart, a short interruption. We do not claim zero-downtime
-reload — see [install.md](install.md).
+**Does certificate renewal interrupt tunnels?** Since lab.13 the
+broker hot-reloads certificates when the files change (30-second
+poll by default, at most two poll cycles, a bad candidate keeps
+the old certificate serving, live connections are not cut), so
+renewal needs no restart; still verify the HTTPS handshake
+presents the new certificate. Expiry warnings at 45/14/3 days go
+through doctor/metrics/health/dashboard/log for every TLS
+listener; `tunnello-acme` also warns under 45 days on stderr/log
+for the wildcard certificate (no email/webhook yet). Full
+procedure: [install.md](install.md) (Vietnamese).
 
 ## Straight questions
 

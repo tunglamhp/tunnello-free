@@ -43,7 +43,8 @@ và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn.
 | `tunnello_auth_failures_total` | counter | `reason`: invalid/expired/revoked/rate_limited | Lý do nội bộ tổng hợp; client vẫn nhận lỗi đồng nhất |
 | `tunnello_active_sessions` | gauge | — | Phiên đang nối |
 | `tunnello_active_streams` | gauge | `protocol` | Stream đang mở |
-| `tunnello_cert_expiry_seconds` | gauge | — | Giây tới khi cert phục vụ hết hạn (âm khi đã hết); vắng mặt tới lần set đầu để cảnh báo `absent()` hoạt động |
+| `tunnello_cert_expiry_seconds` | gauge | — | Giây tới khi cert phục vụ hết hạn sớm nhất trong các listener TLS (âm khi đã hết); vắng mặt tới lần set đầu để cảnh báo `absent()` hoạt động |
+| `tunnello_cert_reloads_total` | counter | `result`: ok/failed | Lượt nạp nóng chứng chỉ: `ok` = cặp mới đã phục vụ, `failed` = ứng viên bị từ chối, cert cũ vẫn phục vụ |
 | `tunnello_quota_accounts` | gauge | `state`: ok/warning/exhausted | Số tài khoản theo trạng thái quota tổng hợp |
 | `tunnello_request_duration_seconds` | histogram | `protocol` | Thời lượng stream/request, bucket cố định 1ms…10s + `+Inf` |
 | `tunnello_handshake_duration_seconds` | histogram | — | Thời lượng bắt tay control-channel |
@@ -54,8 +55,8 @@ không-danh-tính) thay vì parse exposition.
 ### Quy tắc cảnh báo mẫu
 
 `crates/tunnello-obs/alerts/prometheus-rules.yml`: not-ready, metrics
-vắng mặt, cert hết hạn <30 ngày (warn) / <7 ngày (critical) / không
-báo cáo, quota cạn / sắp cạn, tỉ lệ lỗi stream >5%, auth failure
+vắng mặt, cert hết hạn <45 ngày (warn) / <14 ngày (critical) /
+<3 ngày (last-chance) / nạp nóng bị từ chối / không báo cáo, quota cạn / sắp cạn, tỉ lệ lỗi stream >5%, auth failure
 >1/giây, p95 thời lượng >1 giây. Annotation không chứa danh tính
 tenant nên gửi được vào kênh chung.
 
@@ -113,7 +114,7 @@ host dùng **cùng ngưỡng**:
 
 | Check | PASS | WARN | FAIL |
 |---|---|---|---|
-| cert | còn ≥30 ngày | còn 7–29 ngày, hoặc không có cert khi không kỳ vọng TLS | còn <7 ngày, đã hết hạn, chưa tới ngày hiệu lực, hoặc thiếu cert khi kỳ vọng TLS |
+| cert | còn ≥45 ngày | còn 14–44 ngày, lần nạp nóng gần nhất bị từ chối, hoặc không có cert khi không kỳ vọng TLS | còn <14 ngày (chi tiết critical khi <3 ngày), đã hết hạn, chưa tới ngày hiệu lực, hoặc thiếu cert khi kỳ vọng TLS |
 | quota | mọi tài khoản <80% | có tài khoản ≥80% (kể cả cạn 100% — advisory, không làm doctor unhealthy) | có tài khoản lưu limit `0` (cấu hình sai) |
 | store | probe ok | degraded | unavailable hoặc chưa probe (fail-closed) |
 | clock | lệch ≤2 giây | lệch 3–30 giây hoặc không có mốc tin cậy | lệch >30 giây |
@@ -158,8 +159,10 @@ Broker (không sửa trong Track C vì Track A đang làm song song):
    `add_bytes`; handshake → `observe_handshake_duration`; mỗi vòng
    probe → `set_check` cho store/listener/cert/disk/clock và
    `set_ready(health.ready())`.
-4. Cert: sau khi nạp/renew cert, `set_cert_expiry_seconds(not_after -
-   now)`; không set hostname/SAN vào metrics/log.
+4. Cert: broker tự nạp nóng cặp cert/key khi file thay đổi (kiểm
+   parse/khớp key/còn hạn/SAN trước khi swap, lỗi thì giữ cert cũ),
+   tự set `set_cert_expiry_seconds` theo cert hết hạn sớm nhất và
+   đếm `inc_cert_reload(ok)`; không set hostname/SAN vào metrics/log.
 5. Log: thay log tự do bằng `LogEvent` với tên sự kiện cố định; bỏ
    slug/IP khỏi câu log (redaction sẽ xoá, nhưng đừng dựa vào nó).
 
@@ -182,8 +185,9 @@ Unit/timer chạy doctor định kỳ chưa có.
 
 - Endpoint đã gắn vào broker thật và kiểm bằng test/staging loopback;
   chưa scrape bằng hệ giám sát thật, alert rules mới kiểm cú pháp +
-  test không-danh-tính, chưa chạy promtool. Kiểm tra cert/disk/clock
-  trong broker vẫn là cảnh báo trung thực (chưa probe thật).
+  test không-danh-tính, chưa chạy promtool. Kiểm tra cert trong
+  broker đã probe thật từ lab.13 (hạn + nạp nóng); disk/clock vẫn
+  là cảnh báo trung thực (chưa probe thật).
 - Redaction theo mẫu không bắt được bí mật không có tiền tố/dạng quen
   thuộc nằm trong field khoá lành tính; kỷ luật caller (sự kiện cố
   định, không payload) vẫn là tuyến đầu.

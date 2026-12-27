@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use tunnello_echo::{parse_args, start_echo, HELP};
 
 #[tokio::main]

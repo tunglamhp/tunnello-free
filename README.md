@@ -18,16 +18,20 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.12`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 510 test workspace đạt QC độc lập
-> lab.12 (510/0/0, 44 suite; deterministic self-test 82/82; lab.10
-> là 36/36), diễn tập khôi phục tự động 14/14 (backup → xoá toàn bộ
+> **Trạng thái: lab/preview `v0.1.0-lab.13`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 515 test workspace đạt QC độc lập
+> lab.13 (515/0/0, 45 suite; deterministic self-test 152/152;
+> lab.12 là 510/0/0, 44 suite, self-test 82/82), nạp nóng chứng
+> chỉ TLS fail-closed + cảnh báo hết hạn 45/14/3 (test broker thật
+> loopback CA test: swap khi đang chạy, 4 ca từ chối giữ cert cũ,
+> kết nối đang mở không đứt; chứng chỉ thật/ACME production vẫn
+> BLOCK), diễn tập khôi phục tự động 14/14 (backup → xoá toàn bộ
 > state → restore → broker chạy lại; token thu hồi vẫn bị từ chối,
 > slug đóng băng vẫn giữ), ma trận TLS SNI 10 ca trên broker thật
-> loopback bằng CA test (chứng chỉ thật/ACME production vẫn BLOCK), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
-> parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 330
-> package registry, Cargo.lock 337 mục, licence thật cho cả 337
-> mục (không còn NOASSERTION). Quét OSV 330 package registry ngày
+> loopback bằng CA test, pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
+> parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 326
+> package registry, Cargo.lock 333 mục, licence thật cho cả 333
+> mục (không còn NOASSERTION). Quét OSV 326 package registry ngày
 > 2026-12-27 (`scripts/osv-scan.py`): 1 advisory thông tin
 > RUSTSEC-2026-0543 (chrono 0.4.46 hết bảo trì, vào lock qua
 > phụ thuộc tuỳ chọn của serde_with, tính năng chrono tắt nên
@@ -55,8 +59,14 @@ router, không cần IP tĩnh phía client.
   split-brain, client tự chuyển endpoint (loopback: failover
   ~2,6–3,8s timing nhanh, ~9–10s mặc định; chưa hai máy thật) —
   [docs/ha.md](docs/ha.md).
-- **Chống lạm dụng hosted**, **tên miền riêng** (HTTP thường, ACME
-  mock/lab — chưa TLS SNI; lab.5 thêm DNSSEC stub-resolver
+- **Chống lạm dụng hosted**, **tên miền riêng** (định tuyến HTTP;
+  từ lab.12 thêm listener HTTPS theo SNI bằng file chứng chỉ người
+  vận hành tự cấp, fail-closed; lab.13 thêm nạp nóng chứng chỉ mọi
+  listener TLS (poll 30 giây, tối đa hai chu kỳ, ứng viên
+  hỏng/hết hạn/lệch key/sai SAN giữ cert cũ) + cảnh báo hết hạn
+  45/14/3 — ACME cho tên miền riêng vẫn mock/lab, chưa cấp/gia hạn
+  tự động, chưa chứng chỉ thật; lab.5
+  thêm DNSSEC stub-resolver
   authenticated/insecure/bogus fail-closed + re-verify tự động
   24h/ân hạn 72h/đóng băng định tuyến), **observability + doctor** —
   [docs/abuse.md](docs/abuse.md), [docs/custom-domain.md](docs/custom-domain.md),
@@ -84,11 +94,11 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.10)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.13)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
-  (lab.10: phủ định phải quản trị claim trong cùng mệnh đề,
+  (lab.11: phủ định phải quản trị claim trong cùng mệnh đề,
   cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
-  còn "rửa" được claim),
+  còn "rửa" được claim; gồm claim cấm "băng thông vô hạn"),
   guard thương mại và ngân sách size binary bị máy chặn trong CI;
   SBOM CycloneDX/SPDX licence thật từ metadata crate qua validator
   chính thức của CycloneDX/SPDX, phụ thuộc bắc cầu của spdx-tools
@@ -97,7 +107,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.10 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.13 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -112,11 +122,14 @@ Loopback cùng máy, WebSocket không TLS, đóng cổng Wave 6 load1
 ~2,9–4,7: độ trễ thêm p95 trung vị 0,143 ms; throughput 3.024,7
 Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream); 1.000 stream theo
 đợt không rò fd; reconnect sau restart trung vị 0,58s. Binary
-stripped lab.12 tích hợp: broker
-5.258.064 B (trần 6 MiB; lab.11 5.262.200 B, ròng −4.136 B: trim
-SQLite/sha2 −61.224 B, listener HTTPS SNI + vá khôi phục +57.088 B),
-client 2.217.432 B
-(trần 3 MiB, không đổi), acme 2.864.136 B (không đổi). Build cần Rust ≥ 1.89.
+stripped lab.13 tích hợp (đóng gói bằng `scripts/package.sh`):
+broker 5.336.144 B (trần 6 MiB; lab.12 tích hợp 5.258.064 B,
++78.080 B ròng = nạp nóng/cảnh báo cert lane A +129.664 B, thu
+nhỏ/hardening lane B −47.104 B (bỏ bề mặt SQLite không dùng +
+`SECURE_DELETE`/tắt mmap, hợp nhất argon2 0.6/sha2 0.11, Cargo.lock
+337 → 333, remap đường dẫn máy build), chênh layout còn lại),
+client 2.213.336 B (trần 3 MiB, −4.096 B remap), acme 2.855.944 B
+(−8.192 B remap). Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng
@@ -135,7 +148,12 @@ nhà cung cấp VPS của bạn. **Không** mã hoá đầu-cuối, **không**
 
 ## Chưa xong (cổng còn chặn)
 
-Phát hành chính thức + ký số; ACME thật + TLS SNI tên miền riêng;
+Phát hành chính thức + ký số vẫn BLOCK; ACME thật + SNI
+production vẫn BLOCK (cơ chế TLS SNI bằng file người vận hành cấp
+đã có từ lab.12, nhưng chưa chứng chỉ LE staging/production, chưa
+cấp/gia hạn tự động cho tên miền riêng; nạp nóng cert + cảnh báo
+hết hạn 45/14/3 đã có từ lab.13 nhưng chưa SIGHUP/ack cho hook
+export, chưa chứng chỉ thật);
 dashboard TLS thật + nghiệm thu UI thiết bị thật; HA hai máy thật +
 WSS Internet; IdP thật; billing + mở cổng khách cho khách thật
 (SMTP thật/điều khoản/pháp lý); DNSSEC xác thực cục bộ/DoH/DoT

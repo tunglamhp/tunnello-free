@@ -103,9 +103,14 @@ chuẩn, chưa thử IdP thật; chỉ ánh xạ thành owner, MFA TOTP chỉ ch
 owner và không có recovery code. Mất thiết bị TOTP thì owner phải
 can thiệp phía máy chủ — xem [sso.md](sso.md) trước khi bật.
 
-**Gia hạn chứng chỉ xong tunnel gián đoạn.** Broker chưa reload
-chứng chỉ khi đang chạy; gia hạn hiện cần restart broker, gián đoạn
-ngắn. Không tuyên bố reload không downtime — xem
+**Gia hạn chứng chỉ có gián đoạn không?** Từ lab.13 broker nạp
+nóng chứng chỉ khi thay file (poll mặc định 30 giây, tối đa hai
+chu kỳ, ứng viên hỏng giữ cert cũ, kết nối đang mở không bị cắt)
+nên gia hạn không cần restart; vẫn phải kiểm chứng bắt tay HTTPS
+trình cert mới. Cảnh báo hết hạn ngưỡng 45/14/3 ngày qua
+doctor/metrics/health/dashboard/log cho mọi listener TLS;
+`tunnello-acme` còn cảnh báo < 45 ngày trên stderr/log cho cert
+wildcard (chưa email/webhook). Quy trình đầy đủ:
 [install.md](install.md).
 
 ## Câu hỏi thẳng

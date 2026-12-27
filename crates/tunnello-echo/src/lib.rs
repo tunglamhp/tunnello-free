@@ -11,6 +11,8 @@
 //! this is a test origin, not a public server. It holds no state and logs
 //! nothing per request.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Duration;

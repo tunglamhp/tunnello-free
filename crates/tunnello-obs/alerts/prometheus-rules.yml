@@ -28,22 +28,40 @@ groups:
           description: "No tunnello_up series for 5 minutes: process down or admin metrics endpoint unreachable."
 
       - alert: TunnelloCertExpiringSoon
-        expr: tunnello_cert_expiry_seconds < 30 * 24 * 3600
+        expr: tunnello_cert_expiry_seconds < 45 * 24 * 3600
         for: 1h
         labels:
           severity: warning
         annotations:
-          summary: "Tunnello serving certificate expires within 30 days"
+          summary: "Tunnello serving certificate expires within 45 days"
           description: "Renewal should already be scheduled; check the ACME doctor output on the host."
 
       - alert: TunnelloCertExpiringCritical
-        expr: tunnello_cert_expiry_seconds < 7 * 24 * 3600
+        expr: tunnello_cert_expiry_seconds < 14 * 24 * 3600
         for: 15m
         labels:
           severity: critical
         annotations:
-          summary: "Tunnello serving certificate expires within 7 days"
+          summary: "Tunnello serving certificate expires within 14 days"
           description: "Renewal is overdue. Run the ACME doctor and renew before clients start failing TLS."
+
+      - alert: TunnelloCertExpiringLastChance
+        expr: tunnello_cert_expiry_seconds < 3 * 24 * 3600
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Tunnello serving certificate expires within 3 days"
+          description: "Last-chance renewal window. Renew now or clients will start failing TLS."
+
+      - alert: TunnelloCertReloadFailed
+        expr: increase(tunnello_cert_reloads_total{result="failed"}[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello certificate hot reload was rejected"
+          description: "The previous certificate is still serving; fix the exported cert/key pair and check the broker log."
 
       - alert: TunnelloCertExpiryUnknown
         expr: absent(tunnello_cert_expiry_seconds)

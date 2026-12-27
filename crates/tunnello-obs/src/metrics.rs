@@ -20,10 +20,10 @@ use serde::Serialize;
 /// Hard upper bound on rendered series (samples), independent of tenant
 /// count. Breakdown: sessions 6 + streams 10 + bytes 4 + auth 4 +
 /// active_sessions 1 + active_streams 2 + up 1 + ready 1 +
-/// cert_expiry 1 + quota_accounts 3 + build_info 1 +
+/// cert_expiry 1 + cert_reloads 2 + quota_accounts 3 + build_info 1 +
 /// request histogram (13 buckets + sum + count) x 2 protocols 30 +
-/// handshake histogram 15 = 79.
-pub const MAX_SERIES: usize = 79;
+/// handshake histogram 15 = 81.
+pub const MAX_SERIES: usize = 81;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -288,6 +288,9 @@ pub struct Metrics {
     ready: AtomicI64,
     /// Seconds until certificate expiry; `i64::MIN` = not set (absent).
     cert_expiry_seconds: AtomicI64,
+    /// Hot-reload outcomes: [ok, failed]. Aggregate only, no label
+    /// beyond the closed result set.
+    cert_reloads_total: [AtomicU64; 2],
     quota_accounts: [AtomicI64; 3],
     request_duration: [Histogram; 2],
     handshake_duration: Histogram,
@@ -311,6 +314,7 @@ impl Metrics {
             up: AtomicI64::new(1),
             ready: AtomicI64::new(0),
             cert_expiry_seconds: AtomicI64::new(i64::MIN),
+            cert_reloads_total: counters(),
             quota_accounts: [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)],
             request_duration: [Histogram::new(), Histogram::new()],
             handshake_duration: Histogram::new(),
@@ -372,6 +376,12 @@ impl Metrics {
     /// or SAN ever enters metrics.
     pub fn set_cert_expiry_seconds(&self, seconds: i64) {
         self.cert_expiry_seconds.store(seconds, Ordering::Relaxed);
+    }
+
+    /// One hot-reload attempt finished: `ok` = new certificate now
+    /// serving, `!ok` = candidate rejected, previous certificate kept.
+    pub fn inc_cert_reload(&self, ok: bool) {
+        self.cert_reloads_total[usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Aggregate account counts per quota state (dashboard/broker
@@ -507,6 +517,17 @@ impl Metrics {
             out.push_str(&format!("tunnello_cert_expiry_seconds {cert}\n"));
         }
 
+        out.push_str(
+            "# HELP tunnello_cert_reloads_total Certificate hot-reload attempts by result.\n",
+        );
+        out.push_str("# TYPE tunnello_cert_reloads_total counter\n");
+        for (idx, result) in ["ok", "failed"].iter().enumerate() {
+            out.push_str(&format!(
+                "tunnello_cert_reloads_total{{result=\"{result}\"}} {}\n",
+                self.cert_reloads_total[idx].load(Ordering::Relaxed)
+            ));
+        }
+
         out.push_str("# HELP tunnello_quota_accounts Accounts by aggregate quota state.\n");
         out.push_str("# TYPE tunnello_quota_accounts gauge\n");
         for state in QuotaState::ALL {
@@ -596,6 +617,8 @@ impl Metrics {
             active_streams_http: self.active_streams[Protocol::Http.idx()].load(Ordering::Relaxed),
             active_streams_tcp: self.active_streams[Protocol::Tcp.idx()].load(Ordering::Relaxed),
             cert_expiry_seconds: (cert != i64::MIN).then_some(cert),
+            cert_reloads_ok: self.cert_reloads_total[0].load(Ordering::Relaxed),
+            cert_reloads_failed: self.cert_reloads_total[1].load(Ordering::Relaxed),
             quota_accounts_ok: self.quota_accounts[QuotaState::Ok.idx()].load(Ordering::Relaxed),
             quota_accounts_warning: self.quota_accounts[QuotaState::Warning.idx()]
                 .load(Ordering::Relaxed),
@@ -638,6 +661,8 @@ pub struct MetricsSnapshot {
     pub active_streams_http: i64,
     pub active_streams_tcp: i64,
     pub cert_expiry_seconds: Option<i64>,
+    pub cert_reloads_ok: u64,
+    pub cert_reloads_failed: u64,
     pub quota_accounts_ok: i64,
     pub quota_accounts_warning: i64,
     pub quota_accounts_exhausted: i64,

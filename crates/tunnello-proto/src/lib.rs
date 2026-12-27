@@ -13,6 +13,8 @@
 //! additionally supports stream transports by returning the number of bytes
 //! consumed.
 
+#![forbid(unsafe_code)]
+
 mod control;
 mod frame;
 mod slug;

@@ -24,6 +24,10 @@ rand.workspace = true
 base64.workspace = true
 ring.workspace = true
 rustls-native-certs.workspace = true
+# Lab.13 cert hot reload/expiry: parse leaf validity + SANs before
+# swapping a renewed pair in (same parser client/acme already use;
+# already in Cargo.lock, no new package).
+x509-parser = "0.18"
 # Lab.7 portal passkey: webauthn-rs (Kanidm) verifies ceremonies;
 # default-features=false drops attestation-CA handling (conveyance
 # is `none`). Pure Rust in 0.6 (no OpenSSL). url/uuid are its

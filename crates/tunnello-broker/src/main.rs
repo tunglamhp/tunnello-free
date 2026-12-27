@@ -5,6 +5,8 @@
 //! deliberately no `--token` flag (SEC-05). Logs go to stderr and never
 //! contain tokens or tunnel content.
 
+#![forbid(unsafe_code)]
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -200,8 +202,12 @@ fn usage() -> &'static str {
      custom domains yet). A custom certificate is presented only while\n\
      the domain is verified and routable; unknown, missing, unverified,\n\
      revoked or frozen SNI aborts the handshake (no fallback cert), and\n\
-     the request Host must equal the SNI name. Certificates load at\n\
-     startup only: renewal = replace files + restart the broker.\n\
+     the request Host must equal the SNI name. Certificates hot-\n\
+     reload: replace the cert/key files and the broker swaps in a\n\
+     validated renewal for new handshakes without a restart (a\n\
+     broken, expired, mismatched or wrong-SAN candidate is rejected\n\
+     and the previous certificate keeps serving). Expiry warnings\n\
+     fire at 45/14/3 days in doctor, metrics, health and the log.\n\
      \n\
      The raw token is printed once by `token create`/`token rotate`; only\n\
      its SHA-256 hash is stored. Plain WebSocket on a non-loopback bind\n\
