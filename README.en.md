@@ -22,9 +22,9 @@ is configured). No inbound router ports, no static IP client-side.
 > Internal verification: 504 workspace tests passed three consecutive
 > independent-QC full runs (lab.8; lab.9 changes no Rust code), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
 > quick parser/auth pentest in the lab round, packaging 14/14. SBOM
-> shipped with the lab build: 336 registry packages, 343 entries in
-> Cargo.lock, real licences for all 343 entries (no more
-> NOASSERTION). OSV scan of 336 registry packages on 2026-12-27
+> shipped with the lab build: 330 registry packages, 337 entries in
+> Cargo.lock, real licences for all 337 entries (no more
+> NOASSERTION). OSV scan of 330 registry packages on 2026-12-27
 > (`scripts/osv-scan.py`): 1 informational advisory
 > RUSTSEC-2026-0543 (chrono 0.4.46 unmaintained, in the lock via
 > serde_with's optional dependency with the chrono feature off, so
@@ -86,11 +86,11 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.9)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.10)**:
   package counts in the README are recomputed from `Cargo.lock`,
-  forbidden claims (lab.9: negation must share the claim's clause
-  within 200 characters — a long paragraph can no longer launder a
-  claim with an unrelated negation), the commercial guard and
+  forbidden claims (lab.10: the negation must govern the claim
+  within its clause, within 100 characters — an unrelated negation
+  can no longer launder a claim), the commercial guard and
   binary size budgets are machine-enforced in CI; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
   official CycloneDX/SPDX validators, with spdx-tools' transitive
