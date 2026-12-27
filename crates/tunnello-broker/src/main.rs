@@ -15,9 +15,9 @@ use tunnello_broker::{
     load_token_store, load_token_store_or_empty, now_unix_secs, parse_blocklist_file,
     restore_snapshot, save_slug_freeze_file, save_token_store, slug_freeze_path_for_store,
     start_broker, upsert_frozen_slug, utc_period, validate_fixed_slug_policy, AccountStatus,
-    BrokerConfig, DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig,
-    PortalWebauthnConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig,
-    TokenRecord, TokenStore, TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS,
+    BrokerConfig, CustomDomainTlsConfig, DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken,
+    OidcConfig, PortalWebauthnConfig, PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind,
+    Role, TlsConfig, TokenRecord, TokenStore, TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS,
     DEFAULT_SLUG_FREEZE,
 };
 
@@ -80,6 +80,8 @@ fn usage() -> &'static str {
      \x20 tunnello-broker serve (--db <sqlite> | --store <json>) [--ws-bind <addr>]\n\
      \x20     [--http-bind <addr>] [--tcp-bind-ip <ip>] [--base-domain <domain>]\n\
      \x20     [--tls-cert <cert.pem> --tls-key <key.pem>] [--allow-plain-dev]\n\
+     \x20     [--https-bind <addr> --https-tls-cert <cert.pem> --https-tls-key <key.pem>\n\
+     \x20      [--custom-domain-tls <domain>=<cert.pem>:<key.pem>]...]\n\
      \x20     [--max-sessions <n>] [--slug-freeze-days <n>]\n\
      \x20     [--audit-retention-days <n>] [--no-domain-reverify]\n\
      \x20     [--domain-reverify-tick-secs <n>]\n\
@@ -189,6 +191,17 @@ fn usage() -> &'static str {
      sweep by hand; serve does it on a tick unless\n\
      --no-domain-reverify. ACME for custom domains is mock-only in\n\
      this build (--mock required, no real certificate).\n\
+     \n\
+     Public HTTPS visitors (lab.12): --https-bind with --https-tls-cert/\n\
+     --https-tls-key (a pair covering the base domain and *.<base-domain>)\n\
+     terminates TLS with SNI certificate selection. Repeat\n\
+     --custom-domain-tls <domain>=<cert.pem>:<key.pem> for each custom\n\
+     domain certificate (operator-supplied files; no ACME issuance for\n\
+     custom domains yet). A custom certificate is presented only while\n\
+     the domain is verified and routable; unknown, missing, unverified,\n\
+     revoked or frozen SNI aborts the handshake (no fallback cert), and\n\
+     the request Host must equal the SNI name. Certificates load at\n\
+     startup only: renewal = replace files + restart the broker.\n\
      \n\
      The raw token is printed once by `token create`/`token rotate`; only\n\
      its SHA-256 hash is stored. Plain WebSocket on a non-loopback bind\n\
@@ -1898,6 +1911,63 @@ async fn serve(args: &Args) -> Result<(), String> {
         _ => return Err("--tls-cert and --tls-key must be given together".to_string()),
     }
     config.allow_plain_dev = args.has("allow-plain-dev");
+    // Public HTTPS SNI listener (lab.12): bind + default pair are
+    // all-or-nothing, custom-domain pairs repeat. Partial flags are
+    // refused instead of silently serving plain HTTP only.
+    match (
+        args.get("https-bind"),
+        args.get("https-tls-cert"),
+        args.get("https-tls-key"),
+    ) {
+        (Some(bind), Some(cert), Some(key)) => {
+            config.https_bind = Some(
+                bind.parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --https-bind {bind:?}: {e}"))?,
+            );
+            let mut custom_certs = Vec::new();
+            for raw in args.get_all("custom-domain-tls") {
+                let (domain, pair) = raw.split_once('=').ok_or_else(|| {
+                    format!("invalid --custom-domain-tls {raw:?} (expected <domain>=<cert.pem>:<key.pem>)")
+                })?;
+                let (cert, key) = pair.rsplit_once(':').ok_or_else(|| {
+                    format!("invalid --custom-domain-tls {raw:?} (expected <domain>=<cert.pem>:<key.pem>)")
+                })?;
+                if domain.is_empty() || cert.is_empty() || key.is_empty() {
+                    return Err(format!(
+                        "invalid --custom-domain-tls {raw:?} (expected <domain>=<cert.pem>:<key.pem>)"
+                    ));
+                }
+                custom_certs.push(CustomDomainTlsConfig {
+                    domain: domain.to_string(),
+                    tls: TlsConfig {
+                        cert_pem: PathBuf::from(cert),
+                        key_pem: PathBuf::from(key),
+                    },
+                });
+            }
+            config.https_tls = Some(PublicTlsConfig {
+                default_cert: TlsConfig {
+                    cert_pem: PathBuf::from(cert),
+                    key_pem: PathBuf::from(key),
+                },
+                custom_certs,
+            });
+        }
+        (None, None, None) => {
+            if !args.get_all("custom-domain-tls").is_empty() {
+                return Err(
+                    "--custom-domain-tls needs --https-bind + --https-tls-cert/--https-tls-key"
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            return Err(
+                "--https-bind, --https-tls-cert and --https-tls-key must be given together"
+                    .to_string(),
+            )
+        }
+    }
     if let Some(v) = args.get("broker-id") {
         config.broker_id = Some(v.to_string());
     }
@@ -2069,9 +2139,13 @@ async fn serve(args: &Args) -> Result<(), String> {
 
     let broker = start_broker(config).await.map_err(|e| e.to_string())?;
     eprintln!(
-        "tunnello-broker: ws={} http={} admin={} (Ctrl-C to stop)",
+        "tunnello-broker: ws={} http={} https={} admin={} (Ctrl-C to stop)",
         broker.ws_addr(),
         broker.http_addr(),
+        broker
+            .https_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "off".to_string()),
         broker
             .admin_addr()
             .map(|a| a.to_string())
