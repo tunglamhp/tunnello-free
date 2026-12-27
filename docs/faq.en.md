@@ -117,8 +117,13 @@ TOTP device means server-side owner intervention — read
 
 **Tunnel interruption after certificate renewal.** The broker does
 not yet reload certificates while running; renewal currently needs a
-broker restart, a short interruption. We do not claim zero-downtime
-reload — see [install.md](install.md).
+broker restart, a short interruption, then a check that the HTTPS
+handshake presents the new certificate. We do not claim
+zero-downtime reload. Expiry warnings: the ACME wildcard certificate
+warns under 45 days on `tunnello-acme` stderr/log (ensure/doctor, no
+email/webhook yet); operator-supplied custom-domain certificate
+files have no expiry warning yet — the operator must schedule their
+own checks. Full procedure: [install.md](install.md) (Vietnamese).
 
 ## Straight questions
 

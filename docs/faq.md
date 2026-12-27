@@ -105,8 +105,12 @@ can thiệp phía máy chủ — xem [sso.md](sso.md) trước khi bật.
 
 **Gia hạn chứng chỉ xong tunnel gián đoạn.** Broker chưa reload
 chứng chỉ khi đang chạy; gia hạn hiện cần restart broker, gián đoạn
-ngắn. Không tuyên bố reload không downtime — xem
-[install.md](install.md).
+ngắn, rồi kiểm chứng bắt tay HTTPS trình cert mới. Không tuyên bố
+reload không downtime. Cảnh báo hết hạn: cert wildcard ACME có
+cảnh báo < 45 ngày trên stderr/log của `tunnello-acme`
+(ensure/doctor, chưa email/webhook); cert tên miền riêng tự cấp
+file thì chưa có cảnh báo — người vận hành tự đặt lịch kiểm tra.
+Quy trình đầy đủ: [install.md](install.md).
 
 ## Câu hỏi thẳng
 

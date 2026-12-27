@@ -60,8 +60,11 @@ is configured). No inbound router ports, no static IP client-side.
   against split-brain, client endpoint failover (loopback: ~2.6–3.8 s
   with fast test timing, ~9–10 s default; two real machines
   unproven) — [docs/ha.md](docs/ha.md).
-- **Hosted anti-abuse**, **custom domains** (plain HTTP, mock/lab
-  ACME — no SNI TLS yet; lab.5 adds stub-resolver DNSSEC
+- **Hosted anti-abuse**, **custom domains** (HTTP routing; since
+  lab.12 an HTTPS SNI listener using operator-supplied certificate
+  files, fail-closed — ACME for custom domains is still mock/lab,
+  with no automatic issuance/renewal and no real certificate yet;
+  lab.5 adds stub-resolver DNSSEC
   authenticated/insecure/bogus fail-closed plus automatic
   re-verification 24h/72h grace/routing freeze), **observability +
   doctor** — [docs/abuse.md](docs/abuse.md),
@@ -91,11 +94,12 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.10)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.11)**:
   package counts in the README are recomputed from `Cargo.lock`,
-  forbidden claims (lab.10: the negation must govern the claim
+  forbidden claims (lab.11: the negation must govern the claim
   within its clause, within 100 characters — an unrelated negation
-  can no longer launder a claim), the commercial guard and
+  can no longer launder a claim; including the forbidden
+  "unlimited bandwidth" claim), the commercial guard and
   binary size budgets are machine-enforced in CI; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
   official CycloneDX/SPDX validators, with spdx-tools' transitive
@@ -107,7 +111,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.10 package itself is still unsigned
+  rejected; the lab.12 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -149,8 +153,14 @@ unsigned; checksums do not replace a signature. Full text:
 
 ## Not done yet (open gates)
 
-Official release + package signing; real ACME + custom-domain SNI
-TLS; real dashboard TLS + UI acceptance on real devices; HA across
+Official release + package signing still BLOCKED; real ACME +
+production SNI still BLOCKED (the SNI TLS mechanism with
+operator-supplied files exists since lab.12, but there is no LE
+staging/production certificate yet, no automatic issuance/renewal
+for custom domains, and no hot certificate reload — renewal is
+replace the files and restart the broker, and custom-domain
+certificates have no expiry-warning channel yet); real dashboard
+TLS + UI acceptance on real devices; HA across
 two real machines + WSS over the Internet; a real IdP;
 billing + opening the portal to real customers (real SMTP/terms/legal); local DNSSEC validation/DoH/DoT (lab.6 only rehearsed classification over DoH to real resolvers; the binary against a real zone is still BLOCKED); trademark + legal/accounting review (lab.7 public search found a same-name prior Tunnello VPN by Tunnello SAS, France, since 2016 and an active Tunnelo.app one letter away — registries not yet fully searched, no legal conclusion, hosted sale/brand investment BLOCKED until lawyer clearance; see claim register);
 website/CMS copy matching this build.
