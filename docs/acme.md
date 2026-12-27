@@ -207,12 +207,15 @@ rủi ro; mặc định yêu cầu uid khác nhau.
 - Hook nhận `TUNNELLO_CERT_PATH`/`TUNNELLO_KEY_PATH` qua environment; không
   có secret nào trong hook/argv/env của hook.
 
-Trạng thái lab.12: listener HTTPS khách truy cập
-(`--https-bind/--https-tls-cert/--https-tls-key`, xem
-[custom-domain.md](custom-domain.md) mục TLS theo SNI) tiêu thụ cặp
-wildcard đã export làm chứng chỉ mặc định theo SNI, nhưng nạp một
-lần lúc khởi động — hợp đồng reload nóng ở trên vẫn chưa triển
-khai, gia hạn vẫn cần restart broker.
+Trạng thái lab.13: broker nạp nóng phía mình bằng cách poll file
+cert/key (mặc định 30 giây, ứng viên phải ổn định qua hai lần poll
+để không đọc cặp lệch nhịp khi hook ghi hai rename), kiểm
+parse/khớp key/còn hạn/SAN rồi swap trong bộ nhớ cho bắt tay mới;
+ứng viên hỏng/hết hạn/lệch key/sai SAN bị từ chối và cert cũ vẫn
+phục vụ, lỗi hiện ở log/doctor/metrics/dashboard, cảnh báo hết hạn
+45/14/3 ngày. Chưa có SIGHUP/control socket và chưa có ack cho hook
+(marker `reload-pending` vẫn là cơ chế retry phía ACME; broker tự
+nhận file mới trong tối đa hai chu kỳ poll sau export).
 
 ## 6. `doctor` kiểm tra gì
 
@@ -252,11 +255,11 @@ tồn tại/SAN/cặp key/hạn (hết hạn = FAIL), key `0600`, reload-pending
   systemd thật trên máy sạch (enable/start, `LoadCredential`, capability
   bind 443, tạo user thật) — mới có unit mẫu, copy vào sandbox trong test
   staging và `systemd-analyze verify` tư vấn.
-- Reload cert khi broker đang chạy **chưa có** phía broker (chưa xử lý
-  SIGHUP/swap trong bộ nhớ như hợp đồng ở mục 5): sau gia hạn cần restart
-  broker, gián đoạn tunnel ngắn; hook chỉ tự restart khi
-  `TUNNELLO_BROKER_RESTART=1` và operator đã cấp quyền hẹp tương ứng.
-  Không tuyên bố reload không downtime.
+- Reload cert khi broker đang chạy **đã có** phía broker từ lab.13
+  (poll file + swap trong bộ nhớ, mục 5): gia hạn không cần restart,
+  kết nối đang mở không bị cắt, ứng viên hỏng giữ cert cũ. Chưa có
+  SIGHUP/ack cho hook và chưa chứng minh với ACME thật trên máy
+  production — bằng chứng hiện là test loopback với CA test.
 - Giới hạn export (SL-4): hook ghi atomic **từng file** (temp-file + rename
   trong cùng thư mục), không atomic theo cặp cert+key. Nếu tiến trình/máy
   chết giữa hai lần rename, thư mục export có thể chứa cặp lệch (cert mới +

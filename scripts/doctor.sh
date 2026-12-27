@@ -145,9 +145,11 @@ check_cert() {
   days=$(( (end_epoch - now_epoch) / 86400 ))
   if [ "$end_epoch" -le "$now_epoch" ]; then
     fail cert "certificate expired"
-  elif [ "$days" -lt 7 ]; then
+  elif [ "$days" -lt 3 ]; then
+    fail cert "certificate expires in $days day(s); renewal is critical (under 3 day(s) left)"
+  elif [ "$days" -lt 14 ]; then
     fail cert "certificate expires in $days day(s); renewal is overdue"
-  elif [ "$days" -lt 30 ]; then
+  elif [ "$days" -lt 45 ]; then
     warn cert "certificate expires in $days day(s); renewal should be scheduled"
   else
     pass cert "certificate valid for $days more day(s)"

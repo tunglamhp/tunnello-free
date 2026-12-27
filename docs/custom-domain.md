@@ -209,12 +209,15 @@ tunnello-broker serve --db <sqlite> --base-domain <domain> \
   chấm cuối); lệch nhau nhận cùng 404 chung như host lạ. Ghép SNI
   của tenant này với `Host` của tenant khác không định tuyến được.
   Origin nhận `X-Forwarded-Proto: https`.
-- Chứng chỉ nạp một lần lúc khởi động; cặp cert/key lệch, trùng
-  tên miền, tên dành riêng, hoặc chồng lấn base domain đều từ chối
-  khởi động. Gia hạn = thay file + restart broker (chưa reload
-  nóng, gián đoạn ngắn là đã biết). Chứng chỉ hết hạn bị client
-  kiểm chứng từ chối ở bắt tay — cảnh báo/gia hạn thuộc doctor
-  ACME, broker không tự gia hạn.
+- Cặp cert/key lệch, trùng tên miền, tên dành riêng, hoặc chồng
+  lấn base domain đều từ chối khởi động. Gia hạn = thay file
+  cert/key, broker **nạp nóng không restart** (lab.13): ứng viên
+  phải parse được, khớp key, còn hạn và SAN phủ đúng tên miền mới
+  được swap cho bắt tay mới; hỏng/hết hạn/lệch key/sai SAN thì giữ
+  chứng chỉ cũ phục vụ, ghi log + doctor/metrics báo lỗi nạp, kết
+  nối đang mở không bị cắt. Cảnh báo hết hạn ở ngưỡng 45/14/3 ngày
+  qua doctor, `/metrics`, health, dashboard và log broker. Broker
+  không tự cấp/gia hạn chứng chỉ — việc đó thuộc ACME/operator.
 - Bằng chứng lab.12: ma trận SNI 10 ca trên broker thật loopback
   với CA test + tên giả (`tunnels.test`, `*.example.com`), không
   ACME/DNS/token thật — `crates/tunnello-broker/tests/sni_matrix.rs`

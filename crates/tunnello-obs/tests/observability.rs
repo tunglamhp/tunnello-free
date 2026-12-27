@@ -330,9 +330,10 @@ fn doctor_through_trait_warns_on_quota_and_cert() {
         now_unix: now,
         cert: Some(CertWindow {
             not_before_unix: now - 86_400,
-            not_after_unix: now + 10 * 86_400,
+            not_after_unix: now + 20 * 86_400,
         }),
         cert_expected: true,
+        cert_reload_error: false,
         quota: &quota,
         store: StoreStatus::Ok,
         clock_offset_seconds: Some(1),

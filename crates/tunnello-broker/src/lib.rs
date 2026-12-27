@@ -14,6 +14,7 @@
 
 pub mod abuse;
 mod bandwidth;
+mod cert_watch;
 pub mod dashboard;
 pub mod domain;
 pub mod ha;
@@ -56,6 +57,7 @@ pub use abuse::{
     BoundedRateLimiter, RateDecision, ReportStatus, ReportTargetKind, TakedownOutcome,
     MAX_LIMITER_ENTRIES, REASON_CODES,
 };
+pub use cert_watch::CertStatusInfo;
 pub use dashboard::{hash_admin_password, DashboardConfig, LoginPolicy};
 pub use domain::{
     acme_txt_record_name, check_acme_challenge, check_ownership, cname_target,
@@ -98,7 +100,7 @@ pub use store::{
     ImportReport, NewToken, PortalCustomer, PortalEmailTokenKind, QuotaUpdate, ReverifyReport,
     TokenStore, Usage, DEFAULT_AUDIT_RETENTION_DAYS, MAX_AUDIT_RETENTION_DAYS, SCHEMA_VERSION,
 };
-pub use tunnello_obs::{HealthBody, MetricsSnapshot};
+pub use tunnello_obs::{DoctorReport, HealthBody, MetricsSnapshot};
 use tunnello_proto::{
     generate_slug, generate_token, is_reserved_slug, is_valid_slug, parse_token, verify_token_hash,
     Frame, Hello, HelloAck, Opcode, ProtoError, HEADER_LEN, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION,
@@ -107,8 +109,8 @@ pub use tunnello_proto::{hash_token, Limits, Token, TunnelKind};
 
 use tunnello_obs::doctor::{DoctorInputs, DoctorThresholds, QuotaUsage, StoreStatus};
 use tunnello_obs::{
-    quota_counts, run_doctor, AuthFailureReason, CheckId, Component, DoctorReport, Health,
-    HealthCheckStatus, Metrics, Protocol, SessionResult, StreamResult,
+    quota_counts, run_doctor, AuthFailureReason, CheckId, Component, Health, HealthCheckStatus,
+    Metrics, Protocol, SessionResult, StreamResult,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -148,9 +150,10 @@ pub struct TlsConfig {
 
 /// Operator-supplied certificate for one custom domain, served only
 /// while that domain is verified (and not routing-frozen) for a
-/// token that is still active with HTTP scope. The files are loaded
-/// once at startup; renewal means replacing the files and restarting
-/// the broker (no hot reload in this build).
+/// token that is still active with HTTP scope. Renewal is a file
+/// replacement: the broker hot-reloads changed cert/key files without
+/// a restart (validated first; a bad candidate keeps the previous
+/// certificate serving — see `cert_watch`).
 #[derive(Debug, Clone)]
 pub struct CustomDomainTlsConfig {
     pub domain: String,
@@ -311,6 +314,12 @@ pub struct BrokerConfig {
     /// stay plain-HTTP only, exactly as before.
     pub https_bind: Option<SocketAddr>,
     pub https_tls: Option<PublicTlsConfig>,
+    /// How often the broker checks TLS cert/key files for changes
+    /// and hot-reloads a validated renewal (lab.13). Applies to every
+    /// TLS listener (tunnel WS, public HTTPS default + custom, admin).
+    /// `Duration::ZERO` disables the watcher (renewal then needs a
+    /// restart, as before lab.13); expiry doctor/metrics still work.
+    pub cert_reload_interval: Duration,
     pub tokens: Vec<TokenRecord>,
     pub limits: Limits,
     pub max_sessions: usize,
@@ -427,6 +436,7 @@ impl Default for BrokerConfig {
             tls: None,
             https_bind: None,
             https_tls: None,
+            cert_reload_interval: Duration::from_secs(30),
             tokens: Vec::new(),
             limits: Limits::default(),
             max_sessions: 1024,
@@ -1063,6 +1073,10 @@ pub(crate) struct BrokerState {
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) health: Health,
     tls_configured: bool,
+    /// Serving TLS certificates (hot-reload slots) for doctor,
+    /// metrics, health and the dashboard. Empty when no TLS listener
+    /// is configured.
+    cert_watch: Arc<cert_watch::CertWatch>,
     /// Verified custom domains: normalised hostname -> owning token
     /// id. Refreshed from the store at startup, on dashboard domain
     /// actions, and by the CLI serve poll; routing reads only this
@@ -1668,10 +1682,11 @@ impl BrokerState {
         let usage = self.quota_usage_vec();
         run_doctor(&DoctorInputs {
             now_unix: now_unix_secs(),
-            // Certificate expiry is not parsed by the broker yet; the
-            // doctor says so (WARN/FAIL) instead of inventing a date.
-            cert: None,
+            // Worst (soonest-expiring) serving certificate across all
+            // TLS listeners; thresholds 45/14/3 days.
+            cert: self.cert_watch.worst_window(),
             cert_expected: self.tls_configured,
+            cert_reload_error: self.cert_watch.any_reload_error(),
             quota: &usage,
             store: if self.store.is_some() {
                 StoreStatus::Ok
@@ -1692,6 +1707,35 @@ impl BrokerState {
         let counts = quota_counts(&self.quota_usage_vec(), &DoctorThresholds::default());
         self.metrics
             .set_quota_accounts(counts.ok, counts.warning, counts.exhausted);
+        // Certificate expiry gauge = worst serving cert; health is
+        // Pass only with >=45 days and no rejected reload, Warn inside
+        // 45 days or after a rejected reload, Fail once expired or
+        // not yet valid (readiness must not go red at 14 days while
+        // the cert still works — doctor/alerts carry that tier).
+        match self.cert_watch.worst_window() {
+            Some(window) => {
+                let now = now_unix_secs();
+                self.metrics
+                    .set_cert_expiry_seconds(window.not_after_unix - now);
+                let tier = cert_watch::expiry_tier(window, now);
+                self.health.set_check(
+                    CheckId::Cert,
+                    match tier {
+                        cert_watch::ExpiryTier::Expired | cert_watch::ExpiryTier::NotYetValid => {
+                            HealthCheckStatus::Fail
+                        }
+                        cert_watch::ExpiryTier::Ok if !self.cert_watch.any_reload_error() => {
+                            HealthCheckStatus::Pass
+                        }
+                        _ => HealthCheckStatus::Warn,
+                    },
+                );
+            }
+            None => {
+                self.health
+                    .set_check(CheckId::Cert, HealthCheckStatus::Warn);
+            }
+        }
         self.health.set_check(
             CheckId::Quota,
             if counts.exhausted > 0 {
@@ -1943,6 +1987,19 @@ impl BrokerHandle {
     pub fn metrics_snapshot(&self) -> MetricsSnapshot {
         self.state.refresh_obs();
         self.state.metrics.snapshot()
+    }
+
+    /// Serving TLS certificates: validity windows and hot-reload
+    /// outcomes per fixed slot label (no hostname). Empty without TLS.
+    pub fn cert_status(&self) -> Vec<CertStatusInfo> {
+        self.state.cert_watch.statuses()
+    }
+
+    /// Doctor report over live state (cert expiry tiers 45/14/3
+    /// days, quota, store). Same report the dashboard renders.
+    pub fn doctor_report(&self) -> DoctorReport {
+        self.state.refresh_obs();
+        self.state.doctor_report()
     }
 
     /// Leak-free health body (fixed check names + statuses only).
@@ -2381,33 +2438,6 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
     Ok(base_domain)
 }
 
-fn load_cert_and_key(
-    tls: &TlsConfig,
-) -> Result<
-    (
-        Vec<rustls::pki_types::CertificateDer<'static>>,
-        rustls::pki_types::PrivateKeyDer<'static>,
-    ),
-    BrokerError,
-> {
-    use rustls::pki_types::pem::PemObject as _;
-    let cert_pem = fs::read(&tls.cert_pem).map_err(|e| {
-        BrokerError::Tls(format!("cannot open cert {}: {e}", tls.cert_pem.display()))
-    })?;
-    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls::pki_types::CertificateDer::pem_slice_iter(&cert_pem)
-            .collect::<Result<_, _>>()
-            .map_err(|e| BrokerError::Tls(format!("cannot parse cert PEM: {e}")))?;
-    if certs.is_empty() {
-        return Err(BrokerError::Tls("no certificates in cert PEM".to_string()));
-    }
-    let key_pem = fs::read(&tls.key_pem)
-        .map_err(|e| BrokerError::Tls(format!("cannot open key {}: {e}", tls.key_pem.display())))?;
-    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_pem)
-        .map_err(|e| BrokerError::Tls(format!("cannot parse key PEM: {e}")))?;
-    Ok((certs, key))
-}
-
 fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     // One explicit crypto provider: ring, as pinned in the workspace
     // dependencies (SEC-23). Upstream deprecates ring for lacking
@@ -2416,25 +2446,15 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn build_tls_acceptor(tls: &TlsConfig) -> Result<TlsAcceptor, BrokerError> {
-    let (certs, key) = load_cert_and_key(tls)?;
+/// Acceptor for a single-certificate listener, resolving through the
+/// hot-reload slot so a renewed pair applies to the next handshake.
+fn build_tls_acceptor(slot: Arc<cert_watch::CertSlot>) -> Result<TlsAcceptor, BrokerError> {
     let server_config = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| BrokerError::Tls(format!("tls protocol versions: {e}")))?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| BrokerError::Tls(format!("tls cert/key mismatch: {e}")))?;
+        .with_cert_resolver(Arc::new(cert_watch::ReloadableCertResolver::new(slot)));
     Ok(TlsAcceptor::from(Arc::new(server_config)))
-}
-
-fn load_certified_key(tls: &TlsConfig) -> Result<Arc<rustls::sign::CertifiedKey>, BrokerError> {
-    let (certs, key) = load_cert_and_key(tls)?;
-    // from_der verifies the key matches the end-entity certificate;
-    // a mismatched pair refuses startup instead of serving a
-    // certificate whose key the broker does not hold.
-    let certified = rustls::sign::CertifiedKey::from_der(certs, key, &ring_provider())
-        .map_err(|e| BrokerError::Tls(format!("tls cert/key mismatch: {e}")))?;
-    Ok(Arc::new(certified))
 }
 
 /// SNI certificate selection for the public HTTPS listener
@@ -2445,11 +2465,13 @@ fn load_certified_key(tls: &TlsConfig) -> Result<Arc<rustls::sign::CertifiedKey>
 /// no SNI, a foreign name, a multi-label name the wildcard does
 /// not cover, an unverified/revoked/frozen custom domain — returns
 /// `None`, which aborts the handshake. There is no fallback
-/// certificate to leak across tenants.
+/// certificate to leak across tenants. Certificates come from
+/// hot-reload slots (lab.13): a renewed pair applies to the next
+/// handshake, a rejected candidate keeps the previous pair serving.
 struct SniCertResolver {
     base_domain: String,
-    default_key: Arc<rustls::sign::CertifiedKey>,
-    custom_keys: HashMap<String, Arc<rustls::sign::CertifiedKey>>,
+    default_slot: Arc<cert_watch::CertSlot>,
+    custom_slots: HashMap<String, Arc<cert_watch::CertSlot>>,
     state: Arc<BrokerState>,
 }
 
@@ -2457,7 +2479,7 @@ impl std::fmt::Debug for SniCertResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SniCertResolver")
             .field("base_domain", &self.base_domain)
-            .field("custom_certs", &self.custom_keys.len())
+            .field("custom_certs", &self.custom_slots.len())
             .finish_non_exhaustive()
     }
 }
@@ -2469,18 +2491,18 @@ impl rustls::server::ResolvesServerCert for SniCertResolver {
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let sni = normalize_hostname(client_hello.server_name()?)?;
         if sni == self.base_domain {
-            return Some(self.default_key.clone());
+            return Some(self.default_slot.certified_key());
         }
         if let Some(slug) = sni
             .strip_suffix(&format!(".{}", self.base_domain))
             .filter(|slug| !slug.is_empty() && !slug.contains('.'))
         {
             let _ = slug;
-            return Some(self.default_key.clone());
+            return Some(self.default_slot.certified_key());
         }
-        let key = self.custom_keys.get(&sni)?;
+        let slot = self.custom_slots.get(&sni)?;
         if self.state.custom_domain_routable(&sni) {
-            Some(key.clone())
+            Some(slot.certified_key())
         } else {
             None
         }
@@ -2488,19 +2510,15 @@ impl rustls::server::ResolvesServerCert for SniCertResolver {
 }
 
 fn build_https_acceptor(
-    public: &PublicTlsConfig,
     base_domain: &str,
+    default_slot: Arc<cert_watch::CertSlot>,
+    custom_slots: HashMap<String, Arc<cert_watch::CertSlot>>,
     state: Arc<BrokerState>,
 ) -> Result<TlsAcceptor, BrokerError> {
-    let mut custom_keys = HashMap::new();
-    for entry in &public.custom_certs {
-        let domain = validate_custom_domain(&entry.domain, base_domain)?;
-        custom_keys.insert(domain, load_certified_key(&entry.tls)?);
-    }
     let resolver = Arc::new(SniCertResolver {
         base_domain: base_domain.to_string(),
-        default_key: load_certified_key(&public.default_cert)?,
-        custom_keys,
+        default_slot,
+        custom_slots,
         state,
     });
     let server_config = rustls::ServerConfig::builder_with_provider(ring_provider())
@@ -2523,10 +2541,51 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
             config.ws_bind
         );
     }
+    // Load every TLS pair into a hot-reload slot before binding
+    // anything: a pair that does not parse or whose key does not
+    // match refuses startup, never half-starts (lab.13).
+    let mut cert_slots: Vec<Arc<cert_watch::CertSlot>> = Vec::new();
     let tls_acceptor = match &config.tls {
-        Some(tls) => Some(build_tls_acceptor(tls)?),
+        Some(tls) => {
+            let slot = cert_watch::CertSlot::load("ws", tls, Vec::new())?;
+            cert_slots.push(slot.clone());
+            Some(build_tls_acceptor(slot)?)
+        }
         None => None,
     };
+    let https_cert_slots = match &config.https_tls {
+        Some(public) => {
+            let default_slot = cert_watch::CertSlot::load(
+                "https-default",
+                &public.default_cert,
+                vec![base_domain.clone(), format!("*.{base_domain}")],
+            )?;
+            cert_slots.push(default_slot.clone());
+            let mut custom_slots = HashMap::new();
+            for entry in &public.custom_certs {
+                let domain = validate_custom_domain(&entry.domain, &base_domain)?;
+                let slot =
+                    cert_watch::CertSlot::load("https-custom", &entry.tls, vec![domain.clone()])?;
+                cert_slots.push(slot.clone());
+                custom_slots.insert(domain, slot);
+            }
+            Some((default_slot, custom_slots))
+        }
+        None => None,
+    };
+    let admin_cert_slot = match &config.dashboard {
+        Some(dashboard) => match &dashboard.tls {
+            Some(tls) => {
+                let slot = cert_watch::CertSlot::load("admin", tls, Vec::new())?;
+                cert_slots.push(slot.clone());
+                Some(slot)
+            }
+            None => None,
+        },
+        None => None,
+    };
+    let tls_configured = !cert_slots.is_empty();
+    let cert_watch = Arc::new(cert_watch::CertWatch::new(cert_slots));
     let ws_listener = TcpListener::bind(config.ws_bind).await?;
     let http_listener = TcpListener::bind(config.http_bind).await?;
     let ws_addr = ws_listener.local_addr()?;
@@ -2549,8 +2608,8 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         Some(dashboard) => {
             let listener = TcpListener::bind(dashboard.bind).await?;
             let addr = listener.local_addr()?;
-            let acceptor = match &dashboard.tls {
-                Some(tls) => Some(build_tls_acceptor(tls)?),
+            let acceptor = match admin_cert_slot {
+                Some(slot) => Some(build_tls_acceptor(slot)?),
                 None => None,
             };
             (Some(listener), acceptor, Some(addr))
@@ -2568,8 +2627,9 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
             HealthCheckStatus::Warn
         },
     );
-    // No cert-expiry/clock/disk probe is wired into the broker yet;
-    // Warn (ready but degraded) is the honest state, never a fake Pass.
+    // Cert health is set from the serving windows in refresh_obs
+    // (lab.13); clock/disk probes are still unwired, so Warn (ready
+    // but degraded) is the honest state there, never a fake Pass.
     health.set_check(CheckId::Cert, HealthCheckStatus::Warn);
     health.set_check(CheckId::Disk, HealthCheckStatus::Warn);
     health.set_check(CheckId::Clock, HealthCheckStatus::Warn);
@@ -2636,7 +2696,8 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         next_owner: AtomicU64::new(1),
         auth_guard: Mutex::new(AuthGuard::new(config.auth_policy)),
         quota: Arc::new(QuotaRegistry::new(config.store.clone())),
-        tls_configured: config.tls.is_some() || config.https_tls.is_some(),
+        tls_configured,
+        cert_watch,
         store: config.store.clone(),
         broker_id: config
             .broker_id
@@ -2687,10 +2748,11 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
     // that cannot be read refuses startup instead of silently
     // dropping (or inventing) domain routing.
     state.refresh_custom_domains()?;
-    let https_acceptor = match &config.https_tls {
-        Some(public) => Some(build_https_acceptor(
-            public,
+    let https_acceptor = match https_cert_slots {
+        Some((default_slot, custom_slots)) => Some(build_https_acceptor(
             &state.base_domain.clone(),
+            default_slot,
+            custom_slots,
             state.clone(),
         )?),
         None => None,
@@ -2714,6 +2776,39 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
             acceptor,
             shutdown_rx.clone(),
         )));
+    }
+    if !state.cert_watch.is_empty() && !config.cert_reload_interval.is_zero() {
+        // Lab.13 cert hot reload + expiry watch: poll the PEM files,
+        // swap in a validated renewal for new handshakes, keep the
+        // previous pair on any rejection, and log 45/14/3-day expiry
+        // tier crossings. File reads run on a blocking thread; the
+        // listener and open connections are never touched.
+        let watch = state.cert_watch.clone();
+        let metrics = state.metrics.clone();
+        let interval = config.cert_reload_interval.max(Duration::from_millis(10));
+        let mut shutdown = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+                let watch_tick = watch.clone();
+                let metrics_tick = metrics.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let now = now_unix_secs();
+                    for slot in watch_tick.slots() {
+                        if let Some(ok) = slot.poll(now) {
+                            metrics_tick.inc_cert_reload(ok);
+                        }
+                    }
+                })
+                .await;
+            }
+        }));
     }
     if let Some(store) = &config.store {
         // Daily audit-retention prune for long-running brokers.

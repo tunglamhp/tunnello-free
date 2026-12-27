@@ -102,10 +102,14 @@ pub struct DiskSpace {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DoctorThresholds {
-    /// Warn when fewer than this many days of certificate remain.
+    /// Warn when fewer than this many days of certificate remain
+    /// (renewal should be scheduled; matches the ACME warn horizon).
     pub cert_warn_days: i64,
     /// Fail when fewer than this many days remain (renewal overdue).
     pub cert_fail_days: i64,
+    /// Fail with a critical detail when fewer than this many days
+    /// remain (last-chance renewal window).
+    pub cert_critical_days: i64,
     /// Warn when an account reaches this fraction of its quota.
     pub quota_warn_ratio: f64,
     /// Warn above this absolute clock offset, seconds.
@@ -123,8 +127,9 @@ pub struct DoctorThresholds {
 impl Default for DoctorThresholds {
     fn default() -> Self {
         Self {
-            cert_warn_days: 30,
-            cert_fail_days: 7,
+            cert_warn_days: 45,
+            cert_fail_days: 14,
+            cert_critical_days: 3,
             quota_warn_ratio: 0.80,
             clock_warn_seconds: 2,
             clock_fail_seconds: 30,
@@ -142,6 +147,11 @@ pub struct DoctorInputs<'a, Q: QuotaSource + ?Sized> {
     /// True when this deployment is expected to serve TLS; a missing
     /// certificate is then a failure, otherwise a warning.
     pub cert_expected: bool,
+    /// True when the most recent hot-reload attempt was rejected and
+    /// the previous certificate is still serving. Never silently ok:
+    /// it downgrades a passing cert check to Warn and is named in the
+    /// detail of a Warn/Fail check.
+    pub cert_reload_error: bool,
     pub quota: &'a Q,
     pub store: StoreStatus,
     /// Local clock minus a trusted reference, seconds; `None` when no
@@ -260,7 +270,17 @@ pub fn run_doctor<Q: QuotaSource + ?Sized>(inputs: &DoctorInputs<'_, Q>) -> Doct
         Some(cert) => {
             let remaining = cert.not_after_unix - inputs.now_unix;
             let days = remaining.div_euclid(DAY_SECONDS);
-            if remaining < t.cert_fail_days * DAY_SECONDS {
+            if remaining < t.cert_critical_days * DAY_SECONDS {
+                checks.push(check(
+                    "cert",
+                    CheckStatus::Fail,
+                    format!(
+                        "certificate expires in {days} day(s); renewal is critical \
+                         (under {} day(s) left)",
+                        t.cert_critical_days
+                    ),
+                ));
+            } else if remaining < t.cert_fail_days * DAY_SECONDS {
                 checks.push(check(
                     "cert",
                     CheckStatus::Fail,
@@ -279,6 +299,17 @@ pub fn run_doctor<Q: QuotaSource + ?Sized>(inputs: &DoctorInputs<'_, Q>) -> Doct
                     format!("certificate valid for {days} more day(s)"),
                 ));
             }
+        }
+    }
+
+    if inputs.cert_reload_error {
+        if let Some(cert_check) = checks.iter_mut().find(|c| c.name == "cert") {
+            if cert_check.status == CheckStatus::Pass {
+                cert_check.status = CheckStatus::Warn;
+            }
+            cert_check
+                .detail
+                .push_str("; last certificate reload failed, previous certificate still serving");
         }
     }
 
@@ -415,6 +446,7 @@ mod tests {
                 not_after_unix: NOW + 60 * DAY_SECONDS,
             }),
             cert_expected: true,
+            cert_reload_error: false,
             quota,
             store: StoreStatus::Ok,
             clock_offset_seconds: Some(0),
@@ -446,10 +478,12 @@ mod tests {
         let quota: [QuotaUsage; 0] = [];
         for (days, expected) in [
             (60, CheckStatus::Pass),
-            (30, CheckStatus::Pass),
-            (29, CheckStatus::Warn),
-            (7, CheckStatus::Warn),
-            (6, CheckStatus::Fail),
+            (45, CheckStatus::Pass),
+            (44, CheckStatus::Warn),
+            (14, CheckStatus::Warn),
+            (13, CheckStatus::Fail),
+            (3, CheckStatus::Fail),
+            (2, CheckStatus::Fail),
             (0, CheckStatus::Fail),
             (-1, CheckStatus::Fail),
         ] {
@@ -476,6 +510,30 @@ mod tests {
             not_after_unix: NOW + 60 * DAY_SECONDS,
         });
         assert_eq!(status(&run_doctor(&input), "cert"), CheckStatus::Fail);
+    }
+
+    #[test]
+    fn cert_critical_tier_and_reload_error_are_named() {
+        let quota: [QuotaUsage; 0] = [];
+        let mut input = inputs(&quota);
+        input.cert = Some(CertWindow {
+            not_before_unix: NOW - DAY_SECONDS,
+            not_after_unix: NOW + 2 * DAY_SECONDS,
+        });
+        let report = run_doctor(&input);
+        let cert = report.check("cert").unwrap();
+        assert_eq!(cert.status, CheckStatus::Fail);
+        assert!(cert.detail.contains("critical"), "{}", cert.detail);
+        // A rejected reload downgrades an otherwise passing cert.
+        input.cert = Some(CertWindow {
+            not_before_unix: NOW - DAY_SECONDS,
+            not_after_unix: NOW + 90 * DAY_SECONDS,
+        });
+        input.cert_reload_error = true;
+        let report = run_doctor(&input);
+        let cert = report.check("cert").unwrap();
+        assert_eq!(cert.status, CheckStatus::Warn);
+        assert!(cert.detail.contains("reload failed"), "{}", cert.detail);
     }
 
     #[test]

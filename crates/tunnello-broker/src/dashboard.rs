@@ -3473,7 +3473,9 @@ fn doctor_detail_vn(check: &tunnello_obs::DoctorCheck) -> String {
             None => "Chứng chỉ còn hạn.".into(),
         },
         ("cert", Warn) => {
-            if check.detail.contains("not configured") {
+            if check.detail.contains("reload failed") {
+                "Lần nạp lại chứng chỉ gần nhất bị từ chối; chứng chỉ cũ vẫn đang phục vụ, hãy kiểm tra cặp file cert/key.".into()
+            } else if check.detail.contains("not configured") {
                 "Broker chưa cấu hình TLS.".into()
             } else {
                 match first_number(&check.detail) {
@@ -3482,7 +3484,12 @@ fn doctor_detail_vn(check: &tunnello_obs::DoctorCheck) -> String {
                 }
             }
         }
-        ("cert", Fail) => "Chứng chỉ hết hạn, chưa hiệu lực hoặc thiếu khi cần TLS.".into(),
+        ("cert", Fail) => match first_number(&check.detail) {
+            Some(days) if check.detail.contains("expires in") => {
+                format!("Chứng chỉ còn {days} ngày; gia hạn ngay trước khi hết hạn.")
+            }
+            _ => "Chứng chỉ hết hạn, chưa hiệu lực hoặc thiếu khi cần TLS.".into(),
+        },
         ("quota", Pass) => "Mọi tài khoản còn dưới ngưỡng cảnh báo hạn mức.".into(),
         ("quota", Warn) => "Có tài khoản gần hoặc đã cạn hạn mức tháng.".into(),
         ("quota", Fail) => "Có hạn mức lưu không hợp lệ; hãy sửa cấu hình.".into(),
