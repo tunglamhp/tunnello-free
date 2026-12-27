@@ -297,8 +297,14 @@ trong sandbox mỗi lần chạy.
 Sao lưu định kỳ những thứ này (thiếu một thứ là khôi phục không trọn):
 
 - **Kho SQLite của broker** (`--db`, ví dụ `/var/lib/tunnello/store.db`):
-  token (chỉ hash), slug, quota, tài khoản, tên miền riêng, audit.
-  Nếu còn dùng kho JSON cũ (`--store`), sao lưu file JSON đó thay thế.
+  token (chỉ hash), slug, quota, tài khoản, tên miền riêng, audit,
+  và slug đã thu hồi đang đóng băng (bảng `slug_freezes` — thu hồi
+  bằng CLI ghi cả vào kho, `store backup` cũng nhập nốt file đóng
+  băng phụ `<db>.slug-freeze.json` nếu còn sót từ bản cũ, nên bản
+  sao lưu kho là đủ, không cần chép file phụ riêng).
+  Nếu còn dùng kho JSON cũ (`--store`), sao lưu file JSON đó **kèm**
+  file đóng băng phụ `<store>.slug-freeze.json` bên cạnh nó — thiếu
+  file phụ là slug đã thu hồi cấp lại được sau khôi phục.
 - **Config** `/etc/tunnello/*.env` (mode 600).
 - **State ACME** `/var/lib/tunnello-acme/` (0700) — chứa
   `acme-account.json` (0600) + `generations/` cert/key (0600),
@@ -324,7 +330,9 @@ tunnello-broker store backup --db /var/lib/tunnello/store.db --to store-2026-12-
 tunnello-broker store restore --from store-2026-12-27.db --db /var/lib/tunnello/store.db
 ```
 
-Thứ tự khôi phục: dừng broker → khôi phục kho bằng lệnh trên → đặt lại
+Thứ tự khôi phục: dừng broker → khôi phục kho bằng lệnh trên (thư mục
+đích chưa có — ví dụ cả thư mục state đã mất — sẽ được tạo mode 0700;
+thư mục đã có thì không bị đổi mode) → đặt lại
 config/ACME state/cert/file DNS token (hoặc key+secret Porkbun)/
 file khoá portal MFA/file mật khẩu+TOTP admin với đúng mode (config
 + file token + dns-token/Porkbun + khoá portal MFA + mật khẩu/TOTP
@@ -342,6 +350,12 @@ Cảnh báo thẳng:
 - Kho có **schema mới hơn** bản build hiểu sẽ bị từ chối mở/khôi phục,
   không tự hạ cấp: khôi phục bằng bản broker bằng hoặc mới hơn bản đã
   tạo bản sao lưu.
+- Diễn tập khôi phục tự động: `scripts/test-restore-drill.sh` dựng
+  state giả trong sandbox (token/quota/tên miền/audit + file bí mật
+  TEST), chạy tunnel thật, sao lưu, **xoá toàn bộ state**, khôi phục
+  rồi chạy broker lại kiểm chứng dữ liệu nguyên vẹn, token đã thu
+  hồi không sống lại (401 + slug vẫn đóng băng), file bí mật đúng
+  mode 600 — chạy định kỳ và sau mỗi lần đổi quy trình sao lưu.
 - Bản sao lưu chứa metadata nhạy cảm (slug, tài khoản, audit) cùng
   các bí mật riêng (file DNS token ACME hoặc key+secret Porkbun,
   khoá portal MFA, mật khẩu/TOTP admin, khoá

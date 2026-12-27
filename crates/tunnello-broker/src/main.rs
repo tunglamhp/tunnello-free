@@ -15,9 +15,10 @@ use tunnello_broker::{
     load_token_store, load_token_store_or_empty, now_unix_secs, parse_blocklist_file,
     restore_snapshot, save_slug_freeze_file, save_token_store, slug_freeze_path_for_store,
     start_broker, upsert_frozen_slug, utc_period, validate_fixed_slug_policy, AccountStatus,
-    BrokerConfig, DashboardConfig, HaConfig, Limits, NewToken, OidcConfig, PortalWebauthnConfig,
-    QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord, TokenStore,
-    TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_SLUG_FREEZE,
+    BrokerConfig, DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig,
+    PortalWebauthnConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig,
+    TokenRecord, TokenStore, TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS,
+    DEFAULT_SLUG_FREEZE,
 };
 
 fn usage() -> &'static str {
@@ -659,11 +660,18 @@ fn token_list(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Freeze revoked tokens' slugs in the sidecar file next to the store
+/// and return the entries frozen, so the `--db` caller can also merge
+/// them into the store's `slug_freezes` table. The table is what
+/// `store backup` carries: a freeze that lives only in the sidecar
+/// file is lost when state is deleted and only the backup is restored,
+/// and the released slug could be re-issued inside its freeze period
+/// (SEC-10; lab.12 restore drill).
 fn freeze_revoked_slug(
     store_path: &Path,
     revoked: &[TokenRecord],
     args: &Args,
-) -> Result<(), String> {
+) -> Result<Vec<FrozenSlug>, String> {
     let now = now_unix_secs();
     let freeze_secs = match args.get("slug-freeze-days") {
         Some(v) => v
@@ -675,23 +683,28 @@ fn freeze_revoked_slug(
     };
     let freeze_path = slug_freeze_path_for_store(store_path);
     let mut frozen = load_slug_freeze_file(&freeze_path).map_err(|e| e.to_string())?;
-    let mut froze_any = false;
+    let mut entries = Vec::new();
     for record in revoked {
         if let Some(slug) = &record.slug {
+            let entry = FrozenSlug {
+                slug: slug.clone(),
+                token_hash: record.token_hash.clone(),
+                frozen_until_unix: now.saturating_add(freeze_secs as i64),
+            };
             upsert_frozen_slug(
                 &mut frozen,
-                slug,
-                &record.token_hash,
-                now.saturating_add(freeze_secs as i64),
+                &entry.slug,
+                &entry.token_hash,
+                entry.frozen_until_unix,
                 now,
             );
-            froze_any = true;
+            entries.push(entry);
         }
     }
-    if froze_any {
+    if !entries.is_empty() {
         save_slug_freeze_file(&freeze_path, &frozen).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(entries)
 }
 
 fn token_revoke(args: &Args) -> Result<(), String> {
@@ -708,7 +721,16 @@ fn token_revoke(args: &Args) -> Result<(), String> {
                 .filter(|r| !r.is_revoked())
                 .ok_or_else(|| format!("no active token with id or hash {target:?}"))?;
             if let Some(db_path) = store.path() {
-                freeze_revoked_slug(db_path, &[record], args)?;
+                let entries = freeze_revoked_slug(db_path, &[record], args)?;
+                // Also persist into the DB freeze table (fail-closed,
+                // before the revoke): `store backup` must carry the
+                // freeze, or a restore onto fresh state would let the
+                // released slug be re-issued (SEC-10).
+                if !entries.is_empty() {
+                    store
+                        .merge_frozen_slugs(&entries)
+                        .map_err(|e| e.to_string())?;
+                }
             }
             store.revoke_token(&target).map_err(|e| e.to_string())?;
         }
@@ -980,6 +1002,24 @@ fn store_cmd(sub: &str, args: &Args) -> Result<(), String> {
             let to = args
                 .get("to")
                 .ok_or_else(|| "--to <file> is required".to_string())?;
+            // Heal freezes that exist only in the sidecar file (CLI
+            // revokes from before they were merged into the DB): the
+            // backup must be a complete broker state, slug freezes
+            // included, or a restore would unfreeze released slugs.
+            if let Some(db_path) = store.path() {
+                let freeze_path = slug_freeze_path_for_store(db_path);
+                let entries = load_slug_freeze_file(&freeze_path).map_err(|e| e.to_string())?;
+                if !entries.is_empty() {
+                    store
+                        .merge_frozen_slugs(&entries)
+                        .map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "tunnello-broker: imported {} slug freeze(s) from {} into the store before backup",
+                        entries.len(),
+                        freeze_path.display()
+                    );
+                }
+            }
             store
                 .backup_to(&PathBuf::from(to))
                 .map_err(|e| e.to_string())?;

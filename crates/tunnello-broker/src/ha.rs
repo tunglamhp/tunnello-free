@@ -462,7 +462,10 @@ fn row_to_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<SlugLease> {
 /// then an atomic rename, mode 600. A crash mid-restore leaves either
 /// the old target or the complete snapshot, never a half copy. Lease
 /// rows from the snapshot are dropped: they describe sessions on the
-/// old primary and must not block the promoted standby.
+/// old primary and must not block the promoted standby. A missing
+/// parent directory (the disaster case: state dir deleted, only the
+/// backup survives) is created mode 0700 after the snapshot passes
+/// validation; an existing parent is never re-moded.
 pub fn restore_snapshot(
     snapshot: &Path,
     target: &Path,
@@ -524,6 +527,17 @@ pub fn restore_snapshot(
         .map_err(store_err)?;
     drop(probe);
 
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(BrokerError::Io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
     // VACUUM INTO a temp sibling, clean stale leases, rename over.
     let tmp = tmp_sibling(target);
     let _ = std::fs::remove_file(&tmp);
@@ -541,6 +555,9 @@ pub fn restore_snapshot(
         dst.execute("DELETE FROM ha_brokers", [])
             .map_err(store_err)?;
     }
+    // Tighten before the rename so the restored store is never
+    // visible at the target path with a looser mode.
+    chmod_600(&tmp);
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(PathBuf::from(format!("{}{suffix}", target.display())));
     }
@@ -777,6 +794,33 @@ mod tests {
         // Refuse overwrite without force; allow with force.
         assert!(restore_snapshot(&snap, &standby, false).is_err());
         assert!(restore_snapshot(&snap, &standby, true).is_ok());
+
+        // Disaster case: state dir deleted, only the backup survives.
+        // Restore recreates the missing parent (0700) instead of
+        // failing inside sqlite with a cryptic open error.
+        let nested = dir.join("gone").join("state").join("store.db");
+        let report = restore_snapshot(&snap, &nested, false).unwrap();
+        assert_eq!(report.token_count, 1);
+        assert_eq!(
+            TokenStore::open(&nested)
+                .unwrap()
+                .list_tokens(false)
+                .unwrap()
+                .len(),
+            1
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = std::fs::metadata(nested.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700, "recreated state dir mode");
+            let db_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(db_mode, 0o600, "restored store mode");
+        }
 
         // Corrupt snapshot refused, target untouched.
         let corrupt = dir.join("corrupt.db");
