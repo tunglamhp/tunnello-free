@@ -19,7 +19,7 @@ verify trước khi giải nén, sai là không ghi gì. Tải lại tarball +
 coi như file hỏng hoặc bị sửa.
 
 **`--require-signature` từ chối cài.** Đúng hiện trạng: gói chưa ký
-số (`signed=0`), khoá ký offline chưa tồn tại. Cờ này tồn tại để bạn
+số (`signed=0 signed2=0`), khoá ký offline chưa tồn tại. Cờ này tồn tại để bạn
 thấy rõ khoảng trống đó, không phải lỗi. Chỉ cài bản lab trong môi
 trường lab của bạn.
 
@@ -121,3 +121,11 @@ do người vận hành đặt. Chưa có gói hosted để bán, chưa thu ti�
 **Dữ liệu của tôi có bị xem không?** Broker chấm dứt TLS: lưu lượng
 ở dạng rõ tại broker, trên hạ tầng nhà cung cấp VPS. Đọc
 [security-plain.md](security-plain.md) — phần này không né.
+
+**Mua bản hosted được chưa?** Chưa: nhãn hiệu còn BLOCK (tiền lệ
+trùng tên Tunnello/Tunnelo, chưa luật sư clearance) nên hosted sale
+NO-GO, chưa thu tiền. Hiện chỉ tự host lõi MIT trên VPS của bạn.
+
+**Khôi phục từ bản sao lưu thế nào?** Dừng broker, `store restore`
+kho SQLite, đặt lại config/state ACME đúng mode, khởi động, chạy
+doctor. RPO bằng tuổi bản sao lưu; chi tiết ở [install.md](install.md).

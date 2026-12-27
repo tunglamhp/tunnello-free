@@ -33,12 +33,18 @@ bình thường sau khi chuyển.
 
 ### Migration schema
 
-Schema đánh phiên bản bằng `PRAGMA user_version` (hiện tại v4; v3 thêm tên miền riêng, v4 thêm tài khoản hosted + báo cáo lạm dụng — xem [abuse.md](abuse.md)):
+Schema đánh phiên bản bằng `PRAGMA user_version`, **hiện tại v9**
+(lab.9/lab.10 không migration; từng bước đối chiếu
+[claim-register.md](claim-register.md)):
 
 - v1: bảng `tokens` (id, hash, slug, scope, limits, expiry).
 - v2: thêm `tenant`, `max_sessions`, `revoked_at`, bảng
   `usage_monthly`, `audit_log`, `slug_freezes`, unique index cho slug
   đang active.
+- v3: tên miền riêng; v4: tài khoản hosted + báo cáo lạm dụng
+  ([abuse.md](abuse.md)); v5: RBAC dashboard ([rbac.md](rbac.md));
+  v6: cổng khách tự phục vụ; v7: DNSSEC; v8: MFA/xác minh email
+  cổng khách; v9: passkey/WebAuthn cổng khách ([portal.md](portal.md)).
 
 Trước khi migrate một DB đã có dữ liệu, broker ghi bản sao lưu nhất
 quán cạnh DB (`<db>.bak-v<phiên-bản-cũ>-<unix>`, mode 600). Mỗi bước

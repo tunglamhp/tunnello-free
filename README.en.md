@@ -18,9 +18,9 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.9`, not an official release.**
-> Internal verification: 504 workspace tests passed three consecutive
-> independent-QC full runs (lab.8; lab.9 changes no Rust code), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
+> **Status: lab/preview `v0.1.0-lab.10`, not an official release.**
+> Internal verification: 504 workspace tests passed independent QC
+> in lab.10 (504/0/0, 42 suites; deterministic self-test 36/36), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
 > quick parser/auth pentest in the lab round, packaging 14/14. SBOM
 > shipped with the lab build: 330 registry packages, 337 entries in
 > Cargo.lock, real licences for all 337 entries (no more
@@ -102,12 +102,15 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.9 package itself is still unsigned
+  rejected; the lab.10 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
   extraction, doctor, one-command uninstall/rollback (staging
-  sandbox; real VPS/Internet unproven) — [docs/install.md](docs/install.md).
+  sandbox; real VPS/Internet unproven); backup/restore of the store,
+  config and ACME state (encrypt backups, keep them offline) —
+  [docs/install.md](docs/install.md), [docs/ha.md](docs/ha.md)
+  (Vietnamese).
 
 ## Measured numbers (with conditions — not Internet numbers)
 
@@ -115,9 +118,8 @@ Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
 load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
 3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
 streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab binaries: broker 5,584,344 B in lab.9 (6 MiB budget; lab.8 was also 5,584,344 B,
-lab.7 was 5,584,472 B, lab.6 was 4,676,568 B, passkey/webauthn-rs adds ~908 KB), client
-2,228,528 B (3 MiB budget), acme 2,863,752 B. Building needs
+median. Stripped lab.10 binaries: broker 5,262,200 B (6 MiB budget), client
+2,217,432 B (3 MiB budget), acme 2,864,136 B. Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate
@@ -125,9 +127,7 @@ start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate
 8-concurrent-login peak from 162,552 KiB to ~46.7 MiB VmHWM; the
 three-tier RAM budget is settled (idle ≤16 MiB, peak ≤64 MiB at
 ≤50 sessions — **do not set a hard 16 MiB memory limit**) —
-[docs/resource-budget.md](docs/resource-budget.md). ARM64 musl
-stripped (lab.4): broker 4,107,264 B, client 2,035,272 B (within
-budget; qemu emulation, no real ARM64 machine yet).
+[docs/resource-budget.md](docs/resource-budget.md).
 
 ## Security, plainly
 
@@ -152,4 +152,9 @@ Logos live in [`assets/logo/`](assets/logo/) (dark on dark, light
 on light, mono variants, SVG favicon; at 16px use dark/favicon
 only; lockup text is an un-outlined system font). MIT core
 ([LICENSE](LICENSE)); commercial features, if any, live outside
-the MIT core.
+the MIT core. Dependencies: 5 MPL-2.0 crates (the webauthn-rs family
+and crypto-glue), r-efi taken under the MIT/Apache-2.0 branch of its
+OR expression, and an SBOM shipped with the lab build — practical
+distribution obligations in [docs/licences.en.md](docs/licences.en.md)
+(not a legal conclusion; lawyer review BLOCKED before any
+commercial/hosted step).

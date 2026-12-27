@@ -4,8 +4,8 @@
 [Security, plainly](security-plain.en.md)
 
 > **Read this first, 30 seconds:** Tunnello is currently a
-> **lab/preview build, `v0.1.0-lab.9` — not officially released, and
-> packages are unsigned (`signed=0`)**. ACME certificates have only
+> **lab/preview build, `v0.1.0-lab.10` — not officially released, and
+> packages are unsigned (`signed=0 signed2=0`)**. ACME certificates have only
 > been issued through a local Pebble lab (not publicly trusted); no
 > real certificate has been issued and WSS over the real Internet has
 > not been verified. Install it only in your own lab; do not put
@@ -56,11 +56,11 @@ Download the installer + checksums from the lab release and **verify
 the checksum before running anything** — no blind `curl | bash`:
 
 ```bash
-# From https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.9
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.9/install.sh
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.9/SHA256SUMS
+# From https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.10
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.10/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.10/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh must be OK
-bash install.sh --version 0.1.0-lab.9 --repo tunglamhp/tunnello-free
+bash install.sh --version 0.1.0-lab.10 --repo tunglamhp/tunnello-free
 ```
 
 The installer verifies the tarball's SHA-256 **before extracting**; a
@@ -125,12 +125,27 @@ bash uninstall.sh --rollback   # back to the previous version, deletes nothing
 sudo bash uninstall.sh         # remove binaries/units, KEEP config + data
 ```
 
-Upgrade/rollback/purge details: [install.md](install.md).
+Upgrade/rollback/purge details: [install.md](install.md) (Vietnamese).
+
+## 6. Back up / restore
+
+Back up the SQLite store, the `/etc/tunnello/*.env` config, the ACME
+state (`/var/lib/tunnello-acme/`: `acme-account.json` +
+`generations/` cert/key — it does not hold the DNS token), the
+separate DNS token file `/etc/tunnello-acme/dns-token` (0600), the
+portal MFA key file (`--portal-mfa-key-file`, mode 600 — losing it
+locks MFA-enabled customers out) and each client token file; encrypt
+the backup and keep it offline. Restore with `store restore`, then
+run doctor. Order and RPO/`--force`/schema warnings:
+[install.md](install.md); two-machine snapshot/promote:
+[ha.md](ha.md) (both Vietnamese).
 
 ## Not done yet (do not expect these)
 
 Not yet available: real ACME certificates, signed packages, a
 dashboard with real TLS,
 a self-service sign-up portal, custom domains with SNI TLS, HA across
-two real machines, SSO against a real IdP. The full list with
-evidence: [claim-register.md](claim-register.md).
+two real machines, SSO against a real IdP. The trademark is still
+BLOCKED (same-name prior art, no lawyer clearance yet), so there is
+no hosted sale (hosted sale NO-GO) and no money is charged. The full
+list with evidence: [claim-register.md](claim-register.md).

@@ -56,7 +56,7 @@ mã hoá (ví dụ HTTPS/SSH bên trong tunnel TCP), và coi broker như một
 
 ## Những gì chưa có — đừng tự suy diễn là có
 
-- **Gói cài chưa ký số** (`signed=0`): checksum chứng minh file
+- **Gói cài chưa ký số** (`signed=0 signed2=0`): checksum chứng minh file
   không hỏng sau khi `SHA256SUMS` được tạo, không chứng minh nguồn
   phát hành. Khoá ký offline chưa tồn tại.
 - **Chứng chỉ ACME thật chưa cấp**; tên miền riêng chưa có TLS theo
@@ -76,7 +76,13 @@ mã hoá (ví dụ HTTPS/SSH bên trong tunnel TCP), và coi broker như một
 2. Giữ file token quyền 600, không dán token vào chat/repo/ticket;
    nghi lộ thì thu hồi ngay (có hiệu lực với phiên đang chạy).
 3. Vá VPS, giữ chứng chỉ còn hạn, chạy doctor định kỳ, sao lưu kho
-   token (chỉ chứa hash) và config.
+   token (chỉ chứa hash), config, state ACME (`acme-account.json` +
+   `generations/` cert/key — không chứa DNS token), file DNS token
+   riêng `/etc/tunnello-acme/dns-token` (0600) và file khoá portal
+   MFA (`--portal-mfa-key-file`, mode 600 — mất khoá là khách đã bật
+   MFA không đăng nhập được). Bản sao lưu vẫn chứa metadata nhạy cảm
+   (slug, tài khoản, audit) cùng các bí mật đó: mã hoá bản sao lưu,
+   giữ offline, mode 600 — xem [install.md](install.md).
 4. Chỉ expose đúng dịch vụ cần thiết; `--allow-private-target` là
    quyết định mở một dịch vụ mạng nội bộ ra Internet — cân nhắc như
    mở cổng router.

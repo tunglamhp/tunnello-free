@@ -20,7 +20,7 @@ if a download does not match the published checksum, treat it as
 corrupted or tampered.
 
 **`--require-signature` refuses to install.** That is the current
-truth: packages are unsigned (`signed=0`) and the offline signing
+truth: packages are unsigned (`signed=0 signed2=0`) and the offline signing
 key does not exist yet. The flag exists so you see that gap clearly;
 it is not a bug. Install the lab build only in your own lab.
 
@@ -135,3 +135,13 @@ no money is being charged.
 plaintext at the broker, on the VPS provider's infrastructure. Read
 [security-plain.en.md](security-plain.en.md) — that part does not
 dodge.
+
+**Can I buy a hosted plan yet?** No: the trademark is still BLOCKED
+(same-name Tunnello/Tunnelo prior art, no lawyer clearance yet), so
+hosted sale is NO-GO and no money is charged. For now, self-host the
+MIT core on your own VPS.
+
+**How do I restore from a backup?** Stop the broker, `store restore`
+the SQLite store, put config/ACME state back with the right modes,
+start, run doctor. RPO equals the backup's age; details in
+[install.md](install.md) (Vietnamese).
