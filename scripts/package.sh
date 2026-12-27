@@ -169,7 +169,13 @@ if [ "$SKIP_BUILD" = "0" ]; then
   if ! flock -w "$BUILD_LOCK_WAIT" 9; then
     die "could not acquire build lock /tmp/tunnello-build.lock within ${BUILD_LOCK_WAIT}s (another build is running, or the caller wrapped package.sh in the same flock — do not); not building"
   fi
+  # Lab.13 lane B: remap build-machine paths out of panic
+  # locations (no $HOME/username or workspace path in shipped
+  # binaries; also -4,096/-4,096/-8,192 B stripped
+  # broker/client/acme measured). Existing RUSTFLAGS are kept.
+  REMAP_FLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/registry --remap-path-prefix=$HOME/.rustup=/rustup --remap-path-prefix=$ROOT=/build"
   timeout 1800 nice -n 10 env CARGO_BUILD_JOBS=2 \
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$REMAP_FLAGS" \
     cargo build --release "${PACKAGES[@]}" \
     || die "cargo build --release failed"
   flock -u 9

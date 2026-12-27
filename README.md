@@ -25,9 +25,9 @@ router, không cần IP tĩnh phía client.
 > state → restore → broker chạy lại; token thu hồi vẫn bị từ chối,
 > slug đóng băng vẫn giữ), ma trận TLS SNI 10 ca trên broker thật
 > loopback bằng CA test (chứng chỉ thật/ACME production vẫn BLOCK), pentest staging độc lập 85 kiểm tra (Wave 6) + pentest cổng khách/DNSSEC lab.5 + pentest email/MFA lab.6 + pentest passkey lab.7 + pentest ký đôi/thu hồi passkey lab.8 + pentest nhanh
-> parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 330
-> package registry, Cargo.lock 337 mục, licence thật cho cả 337
-> mục (không còn NOASSERTION). Quét OSV 330 package registry ngày
+> parser/auth đợt lab, đóng gói 14/14. SBOM kèm bản lab: 326
+> package registry, Cargo.lock 333 mục, licence thật cho cả 333
+> mục (không còn NOASSERTION). Quét OSV 326 package registry ngày
 > 2026-12-27 (`scripts/osv-scan.py`): 1 advisory thông tin
 > RUSTSEC-2026-0543 (chrono 0.4.46 hết bảo trì, vào lock qua
 > phụ thuộc tuỳ chọn của serde_with, tính năng chrono tắt nên
@@ -112,11 +112,14 @@ Loopback cùng máy, WebSocket không TLS, đóng cổng Wave 6 load1
 ~2,9–4,7: độ trễ thêm p95 trung vị 0,143 ms; throughput 3.024,7
 Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream); 1.000 stream theo
 đợt không rò fd; reconnect sau restart trung vị 0,58s. Binary
-stripped lab.12 tích hợp: broker
-5.258.064 B (trần 6 MiB; lab.11 5.262.200 B, ròng −4.136 B: trim
-SQLite/sha2 −61.224 B, listener HTTPS SNI + vá khôi phục +57.088 B),
-client 2.217.432 B
-(trần 3 MiB, không đổi), acme 2.864.136 B (không đổi). Build cần Rust ≥ 1.89.
+stripped lab.13 lane B (branch `lab13-b`, chưa merge; đóng gói bằng
+`scripts/package.sh`): broker
+5.210.960 B (trần 6 MiB; lab.12 tích hợp 5.258.064 B, −47.104 B:
+bỏ bề mặt SQLite không dùng + `SECURE_DELETE`/tắt mmap, hợp nhất argon2 0.6/sha2 0.11 với bản crypto-glue đã có
+(Cargo.lock 337 → 333), remap đường dẫn máy build khỏi binary),
+client 2.213.336 B (trần 3 MiB, −4.096 B remap), acme 2.855.944 B
+(−8.192 B remap). Build cargo trực tiếp không remap lớn hơn
+4.096/4.096/8.192 B tương ứng. Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng

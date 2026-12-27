@@ -30,6 +30,8 @@
 //! Privacy note: the broker terminates TLS, so the broker can see tunnel
 //! traffic in clear at the tunnel layer. This is not end-to-end encryption.
 
+#![forbid(unsafe_code)]
+
 pub mod connect;
 pub mod doctor;
 

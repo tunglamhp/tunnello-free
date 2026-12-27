@@ -27,9 +27,9 @@ is configured). No inbound router ports, no static IP client-side.
 > the real broker over loopback with a test CA (real certificates /
 > production ACME still BLOCKED), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
 > quick parser/auth pentest in the lab round, packaging 14/14. SBOM
-> shipped with the lab build: 330 registry packages, 337 entries in
-> Cargo.lock, real licences for all 337 entries (no more
-> NOASSERTION). OSV scan of 330 registry packages on 2026-12-27
+> shipped with the lab build: 326 registry packages, 333 entries in
+> Cargo.lock, real licences for all 333 entries (no more
+> NOASSERTION). OSV scan of 326 registry packages on 2026-12-27
 > (`scripts/osv-scan.py`): 1 informational advisory
 > RUSTSEC-2026-0543 (chrono 0.4.46 unmaintained, in the lock via
 > serde_with's optional dependency with the chrono feature off, so
@@ -124,11 +124,15 @@ Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
 load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
 3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
 streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab.12 integrated binaries: broker
-5,258,064 B (6 MiB budget; lab.11 5,262,200 B, net -4,136 B: the
-SQLite/sha2 trim saved 61,224 B, the HTTPS SNI listener + restore
-fixes added 57,088 B), client 2,217,432 B (3 MiB budget, unchanged), acme
-2,864,136 B (unchanged). Building needs
+median. Stripped lab.13 lane B binaries (branch `lab13-b`, not
+merged; packaged with `scripts/package.sh`): broker
+5,210,960 B (6 MiB budget; lab.12 integrated 5,258,064 B, -47,104 B:
+unused SQLite surface omitted + `SECURE_DELETE`/mmap disabled, argon2 0.6/sha2 0.11 unified with the copies
+crypto-glue already brings in (Cargo.lock 337 -> 333), build-machine
+paths remapped out of the binaries), client 2,213,336 B (3 MiB
+budget, -4,096 B remap), acme 2,855,944 B (-8,192 B remap). A direct
+cargo build without the remap is 4,096/4,096/8,192 B larger
+respectively. Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

@@ -272,6 +272,9 @@ run_nice() {
 
 # --- release build ------------------------------------------------------------
 log "building release: tunnello-broker tunnello-client tunnello-acme ($TARGET)"
+# Lab.13 lane B: same build-path remap as scripts/package.sh.
+REMAP_FLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/registry --remap-path-prefix=$HOME/.rustup=/rustup --remap-path-prefix=$ROOT=/build"
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$REMAP_FLAGS"
 TIMEOUT_SECS=1800 run_nice cargo build --locked --release --target "$TARGET" \
   -p tunnello-broker -p tunnello-client -p tunnello-acme
 REL_DIR="$TARGET_DIR/$TARGET/release"

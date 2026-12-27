@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
