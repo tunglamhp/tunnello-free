@@ -98,6 +98,7 @@ FORBIDDEN = [
     (r"sẵn sàng (cho )?production", "sẵn sàng production"),
     (r"\bunlimited\b", "unlimited"),
     (r"không giới hạn", "không giới hạn (unlimited)"),
+    (r"băng thông vô hạn", "băng thông vô hạn (unlimited bandwidth)"),
     (r"\bno logs?\b|\bzero logs?\b", "no/zero logs"),
     (r"không (lưu|ghi) log", "không lưu/ghi log"),
     (r"officially released", "officially released"),
@@ -1024,6 +1025,11 @@ def self_test():
         run_case(name,
                  lambda r, v=vi, e=en: _fixture(r, v, e),
                  "forbidden claim")
+    run_case("băng-thông-vô-hạn claim caught (lab.11)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "\nBăng thông vô hạn cho mọi gói.\n",
+                 GOOD_EN),
+             "forbidden claim")
     # Honest shapes the lab.11 tightening must keep passing,
     # including the lab.10 false positive ("Signed packages are
     # not yet available" was caught by the lab.10 rule).
@@ -1076,6 +1082,12 @@ def self_test():
                    "download.\n"),
         ("postposed chưa-có-trên-thị-trường passes (lab.11)",
          GOOD_VI + "\nGói đã ký số chưa có trên thị trường.\n",
+         GOOD_EN),
+        ("colon-governed cấm băng-thông-vô-hạn passes (lab.11)",
+         GOOD_VI + "\nCấm dùng: tuyên bố băng thông vô hạn, miễn "
+                   "phí vĩnh viễn.\n", GOOD_EN),
+        ("không-tuyên-bố băng-thông-vô-hạn passes (lab.11)",
+         GOOD_VI + "\nKhông tuyên bố băng thông vô hạn.\n",
          GOOD_EN),
     ):
         run_case(name,
