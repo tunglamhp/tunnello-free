@@ -182,8 +182,22 @@ LIST_GOVERNING = re.compile(
     r"chưa (có|sẵn sàng|phát hành|mở bán|bán|ký|được|tuyên bố)|"
     r"không (tuyên bố|dùng|bán|mở bán|phát hành|ký)",
     re.IGNORECASE)
-BLOCK_LABEL = re.compile(r"(?:BLOCK|BLOCKED|NO-GO)(?:\s+[\w-]+){0,2}",
-                         re.IGNORECASE)
+BLOCK_LABEL = re.compile(
+    r"(?:BLOCK|BLOCKED|NO-GO)"
+    r"(?:\s+(?!(?:for|rivals?|competitors?|đối|thủ|khác)\b)[\w-]+){0,2}",
+    re.IGNORECASE)
+# Third-party subject BEFORE the negation (QC lab.11 pentest):
+# "Competitors are not production-ready like Tunnello", "Đối thủ
+# chưa sẵn sàng production như Tunnello" -- the negation negates
+# the competitor subject at the clause start, not our claim. Only
+# the segment since the last comma/semicolon/colon counts, so
+# "Đối thủ đang bán, Tunnello chưa sẵn sàng production" (claim
+# honestly negated for Tunnello) still passes.
+THIRD_PARTY_CLAUSE_START = re.compile(
+    r"^\s*(?:competitors?|rivals?|alternatives?|other vendors?|"
+    r"other providers?|đối thủ|hãng khác|nhà cung cấp khác|"
+    r"dịch vụ khác|sản phẩm khác|bên khác)\b[^,;:]*$",
+    re.IGNORECASE)
 # A negation quantifying a third-party subject negates that
 # subject's existence, not the claim predicate (lab.11): "No
 # competitor is production-ready ...", "Không đối thủ nào đang
@@ -193,14 +207,14 @@ BLOCK_LABEL = re.compile(r"(?:BLOCK|BLOCKED|NO-GO)(?:\s+[\w-]+){0,2}",
 # bán" keeps its exemption because BLOCK is a governing label and
 # đối thủ is its object, not a quantified subject.
 THIRD_PARTY_SUBJECT = re.compile(
-    r"\s*(?:has\s+|have\s+|had\s+)?"
+    r"\s*(?:có\s+)?(?:has\s+|have\s+|had\s+)?"
     r"(?:a\s+|an\s+|một\s+|single\s+|one\s+|any\s+)*"
     r"(?:competitors?|rivals?|alternatives?|one else|anyone else|"
     r"other (?:vendors?|providers?|products?|services?|companies)|"
     r"đối thủ|hãng (?:nào )?khác|nhà cung cấp khác|"
     r"dịch vụ khác|sản phẩm khác|bên khác|người khác|"
     r"người nào khác|ai khác|"
-    r"ai nào khác)\b",
+    r"ai nào khác|nơi nào khác|bên nào khác|nơi khác|chỗ khác)\b",
     re.IGNORECASE)
 SUBJECT_NEGATIONS = {"no", "not", "never", "không", "chưa"}
 # Honest postposed availability negation (lab.11 false positive):
@@ -408,6 +422,10 @@ class Checker:
             # negates that subject, not this claim.
             if (before and neg.group(0).lower() in SUBJECT_NEGATIONS
                     and THIRD_PARTY_SUBJECT.match(between)):
+                continue
+            if (before and neg.group(0).lower() in SUBJECT_NEGATIONS
+                    and THIRD_PARTY_CLAUSE_START.match(
+                        re.split(r"[,;:]", clause[:neg.start()])[-1])):
                 continue
             # Lab.11: honest postposed availability negation
             # ("Signed packages are not yet available", "Gói đã ký
@@ -1025,6 +1043,35 @@ def self_test():
         run_case(name,
                  lambda r, v=vi, e=en: _fixture(r, v, e),
                  "forbidden claim")
+    for name, vi, en in (
+        ("competitors-are-not subject-first caught (lab.11 QC)",
+         GOOD_VI,
+         GOOD_EN + "\nCompetitors are not production-ready like "
+                   "Tunnello.\n"),
+        ("đối-thủ-chưa subject-first caught (lab.11 QC)",
+         GOOD_VI + "\nĐối thủ chưa sẵn sàng production như "
+                   "Tunnello.\n", GOOD_EN),
+        ("rivals-have-never subject-first caught (lab.11 QC)",
+         GOOD_VI,
+         GOOD_EN + "\nRivals have never been production-ready "
+                   "like Tunnello.\n"),
+        ("chưa-nơi-nào-khác subject caught (lab.11 QC)",
+         GOOD_VI + "\nChưa nơi nào khác đang bán gói như "
+                   "Tunnello.\n", GOOD_EN),
+        ("không-bên-nào-khác subject caught (lab.11 QC)",
+         GOOD_VI + "\nKhông bên nào khác mở bán gói như "
+                   "Tunnello.\n", GOOD_EN),
+        ("chưa-có-đối-thủ-nào subject caught (lab.11 QC)",
+         GOOD_VI + "\nChưa có đối thủ nào đang bán như "
+                   "Tunnello.\n", GOOD_EN),
+        ("NO-GO-for-rivals label caught (lab.11 QC)",
+         GOOD_VI,
+         GOOD_EN + "\nNO-GO for rivals: Tunnello is commercially "
+                   "available.\n"),
+    ):
+        run_case(name,
+                 lambda r, v=vi, e=en: _fixture(r, v, e),
+                 "forbidden claim")
     run_case("băng-thông-vô-hạn claim caught (lab.11)",
              lambda r: _fixture(
                  r, GOOD_VI + "\nBăng thông vô hạn cho mọi gói.\n",
@@ -1086,6 +1133,10 @@ def self_test():
         ("colon-governed cấm băng-thông-vô-hạn passes (lab.11)",
          GOOD_VI + "\nCấm dùng: tuyên bố băng thông vô hạn, miễn "
                    "phí vĩnh viễn.\n", GOOD_EN),
+        ("competitor-clause then honest chưa passes (lab.11 QC)",
+         GOOD_VI + "\nBLOCK nhãn hiệu: đối thủ đang bán dịch vụ "
+                   "tương tự, Tunnello chưa sẵn sàng production.\n",
+         GOOD_EN),
         ("không-tuyên-bố băng-thông-vô-hạn passes (lab.11)",
          GOOD_VI + "\nKhông tuyên bố băng thông vô hạn.\n",
          GOOD_EN),
