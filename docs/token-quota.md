@@ -43,8 +43,8 @@ Schema đánh phiên bản bằng `PRAGMA user_version`, **hiện tại v9**
   đang active.
 - v3: tên miền riêng; v4: tài khoản hosted + báo cáo lạm dụng
   ([abuse.md](abuse.md)); v5: RBAC dashboard ([rbac.md](rbac.md));
-  v6: cổng khách tự phục vụ; v7–v8: MFA/xác minh email cổng khách;
-  v9: passkey/WebAuthn cổng khách ([portal.md](portal.md)).
+  v6: cổng khách tự phục vụ; v7: DNSSEC; v8: MFA/xác minh email
+  cổng khách; v9: passkey/WebAuthn cổng khách ([portal.md](portal.md)).
 
 Trước khi migrate một DB đã có dữ liệu, broker ghi bản sao lưu nhất
 quán cạnh DB (`<db>.bak-v<phiên-bản-cũ>-<unix>`, mode 600). Mỗi bước

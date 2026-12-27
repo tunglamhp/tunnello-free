@@ -300,8 +300,14 @@ Sao lưu định kỳ những thứ này (thiếu một thứ là khôi phục k
   token (chỉ hash), slug, quota, tài khoản, tên miền riêng, audit.
   Nếu còn dùng kho JSON cũ (`--store`), sao lưu file JSON đó thay thế.
 - **Config** `/etc/tunnello/*.env` (mode 600).
-- **State ACME** `/var/lib/tunnello-acme/` — chứa DNS token, nhạy cảm
-  nhất trong các mục này; và cert đã export ở `/var/lib/tunnello-certs/`.
+- **State ACME** `/var/lib/tunnello-acme/` (0700) — chứa
+  `acme-account.json` (0600) + `generations/` cert/key (0600),
+  **không chứa DNS token**; và cert đã export ở
+  `/var/lib/tunnello-certs/`.
+- **File DNS token ACME** `/etc/tunnello-acme/dns-token` (0600) —
+  file riêng ngoài state, nhạy cảm nhất trong các mục này.
+- **File khoá portal MFA** (`--portal-mfa-key-file`, mode 600) nếu
+  bật cổng khách — mất khoá là khách đã bật MFA không đăng nhập được.
 - **File token phía client** (mode 600) trên từng máy client.
 
 ```bash
@@ -313,7 +319,8 @@ tunnello-broker store restore --from store-2026-12-27.db --db /var/lib/tunnello/
 ```
 
 Thứ tự khôi phục: dừng broker → khôi phục kho bằng lệnh trên → đặt lại
-config/ACME state/cert với đúng mode (config + file token 600, state
+config/ACME state/cert/file DNS token/file khoá portal MFA với đúng
+mode (config + file token + dns-token + khoá portal MFA 600, state
 ACME 0700) → khởi động broker → chạy doctor (mục trên) và kiểm một
 tunnel thật. Chi tiết hai máy/snapshot + promote: [ha.md](ha.md).
 
@@ -327,8 +334,10 @@ Cảnh báo thẳng:
 - Kho có **schema mới hơn** bản build hiểu sẽ bị từ chối mở/khôi phục,
   không tự hạ cấp: khôi phục bằng bản broker bằng hoặc mới hơn bản đã
   tạo bản sao lưu.
-- Bản sao lưu chứa metadata nhạy cảm (slug, tài khoản, audit) và state
-  ACME chứa DNS token: **mã hoá bản sao lưu và giữ offline**, mode 600,
+- Bản sao lưu chứa metadata nhạy cảm (slug, tài khoản, audit) cùng
+  các bí mật riêng (file DNS token ACME, khoá portal MFA, khoá
+  account/cert trong state ACME): **mã hoá bản sao lưu và giữ
+  offline**, mode 600,
   không để cạnh máy đang chạy. Thử khôi phục định kỳ vào máy/thư mục
   lab — bản sao lưu chưa từng khôi phục thử thì chưa tính là có.
 

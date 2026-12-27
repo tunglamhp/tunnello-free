@@ -121,8 +121,13 @@ Chi tiết upgrade/rollback/purge: [install.md](install.md).
 
 ## 6. Sao lưu / khôi phục
 
-Sao lưu kho SQLite, config `/etc/tunnello/*.env`, state ACME (chứa DNS
-token) và file token client; mã hoá bản sao lưu, giữ offline. Khôi
+Sao lưu kho SQLite, config `/etc/tunnello/*.env`, state ACME
+(`/var/lib/tunnello-acme/`: `acme-account.json` + `generations/`
+cert/key, không chứa DNS token), file DNS token riêng
+`/etc/tunnello-acme/dns-token` (0600), file khoá portal MFA
+(`--portal-mfa-key-file`, mode 600 — mất khoá là khách đã bật MFA
+không đăng nhập được) và file token client; mã hoá bản sao lưu, giữ
+offline. Khôi
 phục bằng `store restore` rồi chạy doctor. Thứ tự, cảnh báo
 RPO/`--force`/schema: [install.md](install.md); hai máy/snapshot:
 [ha.md](ha.md).

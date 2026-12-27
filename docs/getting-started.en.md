@@ -130,7 +130,11 @@ Upgrade/rollback/purge details: [install.md](install.md) (Vietnamese).
 ## 6. Back up / restore
 
 Back up the SQLite store, the `/etc/tunnello/*.env` config, the ACME
-state (it holds the DNS token) and each client token file; encrypt
+state (`/var/lib/tunnello-acme/`: `acme-account.json` +
+`generations/` cert/key — it does not hold the DNS token), the
+separate DNS token file `/etc/tunnello-acme/dns-token` (0600), the
+portal MFA key file (`--portal-mfa-key-file`, mode 600 — losing it
+locks MFA-enabled customers out) and each client token file; encrypt
 the backup and keep it offline. Restore with `store restore`, then
 run doctor. Order and RPO/`--force`/schema warnings:
 [install.md](install.md); two-machine snapshot/promote:
