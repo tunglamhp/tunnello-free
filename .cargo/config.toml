@@ -1,0 +1,16 @@
+# Lab.10 lane A: trim the bundled SQLite amalgamation to what the
+# broker actually uses. libsqlite3-sys (rusqlite "bundled") compiles
+# sqlite3.c with FTS3/FTS5, RTREE, DBSTAT, SOUNDEX and
+# SQLITE_ENABLE_LOAD_EXTENSION=1 by default; the broker schema/SQL
+# uses none of them (no virtual tables, no soundex(), no extension
+# loading -- rusqlite load_extension feature is also off). Removing
+# them shrinks the stripped broker by ~315 KB and removes the SQL
+# load_extension() surface entirely. JSON, WAL, VACUUM INTO,
+# integrity_check, STAT4 and API_ARMOR are kept.
+# LIBSQLITE3_FLAGS is read by the libsqlite3-sys build script;
+# force=true so a stray environment value cannot silently change
+# the shipped SQLite. Flags are gcc/clang spelling; CI is Linux
+# (x86_64 + aarch64-musl). A future MSVC build must translate
+# -U/-D to /U /D or drop this file.
+[env]
+LIBSQLITE3_FLAGS = { value = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_SOUNDEX", force = true }

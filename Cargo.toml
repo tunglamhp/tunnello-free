@@ -24,10 +24,18 @@ tunnello-proto = { path = "crates/tunnello-proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-rand = "0.8"
+# Only OsRng + RngCore are used (tokens/salts/nonces/jitter); the
+# default std_rng/thread_rng (rand_chacha) is never used, so it is
+# not compiled in. getrandom is the OS CSPRNG behind OsRng.
+rand = { version = "0.8", default-features = false, features = ["alloc", "getrandom"] }
 sha2 = "0.10"
-base64 = "0.22"
-rusqlite = { version = "0.41", features = ["bundled"] }
+# 0.23 to match the copy serde_with/crypto-glue already bring into
+# the broker (instant-acme still pins 0.22 for tunnello-acme).
+base64 = "0.23"
+# default-features off drops the statement cache (hashlink; the
+# broker only uses prepare(), never prepare_cached()) and the
+# wasm-only sqlite-wasm-rs dep. bundled still implies modern_sqlite.
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 argon2 = "0.5"
 # Already the rustls crypto provider in this workspace; named
 # directly for OIDC JWS verification, TOTP HMAC and AES-GCM at rest
@@ -38,9 +46,16 @@ ring = "0.17"
 rustls-native-certs = "0.8"
 tunnello-obs = { path = "crates/tunnello-obs" }
 
-tokio = { version = "1", features = ["full"] }
+# Explicit features instead of "full": the workspace uses macros,
+# rt-multi-thread, net, sync, time, signal (ctrl_c) and io-util
+# (AsyncRead/WriteExt). fs/process/io-std were compiled in unused
+# (std::fs / std::process are used directly; tunnello-acme declares
+# its own tokio with process for its reload hook).
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal", "io-util"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
-futures-util = "0.3"
+# Only StreamExt/SinkExt are used; default also pulled the
+# async-await join!/select! macros (futures-macro) unused.
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "0.26"

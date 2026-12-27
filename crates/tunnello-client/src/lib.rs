@@ -42,6 +42,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -725,7 +726,14 @@ impl BackoffPolicy {
         if lived >= Self::STABLE_SESSION {
             self.attempt = 0;
         }
-        let delay = Self::delay_for_attempt(self.attempt, rand::random::<f64>());
+        // Jitter from the OS CSPRNG directly (rand's thread_rng /
+        // std_rng is not compiled in; see workspace Cargo.toml).
+        // 53 random bits -> f64 in [0, 1), same range rand::random
+        // produced for delay_for_attempt's clamp.
+        let mut buf = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        let jitter = (u64::from_le_bytes(buf) >> 11) as f64 / (1u64 << 53) as f64;
+        let delay = Self::delay_for_attempt(self.attempt, jitter);
         self.attempt = self.attempt.saturating_add(1);
         delay
     }
