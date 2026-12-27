@@ -1,9 +1,14 @@
-# Pinned spdx-tools validator dependencies (lab.9): every transitive
-# package exact-version pinned with SHA-256 hashes of ALL artifacts
-# PyPI publishes for that version, so --require-hashes works on any
-# platform/Python. Regenerate consciously when bumping spdx-tools:
-# resolve in a clean venv, freeze, then collect PyPI digests.
-# pip itself comes from the host Python ensurepip and is not pinned.
+# Pinned spdx-tools validator dependencies (lab.9, pip lab.10):
+# every transitive package exact-version pinned with SHA-256 hashes
+# of ALL artifacts PyPI publishes for that version, so
+# --require-hashes works on any platform/Python. pip is pinned
+# here too: scripts/validate-sbom.sh bootstraps from the pinned
+# pip wheel (hash cross-checked against this file by
+# check-deterministic.py) into a --without-pip venv, never from
+# the host ensurepip, and installs --only-binary=:all: so no
+# sdist build backend runs unpinned. Regenerate consciously when
+# bumping spdx-tools or pip: resolve in a clean venv, freeze, then
+# collect PyPI digests.
 beartype==0.23.1 \
     --hash=sha256:4461b4dc57e3fdd6c8a8464b22cf118002eea107c33e9fef651c69068ab3cce3 \
     --hash=sha256:8b805f246b32931c74f2b321ea0939fe5bb2ff43c12a3eff19cc4c854b832e1d
@@ -16,6 +21,9 @@ click==8.5.1 \
 license-expression==30.4.4 \
     --hash=sha256:421788fdcadb41f049d2dc934ce666626265aeccefddd25e162a26f23bcbf8a4 \
     --hash=sha256:73448f0aacd8d0808895bdc4b2c8e01a8d67646e4188f887375398c761f340fd
+pip==26.3.1 \
+    --hash=sha256:5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb \
+    --hash=sha256:ee241985dd691cdaad474d27452e5014a546fb24b174c8b6419f8b77792c6a79
 ply==3.11 \
     --hash=sha256:00c7c1aaa88358b9c765b6d3000c6eec0ba42abca5351b095321aef446081da3 \
     --hash=sha256:096f9b8350b65ebd2fd1346b12452efe5b9607f7482813ffca50c22722a807ce
