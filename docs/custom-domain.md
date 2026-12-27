@@ -248,9 +248,10 @@ broker của lượt quét tự động chỉ in số đếm.
 
 1. **Chứng chỉ thật + gia hạn tự động cho tên miền riêng vẫn BLOCK**: TLS
    theo SNI đã có từ lab.12 với file người vận hành tự cấp (mục
-   trên), nhưng ACME cho tên miền riêng vẫn là mock — chưa cấp/gia
-   hạn tự động, chưa reload nóng, chưa chứng chỉ LE staging/
-   production, chưa DNS/trình duyệt thật. Không cấu hình
+   trên; nạp nóng khi thay file + cảnh báo hết hạn 45/14/3 từ
+   lab.13), nhưng ACME cho tên miền riêng vẫn là mock — chưa cấp/gia
+   hạn tự động, chưa chứng chỉ LE staging/production, chưa
+   DNS/trình duyệt thật. Không cấu hình
    `--https-*` thì tên miền riêng vẫn chỉ chạy HTTP thường.
 2. **DNSSEC mới ở mức stub resolver**: đã có DO/CD/AD + bogus
    fail-closed khi resolver đệ quy hỗ trợ xác thực, nhưng broker

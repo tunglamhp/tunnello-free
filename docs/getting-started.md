@@ -4,7 +4,7 @@
 [Bảo mật nói thẳng](security-plain.md)
 
 > **Đọc trước, 30 giây:** Tunnello hiện là bản **lab/preview
-> `v0.1.0-lab.12`, chưa phát hành chính thức, gói chưa ký số
+> `v0.1.0-lab.13`, chưa phát hành chính thức, gói chưa ký số
 > (`signed=0 signed2=0`)**. Chứng chỉ ACME mới cấp được qua Pebble lab local
 > (không được tin công khai), chưa cấp chứng chỉ thật, chưa kiểm chứng
 > WSS qua Internet thật. Chỉ cài trong môi trường lab của chính bạn;
@@ -53,11 +53,11 @@ Tải installer + checksum từ bản lab, **kiểm checksum trước khi chạy
 bất kỳ thứ gì**, không `curl | bash` mù:
 
 ```bash
-# Từ https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.12
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.12/install.sh
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.12/SHA256SUMS
+# Từ https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.13
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.13/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.13/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh phải OK
-bash install.sh --version 0.1.0-lab.12 --repo tunglamhp/tunnello-free
+bash install.sh --version 0.1.0-lab.13 --repo tunglamhp/tunnello-free
 ```
 
 Trình cài tự verify SHA-256 của tarball **trước khi giải nén**; sai
@@ -138,8 +138,8 @@ Chứng chỉ ACME thật, ký số gói cài, dashboard có TLS thật, mở c�
 khách tự phục vụ cho khách thật (bản staging mặc định tắt đã có),
 cấp/gia hạn chứng chỉ tự động cho tên miền riêng
 (TLS theo SNI bằng file người vận hành tự cấp đã có từ lab.12;
-gia hạn là thay file + restart broker, chưa reload nóng, cert tên
-miền riêng chưa có cảnh báo hết hạn), HA hai máy thật,
+từ lab.13 thay file được nạp nóng không restart và có cảnh báo
+hết hạn 45/14/3, nhưng broker không tự cấp/gia hạn), HA hai máy thật,
 SSO với IdP thật. Nhãn hiệu còn BLOCK (tiền lệ trùng tên, chưa luật
 sư clearance) nên chưa bán hosted (hosted sale NO-GO), chưa thu tiền.
 Danh sách đầy đủ kèm bằng chứng: [claim-register.md](claim-register.md).

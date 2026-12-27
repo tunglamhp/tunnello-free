@@ -167,10 +167,12 @@ FORBIDDEN = [
     (r"completely anonymous|ẩn danh hoàn toàn|\bno tracking\b|"
      r"không theo dõi", "anonymous/no tracking"),
     (r"certified secure|security certified", "certified secure"),
-    # Feature claims that are false today (lane A cert reload /
-    # expiry warning was still in flight when this was written;
-    # remove a pattern only with the evidence that lands it).
-    (r"reload (?:cert )?nóng|hot reload", "hot reload/reload nóng"),
+    # Feature claims still false today. The lab.13 lane C
+    # hot-reload/reload-nóng ban was removed by the integrator when
+    # lane A landed with evidence (tests/cert_reload.rs: swap while
+    # running, 4 refusal cases keep the old cert, live connection
+    # survives); automatic issuance/renewal stays banned (ACME for
+    # custom domains is still mock, real ACME still BLOCKED).
     (r"(?:gia hạn|cấp(?:/gia hạn)?) tự động|"
      r"automatic (?:renewal|issuance)|"
      r"real ACME certificates? issued automatically",
@@ -1468,9 +1470,9 @@ def self_test():
          GOOD_VI, GOOD_EN + "\nTunnello is free-forever.\n"),
         ("không-gián-đoạn claim caught (lab.13)",
          GOOD_VI + "\nReload không gián đoạn đã có.\n", GOOD_EN),
-        ("hot-reload claim caught (lab.13)",
+        ("automatic-renewal claim caught (lab.13 integrator)",
          GOOD_VI, GOOD_EN + "\nAutomatic renewal with hot reload.\n"),
-        ("reload-nóng/gia-hạn-tự-động claim caught (lab.13)",
+        ("gia-hạn-tự-động claim caught (lab.13 integrator)",
          GOOD_VI + "\nGia hạn tự động, reload nóng.\n", GOOD_EN),
         ("tốt-nhất claim caught (lab.13)",
          GOOD_VI + "\nTunnel tốt nhất, số một thị trường.\n",
@@ -1526,6 +1528,11 @@ def self_test():
         ("chưa-bán-hosted passes (lab.13)",
          GOOD_VI + "\nNhãn hiệu BLOCK, chưa bán hosted.\n",
          GOOD_EN),
+        ("honest hot-reload passes (lab.13 integrator)",
+         GOOD_VI + "\nBroker nạp nóng chứng chỉ khi thay file, "
+                   "ứng viên hỏng giữ cert cũ.\n",
+         GOOD_EN + "\nHot reload of TLS certificates: a bad "
+                   "candidate keeps the old certificate serving.\n"),
     ):
         run_case(name,
                  lambda r, v=vi, e=en: _fixture(r, v, e))

@@ -2,12 +2,12 @@
 
 [Tiếng Việt](licences.md)
 
-Source: `scripts/sbom-licences.json` at the lab.12 lock (unchanged
+Source: `scripts/sbom-licences.json` at the lab.13 lock (unchanged
 since lab.10) — real licences for
-all 337/337 `Cargo.lock` entries (330 registry packages + 7
+all 333/333 `Cargo.lock` entries (326 registry packages + 7
 workspace crates), from the licence field declared in each crate
 manifest via `cargo metadata`; the official SBOM validators PASS.
-The SBOM shipped with the lab build (CycloneDX 337 components +
+The SBOM shipped with the lab build (CycloneDX 333 components +
 SPDX 338 packages) is the distribution reference.
 
 This page is practical operating information, **not a legal
@@ -58,16 +58,16 @@ how the choice is recorded). Also verify whether r-efi actually
 lands in the shipped Linux binaries or only sits in the lock for
 other targets — no claim either way until measured per binary.
 
-## The rest of the licence landscape (337 entries)
+## The rest of the licence landscape (333 entries)
 
-MIT OR Apache-2.0: 172 (+50 in reverse order, +11 legacy slash
+MIT OR Apache-2.0: 168 (+50 in reverse order, +11 legacy slash
 syntax, +1 "Apache-2.0 / MIT"); MIT: 43 (including the 7 workspace
 crates); Unicode-3.0: 18 (+1 AND combination); Unlicense OR MIT: 11;
 Apache-2.0: 6; MPL-2.0: 5; CDLA-Permissive-2.0: 3; Apache-2.0 WITH
 LLVM-exception OR Apache-2.0 OR MIT: 3; Apache-2.0 OR ISC OR MIT: 3;
 r-efi (OR including LGPL): 2; ISC: 2; BSD-2-Clause OR Apache-2.0 OR
 MIT: 2; one each of Zlib OR Apache-2.0 OR MIT, MIT OR Apache-2.0 OR
-BSD-1-Clause, BSD-3-Clause, Apache-2.0 AND ISC. Total 337.
+BSD-1-Clause, BSD-3-Clause, Apache-2.0 AND ISC. Total 333.
 
 ## Binary distribution checklist (practical, pending lawyer review)
 
@@ -76,7 +76,7 @@ BSD-1-Clause, BSD-3-Clause, Apache-2.0 AND ISC. Total 337.
 - MPL-2.0 + MIT/Apache-2.0 licence texts in the package.
 - A way to get the exact source of the 5 MPL crates as used.
 - The MIT/Apache-2.0 choice for r-efi recorded in the notices.
-- CycloneDX/SPDX SBOM in the package, as in the lab.12 build.
+- CycloneDX/SPDX SBOM in the package, as in the lab.13 build.
 - No use of upstream trademarks.
 - Unsigned status (`signed=0 signed2=0`) stated separately — it is
   unrelated to licences and lifts no signing/trademark/hosted BLOCK.

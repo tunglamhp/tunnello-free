@@ -2,12 +2,11 @@
 
 [English](licences.en.md)
 
-Nguồn: `scripts/sbom-licences.json` tại lock lab.12 (không đổi từ
-lab.10) — licence thật cho cả
-337/337 mục trong `Cargo.lock` (330 package registry + 7 crate
+Nguồn: `scripts/sbom-licences.json` tại lock lab.13 — licence thật cho cả
+333/333 mục trong `Cargo.lock` (326 package registry + 7 crate
 workspace), lấy từ trường licence khai trong manifest từng crate qua
 `cargo metadata`, validator SBOM chính thức PASS. SBOM kèm bản lab
-(CycloneDX 337 component + SPDX 338 package) là bản đối chiếu khi
+(CycloneDX 333 component + SPDX 334 package) là bản đối chiếu khi
 phân phối.
 
 Trang này là thông tin thực hành để vận hành, **không phải kết luận
@@ -58,16 +57,16 @@ ghi lựa chọn). Đồng thời kiểm chứng r-efi có thật sự vào bina
 Linux phát hành hay chỉ nằm trong lock cho target khác — chưa tuyên
 bố either way khi chưa đo per-binary.
 
-## Toàn cảnh licence còn lại (337 mục)
+## Toàn cảnh licence còn lại (333 mục)
 
-MIT OR Apache-2.0: 172 (+50 ghi ngược thứ tự, +11 cú pháp gạch chéo
+MIT OR Apache-2.0: 168 (+50 ghi ngược thứ tự, +11 cú pháp gạch chéo
 cũ, +1 "Apache-2.0 / MIT"); MIT: 43 (gồm 7 crate workspace);
 Unicode-3.0: 18 (+1 kết hợp AND); Unlicense OR MIT: 11; Apache-2.0:
 6; MPL-2.0: 5; CDLA-Permissive-2.0: 3; Apache-2.0 WITH
 LLVM-exception OR Apache-2.0 OR MIT: 3; Apache-2.0 OR ISC OR MIT: 3;
 r-efi (OR có LGPL): 2; ISC: 2; BSD-2-Clause OR Apache-2.0 OR MIT: 2;
 còn lại mỗi loại 1 (Zlib OR Apache-2.0 OR MIT, MIT OR Apache-2.0 OR
-BSD-1-Clause, BSD-3-Clause, Apache-2.0 AND ISC). Tổng 337.
+BSD-1-Clause, BSD-3-Clause, Apache-2.0 AND ISC). Tổng 333.
 
 ## Checklist phân phối binary (thực hành, chờ luật sư duyệt)
 
@@ -76,7 +75,7 @@ BSD-1-Clause, BSD-3-Clause, Apache-2.0 AND ISC). Tổng 337.
 - Văn bản licence MPL-2.0 + MIT/Apache-2.0 kèm gói.
 - Đường lấy mã nguồn 5 crate MPL đúng phiên bản đã dùng.
 - Ghi lựa chọn MIT/Apache-2.0 cho r-efi trong notices.
-- SBOM CycloneDX/SPDX kèm gói như bản lab.12.
+- SBOM CycloneDX/SPDX kèm gói như bản lab.13.
 - Không dùng nhãn hiệu của upstream.
 - Trạng thái unsigned (`signed=0 signed2=0`) ghi riêng — không liên
   quan licence, và không gỡ BLOCK ký số/nhãn hiệu/hosted.

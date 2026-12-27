@@ -7,10 +7,12 @@ cấp/gia hạn chứng chỉ wildcard `domain` + `*.domain` bằng ACME
 DNS-01 (thư viện `instant-acme` 0.8.6, RFC 8555; không tự chế
 crypto). Đây là **tiến trình tách quyền riêng**: chỉ nó giữ DNS
 token; broker không bao giờ thấy token, chỉ đọc cặp cert/key đã
-export lúc khởi động. **Broker chưa reload cert nóng**: gia hạn
-hiện là export cặp mới rồi restart broker (gián đoạn ngắn); phần
-"hợp đồng reload" ở mục 5 là thiết kế tương lai chưa triển khai,
-không phải hành vi hiện tại. Tài liệu này là điều kiện vận hành
+export. **Từ lab.13 broker nạp nóng cert** bằng cách poll file
+(mặc định 30 giây, ứng viên ổn định qua hai lần poll, kiểm
+parse/khớp key/còn hạn/SAN, fail-closed giữ cert cũ — mục 5):
+gia hạn là export cặp mới, broker tự nhận trong tối đa hai chu kỳ
+poll, không restart, kết nối đang mở không bị cắt. Chưa có
+SIGHUP/control socket và chưa có ack cho hook. Tài liệu này là điều kiện vận hành
 cho BLOCK **B3** (Wave 0 `03-security-legal.md` mục 4 + mục 10):
 DNS token toàn quyền zone nằm trên broker = mất domain.
 
@@ -24,11 +26,11 @@ systemd timer (user riêng `tunnello-acme`, hoặc root)
        ├─ state dir 0700: acme-account.json (0600), generations/<id>/ (0600),
        │                  current -> generations/<id> (symlink swap nguyên tử)
        └─ reload hook (chương trình cố định, không shell)
-            └─ hiện tại: export cặp cert/key cho broker;
-               broker nạp lại khi restart (chưa reload nóng)
-broker (user riêng): chỉ đọc cặp cert/key đã export lúc khởi động;
-                     thay cert = restart, cặp lệch thì từ chối
-                     khởi động (fail-closed)
+            └─ export cặp cert/key cho broker;
+               broker poll file và nạp nóng (lab.13)
+broker (user riêng): chỉ đọc cặp cert/key đã export; thay file =
+                     nạp nóng fail-closed, cặp lệch lúc khởi động
+                     thì từ chối khởi động
 ```
 
 Bất biến do code thực thi (có test):
@@ -53,18 +55,20 @@ Bất biến do code thực thi (có test):
 - Reload hook chạy **sau** khi swap; hook lỗi thì marker `reload-pending`
   còn lại và lần `ensure` sau chỉ retry hook (không cấp lại cert, không tốn
   rate limit CA). Ở trạng thái hiện tại hook là export cặp cert/key
-  (`packaging/acme-export-cert.sh`, tuỳ chọn restart broker khi
-  `TUNNELLO_BROKER_RESTART=1`): broker đang chạy giữ cert cũ trong
-  bộ nhớ tới khi restart, nên export xong mà chưa restart thì cert
-  mới **chưa** được phục vụ — không tuyên bố reload không downtime.
+  (`packaging/acme-export-cert.sh`): broker poll file export
+  (mặc định 30 giây) và nạp nóng cặp mới sau khi ứng viên ổn định
+  qua hai lần poll + qua kiểm parse/khớp key/còn hạn/SAN; ứng viên
+  hỏng thì giữ cert cũ phục vụ và báo lỗi log/doctor/metrics.
 - Gia hạn: mặc định khi còn < 30 ngày, cảnh báo khi còn < 45 ngày
   (`expiry_warning` + `doctor`). Cảnh báo chỉ là dòng `warning:`
   trên stderr/log — chưa email/webhook, và `ensure` trong cửa sổ
   cảnh báo nhưng chưa tới hạn gia hạn vẫn exit `0`, nên monitoring
   phải đọc stderr/log hoặc chạy `doctor` định kỳ chứ không chỉ
-  nhìn exit code. Cảnh báo này chỉ cho cert wildcard ACME; cert
-  tên miền riêng do người vận hành cấp file **không** có cảnh báo
-  hết hạn (xem [custom-domain.md](custom-domain.md)). Retry trong
+  nhìn exit code. Cảnh báo của `tunnello-acme` chỉ cho cert
+  wildcard ACME; phía broker, từ lab.13 mọi listener TLS (gồm
+  cert tên miền riêng) có cảnh báo hết hạn 45/14/3 ngày qua
+  doctor/metrics/health/dashboard/log (xem
+  [custom-domain.md](custom-domain.md)). Retry trong
   một lần chạy: tối đa 3 lần, exponential backoff + full jitter;
   lỗi auth/guard/config fail-fast không retry. Cert còn hạn mà gia
   hạn lỗi → vẫn phục vụ cert cũ, outcome `RenewalFailedButValid`,
@@ -175,11 +179,11 @@ sudo -u tunnello-acme tunnello-acme ensure \
 ```
 
 Hook export ở trên chỉ chép cặp cert/key sang thư mục broker đọc
-được; broker chưa có giao diện reload nên sau gia hạn vẫn phải
-restart broker (thủ công, hoặc `TUNNELLO_BROKER_RESTART=1` trong
-môi trường hook khi đã cấp quyền hẹp cho user ACME restart đúng
-`tunnello-broker.service`). Đừng trỏ hook vào `systemctl reload`:
-unit broker mẫu không có `ExecReload`.
+được; từ lab.13 broker poll thư mục đó và nạp nóng (mặc định 30
+giây, tối đa hai chu kỳ poll sau export, fail-closed giữ cert cũ
+nếu ứng viên hỏng) nên không cần restart sau gia hạn. Đừng trỏ
+hook vào `systemctl reload`: unit broker mẫu không có
+`ExecReload`, và broker chưa có SIGHUP/ack cho hook.
 
 - Chạy `ensure` bằng systemd timer mỗi 12 giờ (unit mẫu ở
   `packaging/systemd/`, xem [install.md](install.md)). Exit code:

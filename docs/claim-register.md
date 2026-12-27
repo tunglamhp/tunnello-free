@@ -91,6 +91,18 @@ của lane C viết theo trạng thái restart lúc đó; khi tích hợp lane A
 integrator cập nhật theo cơ chế nạp nóng thật (poll 30 giây, tối đa
 hai chu kỳ, fail-closed) và điều chỉnh pattern cấm claim tương ứng
 kèm bằng chứng test cert_reload.
+Cập nhật lab.13 tích hợp A+B+C (2026-12-27, branch `lab13`):
+nạp nóng chứng chỉ TLS fail-closed + cảnh báo hết hạn 45/14/3
+(lane A), hardening/thu nhỏ lock 333 (lane B), docs/checker
+151/151 (lane C) hợp nhất; integrator cập nhật tài liệu cert
+theo cơ chế nạp nóng thật (poll 30 giây, tối đa hai chu kỳ,
+fail-closed giữ cert cũ), gỡ pattern cấm claim reload nóng kèm
+bằng chứng `tests/cert_reload.rs` (giữ cấm cấp/gia hạn tự động),
+self-test checker 152/152, 515 test workspace (515/0/0, 45
+suite), broker stripped đóng gói tích hợp 5.336.144 B, client
+2.213.336 B, acme 2.855.944 B, gói vẫn chưa ký
+`signed=0 signed2=0`, BLOCK ký/nhãn hiệu/hosted sale/ACME thật
+giữ nguyên — dòng lab.13 tích hợp ở cuối bảng.
 Tài liệu này là nơi đối
 chiếu cho README + docs người thường tiếng Việt/tiếng Anh; tuyên bố nào không có dòng ở đây thì không được đưa
 vào nội dung công khai.
@@ -180,3 +192,4 @@ miền riêng chưa có kênh cảnh báo); domain trong drill là pending (chư
   lệ trùng tên (dòng BLOCK lab.7 trên) nên chưa thương mại hoá/
   đầu tư thương hiệu trước khi luật sư clearance xong.
 | Lab.13 lane B hardening/thu nhỏ (branch `lab13-b`, chưa merge, gói vẫn chưa ký `signed=0 signed2=0`): bỏ bề mặt SQLite không dùng (EXPLAIN, biến TCL, CAST, hàm test/datetime, compound SELECT, auto-vacuum, decltype, pragma case_sensitive_like) + `SECURE_DELETE` (xoá nội dung đã xoá khỏi trang trống), `MAX_MMAP_SIZE=0` (tắt mmap; `MAX_ATTACHED=0` đã đo nhưng loại vì `VACUUM INTO` attach nội bộ, phá backup/migration/restore); hợp nhất argon2 0.6/sha2 0.11 với bản crypto-glue/webauthn đã kéo vào (bỏ argon2 0.5/blake2 0.10/password-hash 0.5/sha2 0.10, Cargo.lock 337 → 333, PHC + tham số mặc định m=19456,t=2,p=1 không đổi); remap đường dẫn máy build khỏi panic location trong `package.sh`/`ci-arm64.sh` (không còn `$HOME`/username trong binary đóng gói); `#![forbid(unsafe_code)]` mọi crate shipped trừ acme `deny` + 1 ngoại lệ zeroize đã ghi SAFETY; broker stripped đóng gói 5.210.960 B (−47.104 B so lab.12 5.258.064 B), client 2.213.336 B (−4.096 B), acme 2.855.944 B (−8.192 B) | Đo stripped cùng phương pháp trước/sau trên lamqt-ev (build chung 3 package; từng nhóm SQLite đo riêng broker, cờ không biên dịch được ghi rõ); test hồi quy verify hash PHC sinh bằng argon2 0.5.3; cargo test/fmt/clippy + deterministic checker + guard thương mại + restore drill trên cây lane (số ở báo cáo lane) | DB auto-vacuum hoặc dựa vào SQL đã bỏ (không phiên bản broker nào tạo) cần revert `.cargo/config.toml`; EXPLAIN/ANALYZE chẩn đoán qua broker không còn (dùng sqlite3 ngoài trên bản sao DB); BLOCK ký số thật/nhãn hiệu/hosted sale NO-GO/ACME thật giữ nguyên |
+| Lab.13 tích hợp A+B+C (chưa phát hành chính thức, gói vẫn chưa ký `signed=0 signed2=0`): nạp nóng chứng chỉ mọi listener TLS (poll 30 giây, ứng viên ổn định hai lần poll, kiểm parse/khớp key/còn hạn/SAN, swap cho bắt tay mới, kết nối đang mở không bị cắt, ứng viên hỏng/hết hạn/lệch key/sai SAN giữ cert cũ + log/doctor/metrics/dashboard) + cảnh báo hết hạn 45/14/3 qua doctor/metrics/health/alerts/log; hardening/thu nhỏ (SQLite bỏ bề mặt không dùng + `SECURE_DELETE`/tắt mmap, argon2 0.6/sha2 0.11 hợp nhất lock 337→333, remap đường dẫn máy build, `forbid(unsafe_code)`); docs hết lệch lab.10/lab.12 + checker siết (pattern cấm reload nóng của lane C được integrator gỡ kèm bằng chứng cert_reload, giữ cấm cấp/gia hạn tự động); broker stripped đóng gói tích hợp 5.336.144 B (lab.12 5.258.064 B, +78.080 B ròng), client 2.213.336 B, acme 2.855.944 B, Cargo.lock 333 mục | Integrator + QC độc lập trên cây tích hợp branch `lab13` 2026-12-27 đọc diff trực tiếp: cargo test workspace 515 passed/0 failed/0 ignored (45 suite), fmt + clippy workspace all-targets `-D warnings` sạch, size đo lại stripped đóng gói, deterministic checker + SBOM/validator chính thức + OSV + packaging 14/14 + restore drill 14/14 + guard thương mại + pentest nạp nóng cert (hỏng/hết hạn/lệch key/sai SAN giữ cũ, kết nối cũ không đứt) chạy lại trên cây tích hợp (số chi tiết ở báo cáo lab.13) | **ACME thật/SNI production vẫn BLOCK** (chưa LE staging/production, DNS thật, trình duyệt/thiết bị thật; ACME tên miền riêng vẫn mock, broker không tự cấp/gia hạn, chưa SIGHUP/ack cho hook export, cảnh báo chưa email/webhook); không gỡ BLOCK ký số thật/nhãn hiệu/hosted sale NO-GO |

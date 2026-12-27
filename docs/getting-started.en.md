@@ -4,7 +4,7 @@
 [Security, plainly](security-plain.en.md)
 
 > **Read this first, 30 seconds:** Tunnello is currently a
-> **lab/preview build, `v0.1.0-lab.12` — not officially released, and
+> **lab/preview build, `v0.1.0-lab.13` — not officially released, and
 > packages are unsigned (`signed=0 signed2=0`)**. ACME certificates have only
 > been issued through a local Pebble lab (not publicly trusted); no
 > real certificate has been issued and WSS over the real Internet has
@@ -56,11 +56,11 @@ Download the installer + checksums from the lab release and **verify
 the checksum before running anything** — no blind `curl | bash`:
 
 ```bash
-# From https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.12
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.12/install.sh
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.12/SHA256SUMS
+# From https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.13
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.13/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.13/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh must be OK
-bash install.sh --version 0.1.0-lab.12 --repo tunglamhp/tunnello-free
+bash install.sh --version 0.1.0-lab.13 --repo tunglamhp/tunnello-free
 ```
 
 The installer verifies the tarball's SHA-256 **before extracting**; a
@@ -148,9 +148,9 @@ dashboard with real TLS,
 opening the self-service portal to real customers (a staging portal,
 off by default, exists), automatic certificate issuance/renewal
 for custom domains (SNI TLS from operator-supplied files exists
-since lab.12; renewal is replace the files and restart the broker,
-with no hot reload and no expiry warning for custom-domain
-certificates yet), HA across
+since lab.12; since lab.13 replaced files hot-reload without a
+restart and expiry warns at 45/14/3 days, but the broker does not
+issue/renew certificates itself), HA across
 two real machines, SSO against a real IdP. The trademark is still
 BLOCKED (same-name prior art, no lawyer clearance yet), so there is
 no hosted sale (hosted sale NO-GO) and no money is charged. The full

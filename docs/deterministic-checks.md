@@ -21,7 +21,7 @@ ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
 | Guard thương mại từng là lệnh chạy tay, dễ quên | Guard + self-test của nó chạy trong check tổng và CI |
 | Ngân sách size binary (broker/acme 6 MiB, client 3 MiB) chỉ kiểm ở CI ARM64 | Check tổng kiểm size ghi trong README và binary thật khi có `--bin-dir`; CI ARM64 gọi check này trên artifact vừa build |
 | Link cài đặt lab.10 sống sót qua lab.11+lab.12 trong install/getting-started trong khi README đã lab.12; README còn gọi gói lab.10 là gói chưa ký hiện tại | Lab.13: README vi/en phải khớp `v0.1.0-lab.N` hiện tại, README/install/getting-started không được trỏ `0.1.0-lab.M` cũ (trừ dòng ghi rõ lịch sử/bản cũ), và claim "gói lab.M vẫn chưa ký" phải nêu đúng lab hiện tại |
-| Claim cấm trong claim-register nhưng chưa vào danh sách máy kiểm (miễn phí vĩnh viễn), cùng các claim sai ngoài danh sách: zero-downtime/không downtime, official release, E2EE/mã hóa đầu-cuối, unmetered, ready for production, available for purchase/for sale, buy/subscribe/mua ngay, 100% secure/bảo mật tuyệt đối, bank/military/enterprise-grade, guaranteed uptime/SLA 99.x, fastest/nhanh nhất, GDPR/SOC2 compliant, completely anonymous/no tracking, tốt nhất/best tunnel, bán hosted/now selling, đăng ký ngay, certified secure, và claim tính năng chưa có reload nóng/hot reload + gia hạn/cấp tự động | Lab.13 đưa tất cả vào danh sách claim cấm (phủ định quản trị cùng mệnh đề vẫn qua: "not an official release", "không tuyên bố miễn phí vĩnh viễn", "no hosted plan for sale"); quét thêm `packaging/**` (config/unit/hook mẫu là văn bản công khai) |
+| Claim cấm trong claim-register nhưng chưa vào danh sách máy kiểm (miễn phí vĩnh viễn), cùng các claim sai ngoài danh sách: zero-downtime/không downtime, official release, E2EE/mã hóa đầu-cuối, unmetered, ready for production, available for purchase/for sale, buy/subscribe/mua ngay, 100% secure/bảo mật tuyệt đối, bank/military/enterprise-grade, guaranteed uptime/SLA 99.x, fastest/nhanh nhất, GDPR/SOC2 compliant, completely anonymous/no tracking, tốt nhất/best tunnel, bán hosted/now selling, đăng ký ngay, certified secure, và claim tính năng chưa có gia hạn/cấp tự động (reload nóng/hot reload từng bị cấm ở lane C khi lane A chưa có bằng chứng; integrator gỡ pattern đó khi lane A landing kèm test cert_reload, giữ cấm gia hạn/cấp tự động) | Lab.13 đưa tất cả vào danh sách claim cấm (phủ định quản trị cùng mệnh đề vẫn qua: "not an official release", "không tuyên bố miễn phí vĩnh viễn", "no hosted plan for sale"); quét thêm `packaging/**` (config/unit/hook mẫu là văn bản công khai) |
 | Rửa claim bằng chính tả/markup: bỏ dấu tiếng Việt (san sang production, dang ban, goi da ky so), chèn markdown/HTML/zero-width/gạch unicode vào giữa claim (production-**ready**, signed <b>packages</b>), phủ định đôi khẳng định claim (not not production-ready, không phải không sẵn sàng production), danh sách hai chấm phạm vi cho người khác (not yet available to anyone else:, chưa có ở đâu khác:), chủ thể đối thủ ngoài danh sách cũ (no other tunnel, không giải pháp nào khác), BLOCK trần sau dấu phẩy rửa claim của chính Tunnello (production-ready, BLOCK on trademark only) | Lab.13: pattern không dấu + phủ định chua/khong, chuẩn hoá markup/zero-width/gạch unicode/NBSP trước khi quét, phủ định đôi trực tiếp trước claim không còn miễn trừ, đầu danh sách hai chấm chứa anyone else/ở đâu khác/đối thủ không còn quản trị, mở rộng danh sách chủ thể đối thủ, BLOCK sau dấu phẩy chỉ miễn trừ khi có bên thứ ba được nêu trước claim (dạng tiền lệ đối thủ trung thực vẫn qua) |
 
 ## SBOM: phạm vi và số đếm
@@ -35,15 +35,17 @@ scratch ngoài repo như các đợt lab trước):
 - SPDX 2.3: 1 package cho mỗi package trong lock + 1 root package,
   `DESCRIBES` root, root `DEPENDS_ON` các crate workspace, mỗi
   package `DEPENDS_ON` phụ thuộc đã resolve từ lock.
-- Tại lock lab.12 (không đổi từ lab.10): 337 mục = 330 registry + 7 workspace →
-  CycloneDX 337 component, SPDX 338 package (337 + root). Số cũ:
+- Tại lock lab.13 (hợp nhất argon2/sha2 lane B): 333 mục = 326 registry + 7 workspace →
+  CycloneDX 333 component, SPDX 334 package (333 + root). Số cũ:
+  lock lab.12 337 mục = 330 registry + 7 workspace (CycloneDX 337,
+  SPDX 338);
   lock lab.7 (`dfc39de3…adf96`) 343 mục = 336 registry + 7
   workspace → CycloneDX 343 component, SPDX 344 package; SBOM
   lab.7 cũ là 336/336 (chỉ registry) — các số cũ đó là lịch sử,
   không so trực tiếp với số mới.
 - Licence (lab.9): biểu thức thật mỗi crate khai trong manifest,
   trích từ `cargo metadata` vào `scripts/sbom-licences.json`
-  (337/337 mục tại lock lab.12 hiện tại, gồm 7 crate workspace MIT);
+  (333/333 mục tại lock lab.13 hiện tại, gồm 7 crate workspace MIT);
   cú pháp gạch chéo cũ của Cargo (`MIT/Apache-2.0`) chuẩn hoá thành
   `MIT OR Apache-2.0`; mã licence lạ bị từ chối cho tới khi người
   kiểm chứng thêm vào danh sách đã biết. Manifest lệch lock là lỗi
