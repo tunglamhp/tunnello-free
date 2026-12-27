@@ -207,6 +207,13 @@ rủi ro; mặc định yêu cầu uid khác nhau.
 - Hook nhận `TUNNELLO_CERT_PATH`/`TUNNELLO_KEY_PATH` qua environment; không
   có secret nào trong hook/argv/env của hook.
 
+Trạng thái lab.12: listener HTTPS khách truy cập
+(`--https-bind/--https-tls-cert/--https-tls-key`, xem
+[custom-domain.md](custom-domain.md) mục TLS theo SNI) tiêu thụ cặp
+wildcard đã export làm chứng chỉ mặc định theo SNI, nhưng nạp một
+lần lúc khởi động — hợp đồng reload nóng ở trên vẫn chưa triển
+khai, gia hạn vẫn cần restart broker.
+
 ## 6. `doctor` kiểm tra gì
 
 Config + directory (staging/custom = WARN), tư thế uỷ quyền B3 (chưa uỷ

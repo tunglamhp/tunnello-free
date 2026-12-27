@@ -18,10 +18,14 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.11`, not an official release.**
-> Internal verification: 504 workspace tests passed independent QC
-> in lab.11 (504/0/0, 42 suites; deterministic self-test 82/82;
-> lab.10 was 36/36), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
+> **Status: lab/preview `v0.1.0-lab.12`, not an official release.**
+> Internal verification: 510 workspace tests passed independent QC
+> in lab.12 (510/0/0, 44 suites; deterministic self-test 82/82;
+> lab.10 was 36/36), an automated restore drill 14/14 (backup ->
+> delete all state -> restore -> broker runs again; revoked tokens
+> stay refused, slug freezes survive), a 10-case TLS SNI matrix on
+> the real broker over loopback with a test CA (real certificates /
+> production ACME still BLOCKED), an independent 85-check staging pentest (Wave 6), lab.5 portal/DNSSEC, lab.6 email/MFA, lab.7 passkey and lab.8 dual-sign/passkey-revoke pentests, plus a
 > quick parser/auth pentest in the lab round, packaging 14/14. SBOM
 > shipped with the lab build: 330 registry packages, 337 entries in
 > Cargo.lock, real licences for all 337 entries (no more
@@ -120,8 +124,11 @@ Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
 load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
 3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
 streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab.10 binaries: broker 5,262,200 B (6 MiB budget), client
-2,217,432 B (3 MiB budget), acme 2,864,136 B. Building needs
+median. Stripped lab.12 integrated binaries: broker
+5,258,064 B (6 MiB budget; lab.11 5,262,200 B, net -4,136 B: the
+SQLite/sha2 trim saved 61,224 B, the HTTPS SNI listener + restore
+fixes added 57,088 B), client 2,217,432 B (3 MiB budget, unchanged), acme
+2,864,136 B (unchanged). Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

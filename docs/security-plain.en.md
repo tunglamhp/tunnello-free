@@ -65,8 +65,11 @@ tunnel) and treat the broker as a relay untrusted for content.
 - **Packages are unsigned** (`signed=0 signed2=0`): a checksum proves the file
   was not altered after `SHA256SUMS` was created, not who published
   it. The offline signing key does not exist yet.
-- **No real ACME certificate issued**; custom domains have no SNI
-  TLS; the dashboard has no real TLS (loopback + SSH forward only).
+- **No real ACME certificate issued**; SNI TLS for custom domains
+  (lab.12) uses operator-supplied files only, unknown/missing/
+  unverified SNI aborts the handshake with no fallback certificate,
+  and issuance/renewal is not automatic; the dashboard has no real
+  TLS (loopback + SSH forward only).
 - **SSO untested against a real IdP** (standards-correct mock only),
   maps to owner only; TOTP MFA is owner-only with no recovery codes.
 - **HA unproven across two real machines**/WSS over the Internet;

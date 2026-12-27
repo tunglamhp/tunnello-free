@@ -59,8 +59,10 @@ mã hoá (ví dụ HTTPS/SSH bên trong tunnel TCP), và coi broker như một
 - **Gói cài chưa ký số** (`signed=0 signed2=0`): checksum chứng minh file
   không hỏng sau khi `SHA256SUMS` được tạo, không chứng minh nguồn
   phát hành. Khoá ký offline chưa tồn tại.
-- **Chứng chỉ ACME thật chưa cấp**; tên miền riêng chưa có TLS theo
-  SNI; dashboard chưa có TLS thật (chỉ loopback + SSH forward).
+- **Chứng chỉ ACME thật chưa cấp**; TLS theo SNI cho tên miền riêng
+  (lab.12) chỉ dùng file người vận hành tự cấp, SNI lạ/thiếu/chưa
+  xác minh bị huỷ bắt tay không chứng chỉ dự phòng, chưa cấp/gia
+  hạn tự động; dashboard chưa có TLS thật (chỉ loopback + SSH forward).
 - **SSO chưa thử IdP thật** (mock đúng chuẩn), chỉ ánh xạ owner;
   MFA TOTP chỉ cho owner, không recovery code.
 - **HA chưa chứng minh hai máy thật**/WSS qua Internet; mất kho dùng
