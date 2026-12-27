@@ -5,6 +5,8 @@
 //! Exit codes: 0 ok · 1 unhealthy/failed · 2 usage/config error ·
 //! 3 renewal failed but existing certificate still valid (alert, no outage).
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;

@@ -5,6 +5,8 @@
 //! deliberately no `--token` flag (SEC-05). Logs go to stderr and never
 //! contain tokens or tunnel content.
 
+#![forbid(unsafe_code)]
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

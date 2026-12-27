@@ -15,10 +15,24 @@
 # -60,968 B stripped broker vs the lab.11 separate-build baseline.
 # A database relying on SQL JSON functions or those C APIs would
 # need this file reverted; the on-disk format is unchanged.
+# Lab.13 lane B: also omit EXPLAIN, TCL variables, CAST, built-in
+# test functions, datetime functions, compound SELECT
+# (UNION/EXCEPT/INTERSECT), auto-vacuum, column decltype and the
+# case_sensitive_like pragma -- broker SQL uses none of them (no
+# UNION/CTE/window/trigger/view/datetime/CAST in any query; CTE,
+# window, trigger and view omits do not compile in this
+# amalgamation, so they stay). A database with auto-vacuum enabled
+# (the broker never enables it) or relying on those SQL forms
+# would need this file reverted. Hardening defines:
+# SQLITE_SECURE_DELETE zeroes deleted content (revoked token and
+# password hashes do not linger in free pages) and
+# MAX_MMAP_SIZE=0 disables mmap I/O. (MAX_ATTACHED=0 was measured
+# but rejected: VACUUM INTO attaches internally, so it broke
+# backup/migration/restore -- caught by 4 store tests.)
 # LIBSQLITE3_FLAGS is read by the libsqlite3-sys build script;
 # force=true so a stray environment value cannot silently change
 # the shipped SQLite. Flags are gcc/clang spelling; CI is Linux
 # (x86_64 + aarch64-musl). A future MSVC build must translate
 # -U/-D to /U /D or drop this file.
 [env]
-LIBSQLITE3_FLAGS = { value = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_SOUNDEX -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_GET_TABLE -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_TRACE -DSQLITE_OMIT_AUTHORIZATION -USQLITE_ENABLE_COLUMN_METADATA -DSQLITE_OMIT_JSON -DSQLITE_OMIT_DESERIALIZE -DSQLITE_OMIT_INCRBLOB -DSQLITE_OMIT_COMPLETE", force = true }
+LIBSQLITE3_FLAGS = { value = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_SOUNDEX -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_GET_TABLE -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_TRACE -DSQLITE_OMIT_AUTHORIZATION -USQLITE_ENABLE_COLUMN_METADATA -DSQLITE_OMIT_JSON -DSQLITE_OMIT_DESERIALIZE -DSQLITE_OMIT_INCRBLOB -DSQLITE_OMIT_COMPLETE -DSQLITE_OMIT_EXPLAIN -DSQLITE_OMIT_TCL_VARIABLE -DSQLITE_OMIT_CAST -DSQLITE_OMIT_BUILTIN_TEST -DSQLITE_OMIT_DATETIME_FUNCTIONS -DSQLITE_OMIT_COMPOUND_SELECT -DSQLITE_OMIT_AUTOVACUUM -DSQLITE_OMIT_DECLTYPE -DSQLITE_OMIT_CASE_SENSITIVE_LIKE_PRAGMA -DSQLITE_SECURE_DELETE -DSQLITE_MAX_MMAP_SIZE=0", force = true }

@@ -12,6 +12,8 @@
 //! - The broker terminates TLS, so it sees plaintext HTTP inside the tunnel.
 //!   This is not end-to-end encryption and nothing here claims otherwise.
 
+#![forbid(unsafe_code)]
+
 pub mod abuse;
 mod bandwidth;
 mod cert_watch;

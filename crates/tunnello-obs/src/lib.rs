@@ -15,6 +15,8 @@
 //! from their event paths. See `docs/observability.md` for the exact
 //! integration contract and alert rules.
 
+#![forbid(unsafe_code)]
+
 pub mod doctor;
 pub mod health;
 pub mod logging;

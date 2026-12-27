@@ -76,6 +76,11 @@ stripped tích hợp 5.258.064 B (ròng −4.136 B so lab.11), client
 2.217.432 B/acme 2.864.136 B không đổi, Cargo.lock 337 mục, gói
 vẫn chưa ký `signed=0 signed2=0`, ACME thật/SNI production vẫn
 BLOCK — dòng lab.12 tích hợp ở cuối bảng.
+Cập nhật lab.13 lane B (2026-12-27, branch `lab13-b`, chưa merge):
+hardening/thu nhỏ — broker stripped đóng gói 5.210.960 B
+(−47.104 B so lab.12), client 2.213.336 B, acme 2.855.944 B,
+Cargo.lock 337 → 333 mục, 511 test workspace — dòng lab.13 lane B
+ở cuối bảng.
 Tài liệu này là nơi đối
 chiếu cho README + docs người thường tiếng Việt/tiếng Anh; tuyên bố nào không có dòng ở đây thì không được đưa
 vào nội dung công khai.
@@ -159,3 +164,4 @@ vào nội dung công khai.
 - Chữ lockup là font hệ thống chưa outline; nhãn hiệu có cờ đỏ tiền
   lệ trùng tên (dòng BLOCK lab.7 trên) nên chưa thương mại hoá/
   đầu tư thương hiệu trước khi luật sư clearance xong.
+| Lab.13 lane B hardening/thu nhỏ (branch `lab13-b`, chưa merge, gói vẫn chưa ký `signed=0 signed2=0`): bỏ bề mặt SQLite không dùng (EXPLAIN, biến TCL, CAST, hàm test/datetime, compound SELECT, auto-vacuum, decltype, pragma case_sensitive_like) + `SECURE_DELETE` (xoá nội dung đã xoá khỏi trang trống), `MAX_MMAP_SIZE=0` (tắt mmap; `MAX_ATTACHED=0` đã đo nhưng loại vì `VACUUM INTO` attach nội bộ, phá backup/migration/restore); hợp nhất argon2 0.6/sha2 0.11 với bản crypto-glue/webauthn đã kéo vào (bỏ argon2 0.5/blake2 0.10/password-hash 0.5/sha2 0.10, Cargo.lock 337 → 333, PHC + tham số mặc định m=19456,t=2,p=1 không đổi); remap đường dẫn máy build khỏi panic location trong `package.sh`/`ci-arm64.sh` (không còn `$HOME`/username trong binary đóng gói); `#![forbid(unsafe_code)]` mọi crate shipped trừ acme `deny` + 1 ngoại lệ zeroize đã ghi SAFETY; broker stripped đóng gói 5.210.960 B (−47.104 B so lab.12 5.258.064 B), client 2.213.336 B (−4.096 B), acme 2.855.944 B (−8.192 B) | Đo stripped cùng phương pháp trước/sau trên lamqt-ev (build chung 3 package; từng nhóm SQLite đo riêng broker, cờ không biên dịch được ghi rõ); test hồi quy verify hash PHC sinh bằng argon2 0.5.3; cargo test/fmt/clippy + deterministic checker + guard thương mại + restore drill trên cây lane (số ở báo cáo lane) | DB auto-vacuum hoặc dựa vào SQL đã bỏ (không phiên bản broker nào tạo) cần revert `.cargo/config.toml`; EXPLAIN/ANALYZE chẩn đoán qua broker không còn (dùng sqlite3 ngoài trên bản sao DB); BLOCK ký số thật/nhãn hiệu/hosted sale NO-GO/ACME thật giữ nguyên |
