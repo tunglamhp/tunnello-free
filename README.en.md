@@ -120,8 +120,11 @@ Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
 load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
 3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
 streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab.10 binaries: broker 5,262,200 B (6 MiB budget), client
-2,217,432 B (3 MiB budget), acme 2,864,136 B. Building needs
+median. Stripped lab.12 lane B binaries (branch `lab12-b`, not merged):
+broker 5,200,976 B (6 MiB budget; lab.11 5,262,200 B, -61,224 B from
+omitting the unused SQLite C API surface + SQL JSON functions and the
+sha2 std impls), client 2,217,432 B (3 MiB budget, unchanged), acme
+2,864,136 B (unchanged). Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

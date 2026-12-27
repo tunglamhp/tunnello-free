@@ -5,12 +5,20 @@
 # uses none of them (no virtual tables, no soundex(), no extension
 # loading -- rusqlite load_extension feature is also off). Removing
 # them shrinks the stripped broker by ~315 KB and removes the SQL
-# load_extension() surface entirely. JSON, WAL, VACUUM INTO,
+# load_extension() surface entirely. WAL, VACUUM INTO,
 # integrity_check, STAT4 and API_ARMOR are kept.
+# Lab.12 lane B: also omit the unused C API surface (deprecated,
+# get_table, progress/trace/authorization callbacks, shared-cache,
+# deserialize, incremental blob, complete, column metadata) and the
+# SQL JSON functions -- broker SQL uses none of them (JSON payloads
+# are TEXT columns parsed in Rust, e.g. passkey_json); measured
+# -60,968 B stripped broker vs the lab.11 separate-build baseline.
+# A database relying on SQL JSON functions or those C APIs would
+# need this file reverted; the on-disk format is unchanged.
 # LIBSQLITE3_FLAGS is read by the libsqlite3-sys build script;
 # force=true so a stray environment value cannot silently change
 # the shipped SQLite. Flags are gcc/clang spelling; CI is Linux
 # (x86_64 + aarch64-musl). A future MSVC build must translate
 # -U/-D to /U /D or drop this file.
 [env]
-LIBSQLITE3_FLAGS = { value = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_SOUNDEX", force = true }
+LIBSQLITE3_FLAGS = { value = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_SOUNDEX -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_GET_TABLE -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_TRACE -DSQLITE_OMIT_AUTHORIZATION -USQLITE_ENABLE_COLUMN_METADATA -DSQLITE_OMIT_JSON -DSQLITE_OMIT_DESERIALIZE -DSQLITE_OMIT_INCRBLOB -DSQLITE_OMIT_COMPLETE", force = true }

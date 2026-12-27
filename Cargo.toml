@@ -28,7 +28,10 @@ thiserror = "2"
 # default std_rng/thread_rng (rand_chacha) is never used, so it is
 # not compiled in. getrandom is the OS CSPRNG behind OsRng.
 rand = { version = "0.8", default-features = false, features = ["alloc", "getrandom"] }
-sha2 = "0.10"
+# default-features off drops the std io::Write Digest impls;
+# only Digest::digest/update/finalize are used (lab.12 lane B,
+# -256 B stripped broker, client/acme unchanged).
+sha2 = { version = "0.10", default-features = false }
 # 0.23 to match the copy serde_with/crypto-glue already bring into
 # the broker (instant-acme still pins 0.22 for tunnello-acme).
 base64 = "0.23"
