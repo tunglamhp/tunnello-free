@@ -109,8 +109,10 @@ Loopback cùng máy, WebSocket không TLS, đóng cổng Wave 6 load1
 ~2,9–4,7: độ trễ thêm p95 trung vị 0,143 ms; throughput 3.024,7
 Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream); 1.000 stream theo
 đợt không rò fd; reconnect sau restart trung vị 0,58s. Binary
-stripped lab.10: broker 5.262.200 B (trần 6 MiB), client 2.217.432 B
-(trần 3 MiB), acme 2.864.136 B. Build cần Rust ≥ 1.89.
+stripped lab.12 lane B (branch `lab12-b`, chưa merge): broker
+5.200.976 B (trần 6 MiB; lab.11 5.262.200 B, −61.224 B nhờ bỏ bề
+mặt SQLite không dùng + hàm JSON SQL + sha2 std), client 2.217.432 B
+(trần 3 MiB, không đổi), acme 2.864.136 B (không đổi). Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng
