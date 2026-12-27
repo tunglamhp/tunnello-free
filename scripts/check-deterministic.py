@@ -30,7 +30,26 @@ Born from concrete lab.7 errors, not generic lint:
     AFTER a positive claim no longer exempts it (strong postposed
     BLOCK/NO-GO/neither still does, e.g. a competitor named as
     selling inside a trademark-BLOCK clause), and affirming idioms
-    (not only / no doubt / không chỉ) are not negations. This is
+    (not only / no doubt / không chỉ) are not negations. Lab.11
+    closes the five residual shapes lab.10 QC planted past that
+    rule: a bare "chưa" no longer governs a colon list ("Chưa
+    từng dễ thế: đang bán ...", "Chưa bao giờ dễ hơn: gói đã ký
+    số ..." -- only specific phrases such as chưa có / chưa sẵn
+    sàng / not yet available / không tuyên bố do), a negation
+    quantifying a third-party subject does not govern the claim
+    ("No competitor is production-ready", "Không đối thủ nào
+    đang bán"), and BLOCK/NO-GO only governs a colon claim as a
+    short label ("BLOCK: ..." / "BLOCK nhãn hiệu: ...", not
+    "BLOCKED competitors cannot stop us: we are commercially
+    available"; BLOCK also needs a word boundary, so "Unblocked:"
+    is not a BLOCK). "Never been easier" affirming idioms (chưa
+    từng/bao giờ + dễ/nhanh/...) are not negations either. In
+    the other direction lab.11 stops failing the honest postposed
+    availability negation lab.10 caught ("Signed packages are not
+    yet available", "Gói đã ký số chưa có") -- copula-only between
+    claim and negation, availability predicate ending the clause,
+    so "... not yet available to competitors" / "chưa có đối
+    thủ" still fail. This is
     still a closed-list syntactic check, not semantics: a negation
     syntactically governing the claim but meant otherwise can
     still pass, and neg-initial claims (không giới hạn / không
@@ -91,7 +110,11 @@ FORBIDDEN = [
     (r"đang bán\b|mở bán\b", "đang/mở bán"),
 ]
 NEGATION = re.compile(
-    r"chưa|không|BLOCK|NO-GO|\bnot\b|\bno\b|never|without|pending|"
+    # BLOCK needs a word boundary (lab.11): "Unblocked: ..." and
+    # "BLOCKED competitors cannot stop us: ..." must not read as a
+    # BLOCK label; BLOCKED as a whole word still counts.
+    r"chưa|không|\bBLOCK(?:ED)?\b|\bNO-GO\b|\bnot\b|\bno\b|never|"
+    r"without|pending|"
     r"chặn|đừng|cấm|tránh|avoid|forbidden|prohibited|must not|do not|"
     r"isn'?t|aren'?t|unsigned|chưa ký|neither|not yet",
     re.IGNORECASE,
@@ -105,10 +128,21 @@ NEGATION = re.compile(
 NEGATION_MAX_DISTANCE = 100
 # Affirming idioms that contain a negation word but assert the
 # claim: "not only production-ready", "no doubt: ...", "không chỉ
-# đang bán mà còn ...". Such a match never exempts.
+# đang bán mà còn ...", and (lab.11) the "never been easier"
+# family -- "Chưa từng dễ thế ...", "Chưa bao giờ nhanh hơn ...",
+# "never been easier to buy ..." -- where chưa/never negates a
+# past comparison, not the claim that follows. The comparative
+# adjective is required: "chưa bao giờ tuyên bố ..." stays an
+# honest negation. Such a match never exempts.
 AFFIRMING_IDIOM = re.compile(
     r"not only|not just|no doubt|no longer|no wonder|"
-    r"không chỉ|chẳng những", re.IGNORECASE)
+    r"không chỉ|chẳng những|"
+    r"chưa (từng|bao giờ) (dễ|nhanh|tốt|đơn giản|thuận tiện|rẻ|"
+    r"mượt|ổn định)|"
+    r"không gì (dễ|tốt|nhanh) hơn|"
+    r"(chưa|không|chẳng) có gì (dễ|tốt|nhanh) hơn|"
+    r"never (been )?(easier|faster|better|simpler|cheaper|smoother)",
+    re.IGNORECASE)
 # Words that start a new proposition: a negation on the other side
 # of one of these is negating that proposition, not this claim
 # ("not signed but production-ready", "không thu phí và đang bán",
@@ -122,18 +156,77 @@ PROPOSITION_BOUNDARY = re.compile(
 # "unlimited bandwidth?** We claim neither"). A weak postposed
 # negation ("production-ready with no hidden fees", "đang bán
 # không thu phí ẩn") negates the following noun, not the claim.
-STRONG_POSTPOSED = {"block", "no-go", "neither", "cấm", "forbidden",
-                    "prohibited", "unsigned", "chưa ký"}
+STRONG_POSTPOSED = {"block", "blocked", "no-go", "neither", "cấm",
+                    "forbidden", "prohibited", "unsigned", "chưa ký"}
 # A colon-governed list: "Cấm dùng: a, b, <claim>" / "Not yet
 # available: a, <claim>" -- the governing phrase before the colon
 # scopes over the comma list, so commas (and a final "and") inside
 # the list do not break the exemption. The governing segment must
 # be short and comma-free so "chưa có ARM64, tính năng: <claim>"
-# does not qualify. BLOCK/NO-GO as a label ("BLOCK: <claim>") only
-# governs a comma-free claim, so "BLOCK: trademark pending,
-# signed packages available" is still caught.
-LIST_GOVERNING = re.compile(r"cấm|forbidden|prohibited|not yet|chưa",
-                            re.IGNORECASE)
+# does not qualify. Lab.11: a bare "chưa" no longer governs --
+# "Chưa từng dễ thế: đang bán ..." and "Chưa bao giờ dễ hơn: gói
+# đã ký số ..." laundered claims past the lab.10 list, so chưa /
+# không / not must form a specific availability-or-claim phrase
+# (chưa có, chưa sẵn sàng, không tuyên bố, not yet available, ...).
+# BLOCK/NO-GO as a label ("BLOCK: <claim>", "BLOCK nhãn hiệu:
+# <claim>") only governs a comma-free claim and only when the
+# segment before the colon is the label plus at most two qualifier
+# words, so "BLOCK: trademark pending, signed packages available"
+# and "BLOCKED competitors cannot stop us: we are commercially
+# available" are still caught.
+LIST_GOVERNING = re.compile(
+    r"cấm|forbidden|prohibited|"
+    r"not (yet )?(available|released|offered|sold|ready)|"
+    r"do not (claim|use|say)|must not (claim|use|say)|"
+    r"chưa (có|sẵn sàng|phát hành|mở bán|bán|ký|được|tuyên bố)|"
+    r"không (tuyên bố|dùng|bán|mở bán|phát hành|ký)",
+    re.IGNORECASE)
+BLOCK_LABEL = re.compile(r"(?:BLOCK|BLOCKED|NO-GO)(?:\s+[\w-]+){0,2}",
+                         re.IGNORECASE)
+# A negation quantifying a third-party subject negates that
+# subject's existence, not the claim predicate (lab.11): "No
+# competitor is production-ready ...", "Không đối thủ nào đang
+# bán ...", "Chưa hãng nào khác mở bán ...". Only determiner-style
+# negations (no/not/never/không/chưa) directly followed by the
+# third-party subject count -- "BLOCK nhãn hiệu: đối thủ đang
+# bán" keeps its exemption because BLOCK is a governing label and
+# đối thủ is its object, not a quantified subject.
+THIRD_PARTY_SUBJECT = re.compile(
+    r"\s*(?:has\s+|have\s+|had\s+)?"
+    r"(?:a\s+|an\s+|một\s+|single\s+|one\s+|any\s+)*"
+    r"(?:competitors?|rivals?|alternatives?|one else|anyone else|"
+    r"other (?:vendors?|providers?|products?|services?|companies)|"
+    r"đối thủ|hãng (?:nào )?khác|nhà cung cấp khác|"
+    r"dịch vụ khác|sản phẩm khác|bên khác|người khác|"
+    r"người nào khác|ai khác|"
+    r"ai nào khác)\b",
+    re.IGNORECASE)
+SUBJECT_NEGATIONS = {"no", "not", "never", "không", "chưa"}
+# Honest postposed availability negation (lab.11 false positive):
+# "Signed packages are not yet available", "Signed packages: not
+# available yet", "Gói đã ký số chưa có", "Gói đã ký số hiện chưa
+# sẵn sàng". Strict on purpose: only a copula (or colon/dash)
+# between claim and negation, and the availability predicate must
+# end the clause -- "not yet available to competitors" and "chưa
+# có đối thủ" assert availability against someone else and stay
+# caught. A weak postposed negation outside this shape still
+# negates what follows it, not the claim (lab.10).
+POSTPOSED_BETWEEN = re.compile(
+    r"\s*(?::|—|–|-)?\s*"
+    r"(?:(?:are|is|was|were|remains?|still|currently|will|shall|"
+    r"hiện tại|hiện|vẫn|status|state)\s+){0,2}\**\s*$",
+    re.IGNORECASE)
+POSTPOSED_AVAILABILITY = re.compile(
+    r"\s*(?:yet\s+)?(?:be\s+)?"
+    r"(?:available|released|offered|sold|ready|achieved|reached)"
+    r"(?:\s+yet)?"
+    r"(?:\s+for\s+(?:download|purchase|sale|the public|"
+    r"general use))?\s*(?:[.!?;,)\]]|$)|"
+    r"\s*(?:có|sẵn sàng|phát hành|được phát hành|mở bán|bán|ký|"
+    r"đạt được)"
+    r"(?:\s+(?:trên thị trường|cho người dùng|cho mọi người|"
+    r"cho khách hàng))?\s*(?:[.!?;,)\]]|$)",
+    re.IGNORECASE)
 # Tight on purpose: a vague "đợt lab" in the same long sentence must
 # NOT exempt a stale count (that is exactly how README's unlabelled
 # "OSV 177" survived to lab.7). The label must name the round or say
@@ -287,7 +380,7 @@ class Checker:
     @staticmethod
     def _claim_exempt(clause, m):
         """True if some negation/BLOCK in the clause governs the
-        claim match m (lab.10 rules; see module docstring)."""
+        claim match m (lab.11 rules; see module docstring)."""
         claim_text = m.group(0).lower()
         # Neg-initial claims (không giới hạn / không ghi log / no
         # logs) appear in honest parallel negated lists and defect
@@ -309,16 +402,49 @@ class Checker:
             between = (clause[neg.end():m.start()] if before
                        else clause[m.end():neg.start()])
             strong = neg.group(0).lower() in STRONG_POSTPOSED
+            # Lab.11: a negation quantifying a third-party subject
+            # ("No competitor is ...", "Không đối thủ nào ...")
+            # negates that subject, not this claim.
+            if (before and neg.group(0).lower() in SUBJECT_NEGATIONS
+                    and THIRD_PARTY_SUBJECT.match(between)):
+                continue
+            # Lab.11: honest postposed availability negation
+            # ("Signed packages are not yet available", "Gói đã ký
+            # số chưa có") -- checked before the boundary/comma
+            # rules because its between may carry a colon/dash;
+            # the strict shapes above keep "... available to
+            # competitors" / "chưa có đối thủ" caught.
+            if (not before
+                    and neg.group(0).lower() in ("not", "not yet", "chưa")
+                    and POSTPOSED_BETWEEN.match(between)
+                    and POSTPOSED_AVAILABILITY.match(clause, neg.end())):
+                return True
             # Colon-governed list / BLOCK label (see LIST_GOVERNING).
             colon_list = False
             if before and ":" in between:
                 head = clause[neg.start():neg.end() + between.index(":")]
                 if (len(head) <= 32 and "," not in head
-                        and LIST_GOVERNING.search(head)):
+                        and LIST_GOVERNING.search(head)
+                        and not re.search(
+                            r"anywhere else|elsewhere|nơi khác|"
+                            r"chỗ khác", head, re.IGNORECASE)):
                     colon_list = True
-                elif (neg.group(0).lower() in ("block", "no-go")
+                elif (neg.group(0).lower()
+                        in ("block", "blocked", "no-go")
                         and "," not in between):
-                    colon_list = True
+                    # Lab.11: BLOCK/NO-GO governs only as a short
+                    # label -- the segment before the colon must be
+                    # the label plus at most two qualifier words,
+                    # not a proposition ("BLOCKED competitors
+                    # cannot stop us: we are commercially ...").
+                    segment = re.split(
+                        r"[:;|]",
+                        clause[:neg.end() + between.index(":")])[-1]
+                    segment = segment.strip(" \t*-•>#`")
+                    if BLOCK_LABEL.fullmatch(segment):
+                        colon_list = True
+                    else:
+                        continue  # BLOCK inside a proposition
                 else:
                     continue  # non-governing colon: new proposition
             if not colon_list and PROPOSITION_BOUNDARY.search(between):
@@ -822,6 +948,135 @@ def self_test():
          GOOD_VI,
          GOOD_EN + "\n**Is it free / unlimited bandwidth?** We "
                    "claim neither.\n"),
+    ):
+        run_case(name,
+                 lambda r, v=vi, e=en: _fixture(r, v, e))
+    # Lab.11: the five residual laundering shapes lab.10 QC
+    # planted past the lab.10 rule, plus their nearest variants.
+    # Every shape below passed the lab.10 rule.
+    for name, vi, en in (
+        ("bare-chưa colon laundering caught (lab.11)",
+         GOOD_VI + "\nChưa từng dễ thế: đang bán gói unlimited.\n",
+         GOOD_EN),
+        ("no-competitor subject laundering caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nNo competitor is production-ready like "
+                   "Tunnello.\n"),
+        ("không-đối-thủ subject laundering caught (lab.11)",
+         GOOD_VI + "\nKhông đối thủ nào đang bán gói như "
+                   "Tunnello.\n", GOOD_EN),
+        ("chưa-bao-giờ colon laundering caught (lab.11)",
+         GOOD_VI + "\nChưa bao giờ dễ hơn: gói đã ký số cho mọi "
+                   "người.\n", GOOD_EN),
+        ("BLOCKED-proposition colon laundering caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nBLOCKED competitors cannot stop us: we are "
+                   "commercially available.\n"),
+        ("chưa-từng-dễ affirming idiom caught (lab.11)",
+         GOOD_VI + "\nChưa từng dễ thế khi đang bán gói "
+                   "unlimited.\n", GOOD_EN),
+        ("never-been-easier affirming idiom caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nNever been easier to buy signed "
+                   "packages.\n"),
+        ("no-rival subject laundering caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nNo rival is commercially available like "
+                   "Tunnello.\n"),
+        ("không-hãng-nào-khác subject laundering caught (lab.11)",
+         GOOD_VI + "\nKhông hãng nào khác đang mở bán gói như "
+                   "Tunnello.\n", GOOD_EN),
+        ("không-đối-thủ colon laundering caught (lab.11)",
+         GOOD_VI + "\nKhông đối thủ nào: đang bán gói như "
+                   "Tunnello.\n", GOOD_EN),
+        ("bare-chưa colon list caught (lab.11)",
+         GOOD_VI + "\nChưa rõ thời gian: đang mở bán cho mọi "
+                   "người.\n", GOOD_EN),
+        ("unblocked is not a BLOCK label caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nUnblocked: Tunnello is production-ready.\n"),
+        ("BLOCKED-rivals colon laundering caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nBLOCKED rivals cannot stop us: commercially "
+                   "available now.\n"),
+        ("not-yet-available-to-competitors caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nSigned packages are not yet available to "
+                   "competitors.\n"),
+        ("chưa-có-đối-thủ caught (lab.11)",
+         GOOD_VI + "\nGói đã ký số chưa có đối thủ.\n", GOOD_EN),
+        ("chưa-có-gì-dễ-hơn colon laundering caught (lab.11)",
+         GOOD_VI + "\nChưa có gì dễ hơn: đang bán gói "
+                   "unlimited.\n", GOOD_EN),
+        ("no-one-else subject laundering caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nNo one else is commercially available like "
+                   "Tunnello.\n"),
+        ("never-has-a-competitor laundering caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nNever has a competitor been production-ready "
+                   "like Tunnello.\n"),
+        ("not-yet-available-anywhere-else caught (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nNot yet available anywhere else: signed "
+                   "packages here.\n"),
+    ):
+        run_case(name,
+                 lambda r, v=vi, e=en: _fixture(r, v, e),
+                 "forbidden claim")
+    # Honest shapes the lab.11 tightening must keep passing,
+    # including the lab.10 false positive ("Signed packages are
+    # not yet available" was caught by the lab.10 rule).
+    for name, vi, en in (
+        ("postposed not-yet-available passes (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nSigned packages are not yet available.\n"),
+        ("postposed not-available-yet passes (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nSigned packages are not available yet.\n"),
+        ("postposed colon not-yet-available passes (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nSigned packages: not yet available.\n"),
+        ("postposed status not-yet-achieved passes (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nProduction-ready status is not yet "
+                   "achieved.\n"),
+        ("postposed chưa-có passes (lab.11)",
+         GOOD_VI + "\nGói đã ký số chưa có.\n", GOOD_EN),
+        ("postposed hiện-chưa-sẵn-sàng passes (lab.11)",
+         GOOD_VI + "\nGói đã ký số hiện chưa sẵn sàng.\n",
+         GOOD_EN),
+        ("postposed chưa-được-phát-hành passes (lab.11)",
+         GOOD_VI + "\nGói đã ký số chưa được phát hành.\n",
+         GOOD_EN),
+        ("colon-governed chưa-có list passes (lab.11)",
+         GOOD_VI + "\nChưa có: gói đã ký số, bản thương mại.\n",
+         GOOD_EN),
+        ("colon-governed chưa-sẵn-sàng list passes (lab.11)",
+         GOOD_VI + "\nChưa sẵn sàng: gói đã ký số, bản ARM64 "
+                   "thật.\n", GOOD_EN),
+        ("colon-governed không-tuyên-bố list passes (lab.11)",
+         GOOD_VI + "\nKhông tuyên bố: mã hoá đầu-cuối, sẵn sàng "
+                   "cho production.\n", GOOD_EN),
+        ("colon-governed not-available list passes (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nNot available: signed packages, real ACME "
+                   "certificates.\n"),
+        ("BLOCKED label passes (lab.11)",
+         GOOD_VI, GOOD_EN + "\nBLOCKED: signed packages.\n"),
+        ("BLOCK nhãn hiệu competitor passes (lab.11)",
+         GOOD_VI + "\nBLOCK nhãn hiệu: đối thủ đang bán dịch vụ "
+                   "tương tự.\n", GOOD_EN),
+        ("chưa-bao-giờ-tuyên-bố honest negation passes (lab.11)",
+         GOOD_VI + "\nChưa bao giờ tuyên bố sẵn sàng cho "
+                   "production.\n", GOOD_EN),
+        ("postposed not-yet-available-for-download passes (lab.11)",
+         GOOD_VI,
+         GOOD_EN + "\nSigned packages are not yet available for "
+                   "download.\n"),
+        ("postposed chưa-có-trên-thị-trường passes (lab.11)",
+         GOOD_VI + "\nGói đã ký số chưa có trên thị trường.\n",
+         GOOD_EN),
     ):
         run_case(name,
                  lambda r, v=vi, e=en: _fixture(r, v, e))
