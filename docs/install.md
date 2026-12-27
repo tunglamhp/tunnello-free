@@ -308,6 +308,12 @@ Sao lưu định kỳ những thứ này (thiếu một thứ là khôi phục k
   file riêng ngoài state, nhạy cảm nhất trong các mục này.
 - **File khoá portal MFA** (`--portal-mfa-key-file`, mode 600) nếu
   bật cổng khách — mất khoá là khách đã bật MFA không đăng nhập được.
+- **File mật khẩu admin + TOTP admin** (`--admin-password-file`,
+  `--admin-totp-file` và `--admin-totp-key-file` nếu dùng, mode 600)
+  nếu bật dashboard — mất là không đăng nhập quản trị được như cũ.
+- **Key + secret Porkbun** (`--porkbun-key-file` +
+  `--porkbun-secret-file`, mode 600) nếu dùng Porkbun thay cho file
+  dns-token Cloudflare ở trên — cần cả hai mới gia hạn được cert.
 - **File token phía client** (mode 600) trên từng máy client.
 
 ```bash
@@ -319,9 +325,11 @@ tunnello-broker store restore --from store-2026-12-27.db --db /var/lib/tunnello/
 ```
 
 Thứ tự khôi phục: dừng broker → khôi phục kho bằng lệnh trên → đặt lại
-config/ACME state/cert/file DNS token/file khoá portal MFA với đúng
-mode (config + file token + dns-token + khoá portal MFA 600, state
-ACME 0700) → khởi động broker → chạy doctor (mục trên) và kiểm một
+config/ACME state/cert/file DNS token (hoặc key+secret Porkbun)/
+file khoá portal MFA/file mật khẩu+TOTP admin với đúng mode (config
++ file token + dns-token/Porkbun + khoá portal MFA + mật khẩu/TOTP
+admin 600, state ACME 0700) → khởi động broker → chạy doctor
+(mục trên) và kiểm một
 tunnel thật. Chi tiết hai máy/snapshot + promote: [ha.md](ha.md).
 
 Cảnh báo thẳng:
@@ -335,7 +343,8 @@ Cảnh báo thẳng:
   không tự hạ cấp: khôi phục bằng bản broker bằng hoặc mới hơn bản đã
   tạo bản sao lưu.
 - Bản sao lưu chứa metadata nhạy cảm (slug, tài khoản, audit) cùng
-  các bí mật riêng (file DNS token ACME, khoá portal MFA, khoá
+  các bí mật riêng (file DNS token ACME hoặc key+secret Porkbun,
+  khoá portal MFA, mật khẩu/TOTP admin, khoá
   account/cert trong state ACME): **mã hoá bản sao lưu và giữ
   offline**, mode 600,
   không để cạnh máy đang chạy. Thử khôi phục định kỳ vào máy/thư mục

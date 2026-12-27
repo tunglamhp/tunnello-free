@@ -114,8 +114,9 @@ công bố đều là loopback cùng máy, WebSocket không TLS, ghi kèm điề
 kiện trong claim-register. Ai trích số đó thành tốc độ Internet là
 trích sai.
 
-**Có miễn phí/băng thông vô hạn không?** Không tuyên bố như vậy. Lõi
-MIT tự host trên VPS của bạn; băng thông là của VPS và hạn mức token
+**Có miễn phí không?** Không tuyên bố miễn phí vĩnh viễn hay
+băng thông vô hạn. Lõi MIT tự host trên VPS của bạn; băng thông
+là của VPS và hạn mức token
 do người vận hành đặt. Chưa có gói hosted để bán, chưa thu tiền.
 
 **Dữ liệu của tôi có bị xem không?** Broker chấm dứt TLS: lưu lượng
@@ -127,5 +128,6 @@ trùng tên Tunnello/Tunnelo, chưa luật sư clearance) nên hosted sale
 NO-GO, chưa thu tiền. Hiện chỉ tự host lõi MIT trên VPS của bạn.
 
 **Khôi phục từ bản sao lưu thế nào?** Dừng broker, `store restore`
-kho SQLite, đặt lại config/state ACME đúng mode, khởi động, chạy
+kho SQLite, đặt lại config/state ACME/file dns-token/khoá portal
+MFA đúng mode, khởi động, chạy
 doctor. RPO bằng tuổi bản sao lưu; chi tiết ở [install.md](install.md).
