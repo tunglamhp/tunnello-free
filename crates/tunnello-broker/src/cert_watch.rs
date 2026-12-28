@@ -21,8 +21,27 @@
 //! Any failure keeps the previous certificate serving, records the
 //! error for doctor/dashboard, bumps the reload-failed metric and logs
 //! a warning with the fixed slot label only (no hostname, path or key
-//! material). The listener never goes down and established connections
-//! are untouched — only new handshakes see the swapped certificate.
+//! material). Load errors are fixed categories plus the I/O error
+//! kind, never the operator's file paths or file contents, so the
+//! same string is safe in the log, `cert_status()` and the dashboard
+//! (lab.14 lane B). The listener never goes down and established
+//! connections are untouched — only new handshakes see the swapped
+//! certificate.
+//!
+//! A custom-domain slot deliberately requires the exact domain in
+//! the SANs: a parent wildcard (`*.example.com` for
+//! `shop.example.com`) is rejected even though TLS clients would
+//! accept it. The exact-name check is the only mechanism proving the
+//! installed key is scoped to that one tenant — accepting a wildcard
+//! would let a shared parent key (broader than any single tenant,
+//! and for a parent zone whose ownership the broker never verified:
+//! domain verification proves the exact domain only) be installed
+//! into one tenant's slot, and a compromise of that slot would then
+//! endanger every sibling. SNI selection itself is exact-match, so
+//! the wildcard would not be *presented* cross-tenant today, but
+//! scoping is not traded for that convenience without evidence of
+//! operator need (lab.14 lane B decision; per-slot independence and
+//! cross-tenant rejection are proven in `tests/cert_reload.rs`).
 //!
 //! Startup is deliberately more forgiving than reload, matching the
 //! pre-lab.13 behaviour operators may rely on: an expired or
@@ -239,28 +258,37 @@ fn hash_pair(cert_pem: &[u8], key_pem: &[u8]) -> [u8; 32] {
 
 /// Read + parse + key-match a cert/key pair from disk. Validity and
 /// SAN rules are the caller's (startup forgiving, reload strict).
-fn load_pair(tls: &TlsConfig) -> Result<LoadedPair, BrokerError> {
+///
+/// Error strings are fixed categories prefixed with the slot label:
+/// they must never contain the operator's file paths, hostnames or
+/// any file content, because the same string reaches the broker log,
+/// `cert_status()` and the dashboard (lab.14 lane B). The I/O error
+/// kind (`NotFound`, `PermissionDenied`, …) is kept so the operator
+/// can still tell a missing file from an unreadable one.
+fn load_pair(label: &str, tls: &TlsConfig) -> Result<LoadedPair, BrokerError> {
     use rustls::pki_types::pem::PemObject as _;
     let cert_pem = fs::read(&tls.cert_pem).map_err(|e| {
-        BrokerError::Tls(format!("cannot open cert {}: {e}", tls.cert_pem.display()))
+        BrokerError::Tls(format!("{label}: cannot read cert file ({:?})", e.kind()))
     })?;
     let key_pem = fs::read(&tls.key_pem)
-        .map_err(|e| BrokerError::Tls(format!("cannot open key {}: {e}", tls.key_pem.display())))?;
+        .map_err(|e| BrokerError::Tls(format!("{label}: cannot read key file ({:?})", e.kind())))?;
     let source_hash = hash_pair(&cert_pem, &key_pem);
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(&cert_pem)
             .collect::<Result<_, _>>()
-            .map_err(|e| BrokerError::Tls(format!("cannot parse cert PEM: {e}")))?;
+            .map_err(|_| BrokerError::Tls(format!("{label}: cannot parse cert PEM")))?;
     if certs.is_empty() {
-        return Err(BrokerError::Tls("no certificates in cert PEM".to_string()));
+        return Err(BrokerError::Tls(format!(
+            "{label}: no certificates in cert PEM"
+        )));
     }
     // Every certificate in the chain must parse as X.509, not just the
     // leaf: a garbage intermediate would fail every client handshake.
     let mut window = None;
     let mut dns_names = Vec::new();
     for (idx, cert) in certs.iter().enumerate() {
-        let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|e| {
-            BrokerError::Tls(format!("cannot parse certificate #{idx} as X.509: {e}"))
+        let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|_| {
+            BrokerError::Tls(format!("{label}: cannot parse certificate #{idx} as X.509"))
         })?;
         if idx == 0 {
             window = Some(CertWindow {
@@ -277,12 +305,12 @@ fn load_pair(tls: &TlsConfig) -> Result<LoadedPair, BrokerError> {
         }
     }
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_pem)
-        .map_err(|e| BrokerError::Tls(format!("cannot parse key PEM: {e}")))?;
+        .map_err(|_| BrokerError::Tls(format!("{label}: cannot parse key PEM")))?;
     // from_der verifies the key matches the end-entity certificate.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let certified = rustls::sign::CertifiedKey::from_der(certs, key, &provider)
-        .map_err(|e| BrokerError::Tls(format!("tls cert/key mismatch: {e}")))?;
+        .map_err(|_| BrokerError::Tls(format!("{label}: tls cert/key mismatch")))?;
     Ok(LoadedPair {
         key: Arc::new(certified),
         window: window.expect("non-empty chain sets the leaf window"),
@@ -299,7 +327,7 @@ impl CertSlot {
         tls: &TlsConfig,
         expected_names: Vec<String>,
     ) -> Result<Arc<Self>, BrokerError> {
-        let loaded = load_pair(tls)?;
+        let loaded = load_pair(label, tls)?;
         let now = now_unix_secs();
         let tier = expiry_tier(loaded.window, now);
         if tier != ExpiryTier::Ok {
@@ -435,8 +463,9 @@ impl CertSlot {
         // poll path and once per explicit signal.
         let raw = match (fs::read(&self.tls.cert_pem), fs::read(&self.tls.key_pem)) {
             (Ok(cert), Ok(key)) => Ok(hash_pair(&cert, &key)),
-            (Err(e), _) => Err(format!("cannot read cert file: {e}")),
-            (_, Err(e)) => Err(format!("cannot read key file: {e}")),
+            // Kind only, never the path (see `load_pair`).
+            (Err(e), _) => Err(format!("cannot read cert file ({:?})", e.kind())),
+            (_, Err(e)) => Err(format!("cannot read key file ({:?})", e.kind())),
         };
         let candidate_hash = match raw {
             Ok(hash) => hash,
@@ -469,7 +498,7 @@ impl CertSlot {
             }
             state.pending = None;
         }
-        let loaded = match load_pair(&self.tls) {
+        let loaded = match load_pair(self.label, &self.tls) {
             Ok(loaded) => loaded,
             Err(e) => {
                 return self.reject(candidate_hash, e.to_string(), false, immediate, now_unix)
@@ -734,5 +763,80 @@ mod tests {
         }
         let future = window(now + DAY_SECONDS, now + 90 * DAY_SECONDS);
         assert_eq!(expiry_tier(future, now), ExpiryTier::NotYetValid);
+    }
+
+    /// Lab.14 lane B: load errors reach the log, `cert_status()` and
+    /// the dashboard, so they must be fixed categories — never the
+    /// operator's paths or any file content (a marker planted in the
+    /// directory name and in the broken key file must not surface).
+    #[test]
+    fn load_pair_errors_never_contain_paths_or_file_content() {
+        let marker = "OPERATOR-SECRET-MARKER";
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-cert-watch-{marker}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tls = TlsConfig {
+            cert_pem: dir.join("fullchain.pem"),
+            key_pem: dir.join("privkey.pem"),
+        };
+
+        // Missing files: kind only, no path.
+        let err = match load_pair("ws", &tls) {
+            Ok(_) => panic!("missing files must refuse"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("ws: cannot read cert file"), "{err}");
+        assert!(!err.contains(marker), "path leaked: {err}");
+        assert!(!err.contains("fullchain"), "path leaked: {err}");
+
+        // Broken cert PEM whose content carries the marker.
+        std::fs::write(
+            &tls.cert_pem,
+            format!("-----BEGIN CERTIFICATE-----\n{marker}\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        std::fs::write(&tls.key_pem, "not a key").unwrap();
+        let err = match load_pair("admin", &tls) {
+            Ok(_) => panic!("broken PEM must refuse"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("cannot parse cert PEM"), "{err}");
+        assert!(!err.contains(marker), "file content leaked: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lab.14 lane B decision, pinned: a custom slot requires the
+    /// exact domain — a parent wildcard does not cover it (see the
+    /// module docs for the tenant-scoping reasoning), while the
+    /// HTTPS default still requires base + its own wildcard exactly.
+    #[test]
+    fn missing_names_rejects_parent_wildcard_for_custom_domain() {
+        let custom = vec!["shop-a.example.com".to_string()];
+        assert_eq!(
+            missing_names(&custom, &["*.example.com".to_string()]),
+            vec!["shop-a.example.com"],
+            "parent wildcard must not cover a custom domain"
+        );
+        assert_eq!(
+            missing_names(&custom, &["shop-b.example.com".to_string()]),
+            vec!["shop-a.example.com"],
+            "a sibling tenant's exact name must not cover this domain"
+        );
+        assert!(missing_names(&custom, &["shop-a.example.com".to_string()]).is_empty());
+
+        let default = vec!["tunnels.test".to_string(), "*.tunnels.test".to_string()];
+        assert!(missing_names(
+            &default,
+            &["tunnels.test".to_string(), "*.tunnels.test".to_string()]
+        )
+        .is_empty());
+        assert_eq!(
+            missing_names(&default, &["*.tunnels.test".to_string()]),
+            vec!["tunnels.test"],
+            "wildcard alone does not cover the apex"
+        );
     }
 }
