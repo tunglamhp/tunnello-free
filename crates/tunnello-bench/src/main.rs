@@ -8,6 +8,13 @@
 //!   c. 1,000 stream open/close (batches of 100 concurrent, echo verified)
 //!      with fd count and RSS before/after
 //!   d. Reconnect after broker restart on the same ports
+//!   e. SQLite audit-prune delete with `secure_delete` ON vs OFF
+//!      (lab.14: the bundled SQLite gained `SQLITE_SECURE_DELETE` in
+//!      lab.13 and the prune cost was never measured). Same bundled
+//!      SQLite + trim flags as the broker, WAL + synchronous=FULL like
+//!      the broker store, fresh DB per run, pragma read back and
+//!      verified. Measurement only, no threshold: the shipped default
+//!      stays ON regardless of the ratio.
 //!
 //! Thresholds (Wave 1 QC contract QC-08..QC-10, fixed before measuring):
 //!   added p95 <= 5 ms, 1 stream >= 200 Mbit/s, 100 streams >= 500 Mbit/s,
@@ -228,6 +235,137 @@ async fn stream_churn(tcp_addr: SocketAddr, total: usize, batch: usize) -> Resul
     Ok(started.elapsed().as_secs_f64())
 }
 
+/// One audit-prune delete on a fresh DB: insert `rows` audit-like rows
+/// (untimed), then time `DELETE ... WHERE ts < cutoff` removing half.
+/// Returns (delete_ms, db_bytes_after). Broker store pragmas: WAL,
+/// synchronous=FULL, foreign_keys=ON.
+fn sqlite_prune_once(rows: usize, secure_delete: bool, tag: &str) -> Result<(f64, u64), BoxError> {
+    let dir =
+        std::env::temp_dir().join(format!("tunnello-bench-prune-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let db_path = dir.join("prune.db");
+    let result = (|| -> Result<(f64, u64), BoxError> {
+        let mut conn = rusqlite::Connection::open(&db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(
+            None,
+            "secure_delete",
+            if secure_delete { "ON" } else { "OFF" },
+        )?;
+        let readback: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+        if readback != i64::from(secure_delete) {
+            return Err(format!(
+                "secure_delete pragma readback {readback}, expected {}",
+                i64::from(secure_delete)
+            )
+            .into());
+        }
+        conn.execute_batch(
+            "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, \
+             actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL); \
+             CREATE INDEX audit_log_ts ON audit_log(ts);",
+        )?;
+        let detail = "x".repeat(200);
+        {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO audit_log (ts, actor, action, detail) \
+                     VALUES (?1, 'bench', 'prune-bench', ?2)",
+                )?;
+                for i in 0..rows {
+                    stmt.execute(rusqlite::params![i as i64, detail])?;
+                }
+            }
+            tx.commit()?;
+        }
+        // Settle WAL into the main file so the timed delete starts from
+        // the same on-disk state in both modes.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let cutoff = (rows / 2) as i64;
+        let started = Instant::now();
+        let deleted = conn.execute("DELETE FROM audit_log WHERE ts < ?1", [cutoff])?;
+        let delete_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if deleted != rows / 2 {
+            return Err(format!("prune deleted {deleted}, expected {}", rows / 2).into());
+        }
+        let remaining: i64 = conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
+        if remaining != (rows - rows / 2) as i64 {
+            return Err(format!("prune remaining {remaining}").into());
+        }
+        drop(conn);
+        let bytes = std::fs::metadata(&db_path)?.len();
+        Ok((delete_ms, bytes))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// Prune A/B, alternating mode order per run to cancel order bias.
+fn sqlite_prune_bench(runs: usize, quick: bool) -> Result<serde_json::Value, BoxError> {
+    let rows = if quick { 5_000 } else { 50_000 };
+    let mut on_ms = Vec::new();
+    let mut off_ms = Vec::new();
+    let mut run_rows = Vec::new();
+    for run in 0..runs {
+        let order: [bool; 2] = if run % 2 == 0 {
+            [true, false]
+        } else {
+            [false, true]
+        };
+        let mut row = serde_json::json!({"run": run + 1, "rows": rows, "deleted": rows / 2});
+        for secure in order {
+            let (ms, bytes) = sqlite_prune_once(
+                rows,
+                secure,
+                &format!("r{}-{}", run + 1, if secure { "on" } else { "off" }),
+            )?;
+            if secure {
+                on_ms.push(ms);
+                row["secure_delete_on_ms"] = serde_json::json!(ms);
+                row["db_bytes_after_on"] = serde_json::json!(bytes);
+            } else {
+                off_ms.push(ms);
+                row["secure_delete_off_ms"] = serde_json::json!(ms);
+                row["db_bytes_after_off"] = serde_json::json!(bytes);
+            }
+        }
+        println!(
+            "sqlite prune run {}: {} rows, delete {} | secure_delete ON {:.1} ms | OFF {:.1} ms",
+            run + 1,
+            rows,
+            rows / 2,
+            row["secure_delete_on_ms"].as_f64().unwrap(),
+            row["secure_delete_off_ms"].as_f64().unwrap(),
+        );
+        run_rows.push(row);
+    }
+    let med_on = median(&on_ms);
+    let med_off = median(&off_ms);
+    println!(
+        "sqlite prune medians: ON {med_on:.1} ms vs OFF {med_off:.1} ms \
+         (ratio {:.2}x; measurement only, shipped default stays ON)",
+        if med_off > 0.0 {
+            med_on / med_off
+        } else {
+            f64::NAN
+        }
+    );
+    Ok(serde_json::json!({
+        "rows": rows,
+        "deleted_per_run": rows / 2,
+        "pragmas": "journal_mode=WAL synchronous=FULL foreign_keys=ON; secure_delete toggled by pragma, readback verified",
+        "runs": run_rows,
+        "median_secure_delete_on_ms": med_on,
+        "median_secure_delete_off_ms": med_off,
+        "median_ratio_on_over_off": if med_off > 0.0 { med_on / med_off } else { f64::NAN },
+        "threshold": null,
+    }))
+}
+
 #[tokio::main]
 async fn main() {
     let code = match run().await {
@@ -425,6 +563,10 @@ async fn run() -> Result<i32, BoxError> {
         }));
     }
 
+    // (e) SQLite audit-prune SECURE_DELETE A/B (blocking I/O; runs after
+    // the tunnel measurements so it cannot pollute them).
+    let sqlite_prune = sqlite_prune_bench(args.runs, args.quick)?;
+
     let load_end = load1();
     let broker_stats = stack.broker.as_ref().map(|b| b.stats()).unwrap_or_default();
     stack.stop().await;
@@ -538,6 +680,12 @@ async fn run() -> Result<i32, BoxError> {
         "throughput_100_streams": thr100_runs,
         "stream_churn": churn_runs,
         "reconnect": reconnect_runs,
+        "sqlite_prune_secure_delete": sqlite_prune,
+        // Conditions for reproducibility (lab.14): scripts/bench.sh
+        // exports the git revision; direct runs record null rather
+        // than guessing. Loopback only -- never an Internet claim.
+        "git_rev": std::env::var("TUNNELLO_BENCH_GIT_REV").ok(),
+        "conditions": "same-machine loopback, plain WS no TLS, broker+client+echo in-process; load1 recorded start/end; thresholds fixed before measuring (Wave 1 QC-08..QC-10)",
         "broker_stats_at_end": {
             "sessions": broker_stats.sessions,
             "streams": broker_stats.streams,
