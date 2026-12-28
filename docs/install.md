@@ -254,8 +254,12 @@ cert/key (mặc định 30 giây), ứng viên phải ổn định qua hai lần
 poll rồi qua kiểm parse/khớp key/còn hạn/SAN mới swap cho bắt tay
 mới, kết nối đang mở không bị cắt; ứng viên hỏng/hết hạn/lệch
 key/sai SAN bị từ chối, cert cũ vẫn phục vụ, lỗi hiện ở
-log/doctor/metrics/dashboard. Chưa có SIGHUP/control socket và
-chưa có ack cho hook. Export vẫn chỉ atomic **từng file**
+log/doctor/metrics/dashboard. Lab.14 lane A thêm **SIGHUP +
+ack**: export xong gửi SIGHUP (hoặc `systemctl reload`, unit mẫu
+có `ExecReload`) thì broker nạp ngay không chờ poll, ack dòng log
+`SIGHUP cert reload ack: ... generation=<n>` + gauge
+`tunnello_cert_generation`; ứng viên hỏng ack `rejected`, cert cũ
+vẫn phục vụ. Chưa có control socket. Export vẫn chỉ atomic **từng file**
 (temp-file + rename), không atomic theo cặp: crash giữa hai lần
 rename để lại cặp cert/key lệch trong thư mục export; broker đang
 chạy giữ cặp cũ trong bộ nhớ và từ chối ứng viên lệch, còn
@@ -472,8 +476,8 @@ Chưa chứng minh / BLOCK:
    (LE staging/production) và DNS wildcard thật đều chưa chạy
    (Pebble lab local đã chạy PASS, cert không được tin công khai).
 5. **Nạp nóng cert đã có từ lab.13** (poll 30 giây, tối đa hai chu
-   kỳ, fail-closed giữ cert cũ; cảnh báo hết hạn 45/14/3), nhưng
-   chưa có SIGHUP/ack cho hook export và chưa chứng minh với
-   chứng chỉ thật/ACME production.
+   kỳ, fail-closed giữ cert cũ; cảnh báo hết hạn 45/14/3) và
+   **SIGHUP + ack generation từ lab.14 lane A**, nhưng chưa chứng
+   minh với chứng chỉ thật/ACME production.
 6. Thời gian cài đo trong sandbox cùng máy, không phải thời gian tải
    qua Internet.

@@ -35,9 +35,26 @@
 //! Fail-critical, Prometheus alerts, log line once per tier crossing).
 //! The watcher also logs each tier crossing for the serving
 //! certificate, so a broker nobody scrapes still says something.
+//!
+//! Lab.14 lane A adds the operator trigger the lab.13 residual left
+//! open: SIGHUP (wired in the `serve` loop) reloads every slot
+//! immediately instead of waiting for the poll, and the attempt is
+//! acknowledged observably — per-slot generation counter (starts at
+//! 1, +1 per successful swap), reload counters, last-attempt time
+//! and last error in [`CertStatusInfo`], the
+//! `tunnello_cert_generation` gauge + `tunnello_cert_reloads_total`
+//! counter in metrics, and one ack log line per signal. The signal
+//! is the operator asserting the export hook finished both renames,
+//! so an immediate attempt skips the two-poll stability wait; every
+//! other validation is identical and fail-closed. An explicit signal
+//! always gets a terminal outcome per slot (unchanged / reloaded /
+//! rejected) and a rejected candidate is counted per signal, while
+//! the poll watcher still de-duplicates the same bad files between
+//! signals. Poll and signal attempts are serialised per slot, so
+//! they can never race a swap.
 
 use std::fs;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use sha2::{Digest, Sha256};
 use tunnello_obs::CertWindow;
@@ -89,11 +106,67 @@ pub struct CertStatusInfo {
     pub label: &'static str,
     pub not_before_unix: i64,
     pub not_after_unix: i64,
+    /// Serving generation: 1 for the certificate loaded at startup,
+    /// +1 per successful hot-reload swap. This is the ack a reload
+    /// hook watches (via metrics/log/status) after sending SIGHUP:
+    /// generation moved = the new pair is serving.
+    pub generation: u64,
     pub reloads_ok: u64,
     pub reloads_failed: u64,
+    /// When the last reload attempt finished (swap, rejection, or an
+    /// explicit SIGHUP that found the files unchanged). `None` until
+    /// the first attempt after startup.
+    pub last_reload_attempt_unix: Option<i64>,
     /// Why the last reload candidate was rejected, if it was. Cleared
     /// by the next successful reload.
     pub last_reload_error: Option<String>,
+}
+
+/// Terminal outcome of one explicit (SIGHUP) reload attempt for one
+/// slot. Every signal produces exactly one outcome per slot, so the
+/// hook/operator ack is never ambiguous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertReloadOutcome {
+    /// Files on disk are exactly the pair already serving.
+    Unchanged,
+    /// A validated new pair was swapped in for new handshakes.
+    Reloaded,
+    /// Candidate failed validation; previous certificate kept.
+    Rejected,
+}
+
+impl CertReloadOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::Reloaded => "reloaded",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Per-slot ack of an explicit reload attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertReloadSlotReport {
+    pub label: &'static str,
+    pub outcome: CertReloadOutcome,
+    /// Serving generation after the attempt.
+    pub generation: u64,
+    /// Rejection reason when `outcome == Rejected` (fixed slot label
+    /// context only; never hostname/key material).
+    pub error: Option<String>,
+}
+
+/// Ack of one explicit reload of every slot (one SIGHUP).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CertReloadReport {
+    pub slots: Vec<CertReloadSlotReport>,
+}
+
+impl CertReloadReport {
+    pub fn count(&self, outcome: CertReloadOutcome) -> usize {
+        self.slots.iter().filter(|s| s.outcome == outcome).count()
+    }
 }
 
 struct SlotState {
@@ -108,8 +181,10 @@ struct SlotState {
     /// Candidate hash seen on the previous poll, awaiting a second
     /// identical sighting before the reload attempt (stable pair).
     pending: Option<[u8; 32]>,
+    generation: u64,
     reloads_ok: u64,
     reloads_failed: u64,
+    last_attempt_unix: Option<i64>,
     last_error: Option<String>,
     /// Tier last logged for the serving certificate (per fingerprint
     /// implicitly: a swap resets it, so the new cert is assessed).
@@ -122,6 +197,21 @@ pub(crate) struct CertSlot {
     tls: TlsConfig,
     expected_names: Vec<String>,
     state: RwLock<SlotState>,
+    /// Serialises reload attempts (poll watcher vs SIGHUP) so two
+    /// triggers can never interleave hash/load/swap on one slot.
+    reload_lock: Mutex<()>,
+}
+
+/// Internal attempt result: the poll watcher additionally has
+/// non-terminal states (candidate still stabilising, same bad files
+/// already counted) that an explicit signal never reports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Pending,
+    Duplicate,
+    Unchanged,
+    Reloaded,
+    Rejected,
 }
 
 impl std::fmt::Debug for CertSlot {
@@ -230,14 +320,17 @@ impl CertSlot {
             label,
             tls: tls.clone(),
             expected_names,
+            reload_lock: Mutex::new(()),
             state: RwLock::new(SlotState {
                 key: loaded.key,
                 window: loaded.window,
                 source_hash: loaded.source_hash,
                 last_rejected: None,
                 pending: None,
+                generation: 1,
                 reloads_ok: 0,
                 reloads_failed: 0,
+                last_attempt_unix: None,
                 last_error: None,
                 logged_tier: tier,
             }),
@@ -258,8 +351,10 @@ impl CertSlot {
             label: self.label,
             not_before_unix: state.window.not_before_unix,
             not_after_unix: state.window.not_after_unix,
+            generation: state.generation,
             reloads_ok: state.reloads_ok,
             reloads_failed: state.reloads_failed,
+            last_reload_attempt_unix: state.last_attempt_unix,
             last_reload_error: state.last_error.clone(),
         }
     }
@@ -268,15 +363,76 @@ impl CertSlot {
     /// tier crossings. Returns `Some(ok)` when a reload attempt was
     /// counted (for the metrics counter), `None` when nothing changed.
     pub(crate) fn poll(&self, now_unix: i64) -> Option<bool> {
-        let outcome = self.try_reload(now_unix);
+        let outcome = match self.try_reload(now_unix, false) {
+            Attempt::Reloaded => Some(true),
+            Attempt::Rejected => Some(false),
+            Attempt::Pending | Attempt::Duplicate | Attempt::Unchanged => None,
+        };
         self.warn_on_tier_crossing(now_unix);
         outcome
     }
 
-    fn try_reload(&self, now_unix: i64) -> Option<bool> {
+    /// Explicit reload now (SIGHUP): terminal outcome for the ack,
+    /// no two-poll stability wait — the signal means the export hook
+    /// finished. Validation and fail-closed behaviour are identical
+    /// to the poll path.
+    pub(crate) fn reload_now(&self, now_unix: i64) -> CertReloadSlotReport {
+        let outcome = match self.try_reload(now_unix, true) {
+            Attempt::Reloaded => CertReloadOutcome::Reloaded,
+            Attempt::Rejected => CertReloadOutcome::Rejected,
+            // Immediate attempts are always terminal: Pending and
+            // Duplicate only exist on the poll path.
+            Attempt::Unchanged | Attempt::Pending | Attempt::Duplicate => {
+                CertReloadOutcome::Unchanged
+            }
+        };
+        self.warn_on_tier_crossing(now_unix);
+        let status = self.status();
+        CertReloadSlotReport {
+            label: self.label,
+            outcome,
+            generation: status.generation,
+            error: if outcome == CertReloadOutcome::Rejected {
+                status.last_reload_error
+            } else {
+                None
+            },
+        }
+    }
+
+    fn try_reload(&self, now_unix: i64, immediate: bool) -> Attempt {
+        // One attempt at a time per slot: the poll watcher and a
+        // SIGHUP can arrive together and must not interleave.
+        let _guard = self.reload_lock.lock().unwrap();
+        // An immediate attempt re-reads a bounded number of times if
+        // the files change mid-read, then fails closed with a counted
+        // rejection instead of acking nothing. The poll path simply
+        // waits for the next tick.
+        for read_attempt in 0..3 {
+            match self.try_reload_once(now_unix, immediate) {
+                Attempt::Pending if immediate && read_attempt < 2 => continue,
+                Attempt::Pending if immediate => {
+                    return self.reject(
+                        [0u8; 32],
+                        "certificate files changed during reload; \
+                         keeping previous certificate"
+                            .to_string(),
+                        false,
+                        true,
+                        now_unix,
+                    );
+                }
+                other => return other,
+            }
+        }
+        unreachable!("bounded loop returns on the last attempt")
+    }
+
+    fn try_reload_once(&self, now_unix: i64, immediate: bool) -> Attempt {
         // Cheap change check first: hash the raw files. A read error
         // (files briefly missing mid-rotation) is a rejected
-        // candidate, counted/logged once per distinct error.
+        // candidate, counted/logged once per distinct error on the
+        // poll path and once per explicit signal.
         let raw = match (fs::read(&self.tls.cert_pem), fs::read(&self.tls.key_pem)) {
             (Ok(cert), Ok(key)) => Ok(hash_pair(&cert, &key)),
             (Err(e), _) => Err(format!("cannot read cert file: {e}")),
@@ -284,7 +440,7 @@ impl CertSlot {
         };
         let candidate_hash = match raw {
             Ok(hash) => hash,
-            Err(error) => return self.reject([0u8; 32], error, false),
+            Err(error) => return self.reject([0u8; 32], error, false, immediate, now_unix),
         };
         {
             let mut state = self.state.write().unwrap();
@@ -294,35 +450,43 @@ impl CertSlot {
                 state.last_rejected = None;
                 state.last_error = None;
                 state.pending = None;
-                return None;
-            }
-            if let Some((hash, _, retryable)) = &state.last_rejected {
-                if *hash == candidate_hash && !retryable {
-                    state.pending = None;
-                    return None;
+                if immediate {
+                    state.last_attempt_unix = Some(now_unix);
                 }
+                return Attempt::Unchanged;
             }
-            if state.pending != Some(candidate_hash) {
-                state.pending = Some(candidate_hash);
-                return None;
+            if !immediate {
+                if let Some((hash, _, retryable)) = &state.last_rejected {
+                    if *hash == candidate_hash && !retryable {
+                        state.pending = None;
+                        return Attempt::Duplicate;
+                    }
+                }
+                if state.pending != Some(candidate_hash) {
+                    state.pending = Some(candidate_hash);
+                    return Attempt::Pending;
+                }
             }
             state.pending = None;
         }
         let loaded = match load_pair(&self.tls) {
             Ok(loaded) => loaded,
-            Err(e) => return self.reject(candidate_hash, e.to_string(), false),
+            Err(e) => {
+                return self.reject(candidate_hash, e.to_string(), false, immediate, now_unix)
+            }
         };
         // Files may have changed again between the hash read and the
-        // load; only install exactly the bytes we hashed, otherwise
-        // wait for the next tick to see a stable pair.
+        // load; only install exactly the bytes we hashed.
         if loaded.source_hash != candidate_hash {
-            return None;
+            return Attempt::Pending;
         }
         if now_unix < loaded.window.not_before_unix {
             return self.reject(
                 candidate_hash,
                 "candidate certificate is not yet valid; keeping previous certificate".to_string(),
                 true,
+                immediate,
+                now_unix,
             );
         }
         if now_unix >= loaded.window.not_after_unix {
@@ -330,6 +494,8 @@ impl CertSlot {
                 candidate_hash,
                 "candidate certificate is expired; keeping previous certificate".to_string(),
                 false,
+                immediate,
+                now_unix,
             );
         }
         let missing = missing_names(&self.expected_names, &loaded.dns_names);
@@ -342,48 +508,68 @@ impl CertSlot {
                     missing.len()
                 ),
                 false,
+                immediate,
+                now_unix,
             );
         }
         let days = (loaded.window.not_after_unix - now_unix).div_euclid(DAY_SECONDS);
         let mut state = self.state.write().unwrap();
-        // Another tick cannot race (single watcher), but a swap must
-        // never install over a newer serving hash blindly.
         if state.source_hash == candidate_hash {
-            return None;
+            if immediate {
+                state.last_attempt_unix = Some(now_unix);
+            }
+            return Attempt::Unchanged;
         }
         state.key = loaded.key;
         state.window = loaded.window;
         state.source_hash = loaded.source_hash;
         state.last_rejected = None;
         state.last_error = None;
+        state.generation += 1;
         state.reloads_ok += 1;
+        state.last_attempt_unix = Some(now_unix);
         state.logged_tier = expiry_tier(loaded.window, now_unix);
+        let generation = state.generation;
+        drop(state);
         eprintln!(
-            "tunnello-broker: {} certificate hot-reloaded (valid {days} more day(s)); \
-             new handshakes use it, open connections are untouched",
+            "tunnello-broker: {} certificate hot-reloaded (generation {generation}, \
+             valid {days} more day(s)); new handshakes use it, open connections \
+             are untouched",
             self.label
         );
-        Some(true)
+        Attempt::Reloaded
     }
 
     /// Record a rejected candidate: keep serving, count + log once
-    /// per distinct (hash, error).
-    fn reject(&self, hash: [u8; 32], error: String, retryable: bool) -> Option<bool> {
+    /// per distinct (hash, error) on the poll path; an explicit
+    /// signal (`force`) is always counted so its ack is unambiguous.
+    fn reject(
+        &self,
+        hash: [u8; 32],
+        error: String,
+        retryable: bool,
+        force: bool,
+        now_unix: i64,
+    ) -> Attempt {
         let mut state = self.state.write().unwrap();
-        if let Some((prev_hash, prev_error, _)) = &state.last_rejected {
-            if *prev_hash == hash && *prev_error == error {
-                return None;
+        if !force {
+            if let Some((prev_hash, prev_error, _)) = &state.last_rejected {
+                if *prev_hash == hash && *prev_error == error {
+                    return Attempt::Duplicate;
+                }
             }
         }
         state.last_rejected = Some((hash, error.clone(), retryable));
         state.last_error = Some(error.clone());
         state.reloads_failed += 1;
+        state.last_attempt_unix = Some(now_unix);
+        drop(state);
         eprintln!(
             "tunnello-broker: WARNING {} certificate reload rejected, \
              previous certificate still serving: {error}",
             self.label
         );
-        Some(false)
+        Attempt::Rejected
     }
 
     fn warn_on_tier_crossing(&self, now_unix: i64) {
@@ -465,6 +651,26 @@ impl CertWatch {
 
     pub(crate) fn statuses(&self) -> Vec<CertStatusInfo> {
         self.slots.iter().map(|slot| slot.status()).collect()
+    }
+
+    /// Explicit reload of every slot (one SIGHUP): terminal ack per
+    /// slot, in slot order.
+    pub(crate) fn reload_now(&self, now_unix: i64) -> CertReloadReport {
+        CertReloadReport {
+            slots: self
+                .slots
+                .iter()
+                .map(|slot| slot.reload_now(now_unix))
+                .collect(),
+        }
+    }
+
+    /// Sum of per-slot generations: the aggregate ack gauge. It
+    /// moves by exactly one per successful slot swap and never
+    /// decreases, so a hook can record it before SIGHUP and wait for
+    /// it to move (or for the failed counter to move instead).
+    pub(crate) fn generation_total(&self) -> u64 {
+        self.slots.iter().map(|slot| slot.status().generation).sum()
     }
 }
 

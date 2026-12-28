@@ -218,7 +218,9 @@ tunnello-broker serve --db <sqlite> --base-domain <domain> \
   được, khớp key, còn hạn và SAN phủ đúng tên miền mới được swap cho
   bắt tay mới; hỏng/hết hạn/lệch key/sai SAN thì giữ chứng chỉ cũ
   phục vụ, ghi log + doctor/metrics báo lỗi nạp, kết nối đang mở
-  không bị cắt. Sau khi thay file, kiểm chứng bắt tay HTTPS với SNI
+  không bị cắt. Gửi SIGHUP sau khi thay file (lab.14) thì nạp ngay
+  không chờ poll và ack `generation` trong log/metrics. Sau khi
+  thay file, kiểm chứng bắt tay HTTPS với SNI
   đúng tên miền trình cert mới còn hạn và SNI lạ vẫn bị huỷ bắt tay.
   Cảnh báo hết hạn ở ngưỡng 45/14/3 ngày qua doctor, `/metrics`,
   health, dashboard và log broker. Broker không tự cấp/gia hạn

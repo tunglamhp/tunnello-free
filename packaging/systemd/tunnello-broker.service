@@ -14,6 +14,9 @@ User=tunnello
 Group=tunnello
 EnvironmentFile=/etc/tunnello/broker.env
 ExecStart=/opt/tunnello/current/bin/tunnello-broker $TUNNELLO_BROKER_ARGS
+# systemctl reload = SIGHUP: broker reloads TLS certificates now
+# (validated, fail-closed) and acks in the log + cert metrics.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=15s
