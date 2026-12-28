@@ -201,8 +201,14 @@ impl OidcConfig {
             ));
         }
         if let Some(ca) = &self.ca_pem {
-            let pem = std::fs::read(ca)
-                .map_err(|e| bad(&format!("cannot read CA file {}: {e}", ca.display())))?;
+            let pem = crate::capped_file::read_capped(ca, crate::capped_file::MAX_CA_PEM_BYTES)
+                .map_err(|e| {
+                    bad(&crate::capped_file::capped_error_message(
+                        "CA",
+                        crate::capped_file::MAX_CA_PEM_BYTES,
+                        &e,
+                    ))
+                })?;
             if !pem.windows(27).any(|w| w == b"-----BEGIN CERTIFICATE-----") {
                 return Err(bad("CA file contains no PEM certificate"));
             }
@@ -826,7 +832,10 @@ fn tls_client_config(config: &OidcConfig) -> Result<Arc<rustls::ClientConfig>, S
     let mut roots = rustls::RootCertStore::empty();
     match &config.ca_pem {
         Some(path) => {
-            let pem = std::fs::read(path).map_err(|_| SsoError::Config)?;
+            // Size-capped like every operator file (lab.17
+            // lane A); any failure stays the fixed Config error.
+            let pem = crate::capped_file::read_capped(path, crate::capped_file::MAX_CA_PEM_BYTES)
+                .map_err(|_| SsoError::Config)?;
             use rustls::pki_types::pem::PemObject as _;
             let mut added = 0usize;
             for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&pem) {
@@ -1140,10 +1149,15 @@ impl TotpGuard {
     pub fn load(config: &TotpConfig) -> Result<Self, BrokerError> {
         let bad = |msg: String| BrokerError::Config(format!("TOTP config: {msg}"));
         let key = read_totp_key(&config.key_file)?;
-        let raw = std::fs::read_to_string(&config.secret_file).map_err(|e| {
-            bad(format!(
-                "cannot read TOTP secret file {}: {e}",
-                config.secret_file.display()
+        let raw = crate::capped_file::read_capped_string(
+            &config.secret_file,
+            crate::capped_file::MAX_SECRET_FILE_BYTES,
+        )
+        .map_err(|e| {
+            bad(crate::capped_file::capped_error_message(
+                "TOTP secret",
+                crate::capped_file::MAX_SECRET_FILE_BYTES,
+                &e,
             ))
         })?;
         let file: TotpFile = serde_json::from_str(&raw)
@@ -1236,13 +1250,19 @@ pub fn totp_code(secret: &[u8], counter: u64) -> String {
     )
 }
 
-fn read_totp_key(path: &PathBuf) -> Result<[u8; 32], BrokerError> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        BrokerError::Config(format!(
-            "TOTP config: cannot read key file {}: {e}",
-            path.display()
-        ))
-    })?;
+fn read_totp_key(path: &std::path::Path) -> Result<[u8; 32], BrokerError> {
+    let raw =
+        crate::capped_file::read_capped_string(path, crate::capped_file::MAX_SECRET_FILE_BYTES)
+            .map_err(|e| {
+                BrokerError::Config(format!(
+                    "TOTP config: {}",
+                    crate::capped_file::capped_error_message(
+                        "key",
+                        crate::capped_file::MAX_SECRET_FILE_BYTES,
+                        &e,
+                    )
+                ))
+            })?;
     let bytes = STANDARD
         .decode(raw.trim())
         .map_err(|_| BrokerError::Config("TOTP config: key file is not base64".into()))?;

@@ -16,7 +16,9 @@
 //!   not-yet-valid candidate is never installed);
 //! - the leaf SANs cover every expected name for the slot (base +
 //!   wildcard for the HTTPS default, the domain for a custom slot;
-//!   slots without a known name skip this check).
+//!   the ws/admin slots check the operator-configured expected
+//!   names when set — lab.17 lane B — and skip the check when the
+//!   operator configured none, exactly as before).
 //!
 //! Both PEM files are read under a hard size cap (cert chain
 //! 256 KiB, private key 64 KiB — see `MAX_CERT_PEM_BYTES` /
@@ -78,14 +80,33 @@
 //! the poll watcher still de-duplicates the same bad files between
 //! signals. Poll and signal attempts are serialised per slot, so
 //! they can never race a swap.
+//!
+//! Lab.17 lane B closes two residuals of that ack. First, the
+//! generation gauge is now also per slot
+//! (`tunnello_cert_slot_generation{slot}`): fixed slots by name,
+//! custom slots as `https-custom-<index>` in operator configuration
+//! order — told apart without ever putting a customer domain in a
+//! label, and hard-capped in `tunnello-obs` so cardinality cannot
+//! grow past the custom-certificate configuration cap. The
+//! aggregate gauge stays for the export hook that scrapes it, and
+//! `cert_status()`/the SIGHUP ack line use the same distinguishing
+//! slot ids. Second, the ws and admin slots — previously the only
+//! slots with no SAN expectation — accept operator-configured
+//! expected names (`--tls-expected-name` /
+//! `--admin-tls-expected-name`): when set, a renewal candidate whose
+//! SANs do not cover them (exact name, or a single-label wildcard
+//! covering it, as TLS clients validate) is rejected fail-closed
+//! and the previous certificate keeps serving, on both the poll and
+//! SIGHUP paths. Startup stays forgiving (warn only), matching the
+//! other slots. The custom slot's exact-name-only rule above is
+//! unchanged: wildcard coverage is a ws/admin policy, never a
+//! tenant-scoping relaxation.
 
-use std::fs;
-use std::io::Read as _;
-use std::path::Path;
+use crate::capped_file::{read_capped, CappedReadError};
 use std::sync::{Arc, Mutex, RwLock};
 
 use sha2::{Digest, Sha256};
-use tunnello_obs::CertWindow;
+use tunnello_obs::{CertSlotLabel, CertWindow};
 
 use crate::{now_unix_secs, BrokerError, TlsConfig};
 
@@ -127,11 +148,13 @@ pub(crate) fn expiry_tier(window: CertWindow, now_unix: i64) -> ExpiryTier {
 }
 
 /// Operator-facing snapshot of one serving certificate. Label is a
-/// fixed slot name (`ws`, `https-default`, `https-custom`, `admin`) —
-/// never a hostname — so this is safe for dashboard/metrics surfaces.
+/// slot id (`ws`, `https-default`, `https-custom-<index>` in
+/// configuration order, `admin`) — never a hostname — so this is
+/// safe for dashboard/metrics surfaces, and two custom slots are
+/// still told apart (lab.17 lane B).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertStatusInfo {
-    pub label: &'static str,
+    pub label: String,
     pub not_before_unix: i64,
     pub not_after_unix: i64,
     /// Serving generation: 1 for the certificate loaded at startup,
@@ -176,7 +199,8 @@ impl CertReloadOutcome {
 /// Per-slot ack of an explicit reload attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertReloadSlotReport {
-    pub label: &'static str,
+    /// Slot id, same distinguishing form as [`CertStatusInfo::label`].
+    pub label: String,
     pub outcome: CertReloadOutcome,
     /// Serving generation after the attempt.
     pub generation: u64,
@@ -219,11 +243,29 @@ struct SlotState {
     logged_tier: ExpiryTier,
 }
 
+/// How a slot's expected names must be covered by the leaf SANs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SanPolicy {
+    /// Exact SAN match only. Custom slots (tenant scoping: a parent
+    /// wildcard must not cover the domain — see module docs) and
+    /// the HTTPS default (base + its own wildcard, both exact).
+    Exact,
+    /// Exact match, or a single-label wildcard SAN covering the
+    /// expected name, as TLS clients validate. ws/admin only: the
+    /// operator names the concrete host clients dial, and a
+    /// wildcard certificate for that host is a legitimate renewal.
+    ExactOrWildcard,
+}
+
 /// One reloadable serving certificate.
 pub(crate) struct CertSlot {
-    label: &'static str,
+    /// Distinguishing slot id (`https-custom-<index>` for custom
+    /// slots); never a hostname.
+    label: String,
+    metrics_label: CertSlotLabel,
     tls: TlsConfig,
     expected_names: Vec<String>,
+    san_policy: SanPolicy,
     state: RwLock<SlotState>,
     /// Serialises reload attempts (poll watcher vs SIGHUP) so two
     /// triggers can never interleave hash/load/swap on one slot.
@@ -282,49 +324,14 @@ pub(crate) const MAX_CERT_PEM_BYTES: u64 = 256 * 1024;
 /// 64 KiB is ~20x the largest key type in normal use.
 pub(crate) const MAX_KEY_PEM_BYTES: u64 = 64 * 1024;
 
-/// Why a capped PEM read failed. Carries no path or file content,
-/// so callers can put it straight into the fixed-category error
-/// strings that reach the log / `cert_status()` / dashboard.
-enum CappedReadError {
-    Io(std::io::ErrorKind),
-    TooLarge,
-}
-
-/// Read at most `cap + 1` bytes of `path`; anything larger is
-/// `TooLarge` without reading (or allocating) the rest. The bound
-/// holds even if the file grows mid-read: the loop never requests
-/// past `cap + 1` bytes total, in fixed 8 KiB chunks.
-fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, CappedReadError> {
-    let mut file = fs::File::open(path).map_err(|e| CappedReadError::Io(e.kind()))?;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        // One byte past the cap is enough to prove oversize.
-        let want = ((cap + 1) - buf.len() as u64).min(chunk.len() as u64) as usize;
-        if want == 0 {
-            return Err(CappedReadError::TooLarge);
-        }
-        let n = file
-            .read(&mut chunk[..want])
-            .map_err(|e| CappedReadError::Io(e.kind()))?;
-        if n == 0 {
-            return Ok(buf);
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.len() as u64 > cap {
-            return Err(CappedReadError::TooLarge);
-        }
-    }
-}
-
 /// Fixed-category message for a capped-read failure of one file
 /// kind (`cert` / `key`), optionally prefixed with the slot label.
-/// Never contains the path or any file content.
+/// Never contains the path or any file content. The bounded
+/// chunked reader itself lives in `crate::capped_file`
+/// (lab.17 lane A generalised the lab.15 reader to every
+/// operator file; behaviour here is unchanged).
 fn capped_read_error(label: Option<&str>, kind: &str, cap: u64, err: &CappedReadError) -> String {
-    let detail = match err {
-        CappedReadError::Io(kind_err) => format!("cannot read {kind} file ({kind_err:?})"),
-        CappedReadError::TooLarge => format!("{kind} file exceeds size limit ({cap} bytes)"),
-    };
+    let detail = crate::capped_file::capped_error_message(kind, cap, err);
     match label {
         Some(label) => format!("{label}: {detail}"),
         None => detail,
@@ -404,11 +411,13 @@ impl CertSlot {
     /// Initial load at startup. Parse/key-match failures refuse
     /// startup; validity/SAN problems only warn (see module docs).
     pub(crate) fn load(
-        label: &'static str,
+        metrics_label: CertSlotLabel,
         tls: &TlsConfig,
         expected_names: Vec<String>,
+        san_policy: SanPolicy,
     ) -> Result<Arc<Self>, BrokerError> {
-        let loaded = load_pair(label, tls)?;
+        let label = metrics_label.label();
+        let loaded = load_pair(&label, tls)?;
         let now = now_unix_secs();
         let tier = expiry_tier(loaded.window, now);
         if tier != ExpiryTier::Ok {
@@ -417,7 +426,7 @@ impl CertSlot {
                 tier_detail(loaded.window, now)
             );
         }
-        let missing = missing_names(&expected_names, &loaded.dns_names);
+        let missing = missing_names(&expected_names, &loaded.dns_names, san_policy);
         if !missing.is_empty() {
             eprintln!(
                 "tunnello-broker: WARNING {label} certificate SANs do not cover {} \
@@ -427,8 +436,10 @@ impl CertSlot {
         }
         Ok(Arc::new(Self {
             label,
+            metrics_label,
             tls: tls.clone(),
             expected_names,
+            san_policy,
             reload_lock: Mutex::new(()),
             state: RwLock::new(SlotState {
                 key: loaded.key,
@@ -457,7 +468,7 @@ impl CertSlot {
     pub(crate) fn status(&self) -> CertStatusInfo {
         let state = self.state.read().unwrap();
         CertStatusInfo {
-            label: self.label,
+            label: self.label.clone(),
             not_before_unix: state.window.not_before_unix,
             not_after_unix: state.window.not_after_unix,
             generation: state.generation,
@@ -498,7 +509,7 @@ impl CertSlot {
         self.warn_on_tier_crossing(now_unix);
         let status = self.status();
         CertReloadSlotReport {
-            label: self.label,
+            label: self.label.clone(),
             outcome,
             generation: status.generation,
             error: if outcome == CertReloadOutcome::Rejected {
@@ -584,7 +595,7 @@ impl CertSlot {
             }
             state.pending = None;
         }
-        let loaded = match load_pair(self.label, &self.tls) {
+        let loaded = match load_pair(&self.label, &self.tls) {
             Ok(loaded) => loaded,
             Err(e) => {
                 return self.reject(candidate_hash, e.to_string(), false, immediate, now_unix)
@@ -613,7 +624,7 @@ impl CertSlot {
                 now_unix,
             );
         }
-        let missing = missing_names(&self.expected_names, &loaded.dns_names);
+        let missing = missing_names(&self.expected_names, &loaded.dns_names, self.san_policy);
         if !missing.is_empty() {
             return self.reject(
                 candidate_hash,
@@ -703,12 +714,104 @@ impl CertSlot {
     }
 }
 
-fn missing_names<'a>(expected: &'a [String], dns_names: &[String]) -> Vec<&'a str> {
+fn missing_names<'a>(
+    expected: &'a [String],
+    dns_names: &[String],
+    policy: SanPolicy,
+) -> Vec<&'a str> {
     expected
         .iter()
-        .filter(|name| !dns_names.iter().any(|dns| dns == *name))
+        .filter(|name| {
+            !dns_names.iter().any(|dns| {
+                dns == *name || (policy == SanPolicy::ExactOrWildcard && wildcard_covers(dns, name))
+            })
+        })
         .map(|name| name.as_str())
         .collect()
+}
+
+/// True when wildcard SAN `*.example.com` covers `host.example.com`
+/// under TLS client rules: exactly one label in front of the suffix,
+/// never the apex and never two labels. An expected name that is
+/// itself a wildcard is only covered by an exact match (handled by
+/// the caller), never by another wildcard here.
+fn wildcard_covers(san: &str, expected: &str) -> bool {
+    let Some(suffix) = san.strip_prefix("*.") else {
+        return false;
+    };
+    if expected.starts_with("*.") {
+        return false;
+    }
+    match expected.strip_suffix(suffix) {
+        Some(head) => {
+            head.len() > 1
+                && head.ends_with('.')
+                && !head[..head.len() - 1].contains('.')
+                && !head.starts_with('.')
+        }
+        None => false,
+    }
+}
+
+/// Hard cap on operator-configured expected names per ws/admin slot,
+/// so a configuration mistake cannot make every reload check an
+/// unbounded name list. Eight covers a host plus its aliases with
+/// room to spare.
+pub(crate) const MAX_EXPECTED_NAMES: usize = 8;
+
+/// Normalise + validate operator-configured expected names for a
+/// ws/admin slot (lab.17 lane B). Names are concrete hostnames
+/// clients dial: lowercased, one trailing dot stripped, duplicates
+/// removed. Anything else — empty, a wildcard, a scheme/port/path,
+/// an IP literal shape with underscores or spaces, an overlong
+/// label/name, more than [`MAX_EXPECTED_NAMES`] names — refuses
+/// startup instead of silently never matching a SAN (which would
+/// reject every renewal) or silently matching nothing. The error
+/// names the slot and the rule, never echoes the configured value
+/// back into a log/dashboard surface.
+pub(crate) fn normalize_expected_names(
+    label: &str,
+    names: &[String],
+) -> Result<Vec<String>, BrokerError> {
+    if names.len() > MAX_EXPECTED_NAMES {
+        return Err(BrokerError::Config(format!(
+            "{label} expected names exceed {MAX_EXPECTED_NAMES} entries"
+        )));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for raw in names {
+        let name = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        // An IPv4-shaped value is refused too: IP SANs are a
+        // different general-name type than the DNS names checked
+        // here, so it could never match and would reject every
+        // renewal. Name the host clients dial instead.
+        let ipv4_shaped = name
+            .split('.')
+            .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()));
+        let valid = !name.is_empty()
+            && name.len() <= 253
+            && !ipv4_shaped
+            && !name.contains('*')
+            && name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            });
+        if !valid {
+            return Err(BrokerError::Config(format!(
+                "{label} expected name is not a concrete hostname \
+                 (lowercase labels, no wildcard/scheme/port)"
+            )));
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    Ok(out)
 }
 
 fn tier_detail(window: CertWindow, now_unix: i64) -> String {
@@ -786,6 +889,17 @@ impl CertWatch {
     /// it to move (or for the failed counter to move instead).
     pub(crate) fn generation_total(&self) -> u64 {
         self.slots.iter().map(|slot| slot.status().generation).sum()
+    }
+
+    /// Per-slot serving generations for the metrics gauge, in slot
+    /// load order (lab.17 lane B). Custom slots carry only their
+    /// configuration-order index; the metrics module enforces the
+    /// cardinality cap on top of the configuration cap.
+    pub(crate) fn slot_generations(&self) -> Vec<(CertSlotLabel, u64)> {
+        self.slots
+            .iter()
+            .map(|slot| (slot.metrics_label, slot.status().generation))
+            .collect()
     }
 }
 
@@ -902,28 +1016,122 @@ mod tests {
     fn missing_names_rejects_parent_wildcard_for_custom_domain() {
         let custom = vec!["shop-a.example.com".to_string()];
         assert_eq!(
-            missing_names(&custom, &["*.example.com".to_string()]),
+            missing_names(&custom, &["*.example.com".to_string()], SanPolicy::Exact),
             vec!["shop-a.example.com"],
             "parent wildcard must not cover a custom domain"
         );
         assert_eq!(
-            missing_names(&custom, &["shop-b.example.com".to_string()]),
+            missing_names(
+                &custom,
+                &["shop-b.example.com".to_string()],
+                SanPolicy::Exact
+            ),
             vec!["shop-a.example.com"],
             "a sibling tenant's exact name must not cover this domain"
         );
-        assert!(missing_names(&custom, &["shop-a.example.com".to_string()]).is_empty());
+        assert!(missing_names(
+            &custom,
+            &["shop-a.example.com".to_string()],
+            SanPolicy::Exact
+        )
+        .is_empty());
 
         let default = vec!["tunnels.test".to_string(), "*.tunnels.test".to_string()];
         assert!(missing_names(
             &default,
-            &["tunnels.test".to_string(), "*.tunnels.test".to_string()]
+            &["tunnels.test".to_string(), "*.tunnels.test".to_string()],
+            SanPolicy::Exact
         )
         .is_empty());
         assert_eq!(
-            missing_names(&default, &["*.tunnels.test".to_string()]),
+            missing_names(&default, &["*.tunnels.test".to_string()], SanPolicy::Exact),
             vec!["tunnels.test"],
             "wildcard alone does not cover the apex"
         );
+    }
+
+    /// Lab.17 lane B: ws/admin expected names accept exact or
+    /// single-label-wildcard SAN coverage (TLS client rules), and
+    /// nothing wider: not the apex, not two labels, not a sibling.
+    #[test]
+    fn missing_names_wildcard_policy_is_single_label_only() {
+        let expected = vec!["broker.tunnels.test".to_string()];
+        let policy = SanPolicy::ExactOrWildcard;
+        assert!(missing_names(&expected, &["broker.tunnels.test".into()], policy).is_empty());
+        assert!(missing_names(&expected, &["*.tunnels.test".into()], policy).is_empty());
+        for san in [
+            "*.test",             // would need two labels covered
+            "other.tunnels.test", // sibling exact name
+            "*.other.test",       // foreign wildcard
+            "tunnels.test",       // parent exact name
+            "*.*.tunnels.test",   // malformed wildcard shape
+        ] {
+            assert_eq!(
+                missing_names(&expected, &[san.to_string()], policy),
+                vec!["broker.tunnels.test"],
+                "SAN {san} must not cover the expected name"
+            );
+        }
+        // Apex expected name: a wildcard never covers it.
+        let apex = vec!["tunnels.test".to_string()];
+        assert_eq!(
+            missing_names(&apex, &["*.tunnels.test".into()], policy),
+            vec!["tunnels.test"]
+        );
+        // Two-label expected name: single-label wildcard is not enough.
+        let deep = vec!["a.b.tunnels.test".to_string()];
+        assert_eq!(
+            missing_names(&deep, &["*.tunnels.test".into()], policy),
+            vec!["a.b.tunnels.test"]
+        );
+        assert!(missing_names(&deep, &["*.b.tunnels.test".into()], policy).is_empty());
+    }
+
+    /// Lab.17 lane B: expected-name configuration is normalised
+    /// (case, trailing dot, duplicates) and anything that could
+    /// never match a SAN refuses instead of silently rejecting
+    /// every renewal; errors never echo the configured value.
+    #[test]
+    fn normalize_expected_names_validates_and_dedupes() {
+        let ok = normalize_expected_names(
+            "ws",
+            &[
+                "Broker.Tunnels.Test.".to_string(),
+                "broker.tunnels.test".to_string(),
+                "ws-2.tunnels.test".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ok, ["broker.tunnels.test", "ws-2.tunnels.test"]);
+        assert!(normalize_expected_names("admin", &[]).unwrap().is_empty());
+        assert_eq!(
+            normalize_expected_names("admin", &["localhost".to_string()]).unwrap(),
+            ["localhost"]
+        );
+
+        for bad in [
+            "",
+            "*.tunnels.test",
+            "https://broker.tunnels.test",
+            "broker.tunnels.test:8443",
+            "broker_tunnels.test",
+            "127.0.0.1",
+            "-broker.tunnels.test",
+            "broker..tunnels.test",
+            "broker.tunnels.test/path",
+        ] {
+            let err = normalize_expected_names("ws", &[bad.to_string()])
+                .expect_err("invalid expected name must refuse");
+            let msg = err.to_string();
+            assert!(msg.contains("ws expected name"), "{msg}");
+            if !bad.is_empty() {
+                assert!(!msg.contains(bad), "value echoed: {msg}");
+            }
+        }
+        let many: Vec<String> = (0..=MAX_EXPECTED_NAMES)
+            .map(|i| format!("host-{i}.tunnels.test"))
+            .collect();
+        assert!(normalize_expected_names("admin", &many).is_err());
     }
 
     /// Lab.15 lane A: the capped reader accepts exactly the cap,

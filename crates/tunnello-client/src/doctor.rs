@@ -365,20 +365,22 @@ pub fn run_checks(config_path: &Path, opts: &DoctorOptions) -> Vec<Check> {
 /// Subject/SAN are never printed (hostnames stay private).
 pub fn check_ca(ca: &Path, now_unix: u64) -> Check {
     if !ca.exists() {
-        return Check::new(
-            "cert",
-            Status::Fail,
-            format!("file CA {} không tồn tại", ca.display()),
-        )
-        .with_fix(Fix::QuarantineCa);
+        return Check::new("cert", Status::Fail, "file CA không tồn tại")
+            .with_fix(Fix::QuarantineCa);
     }
-    let pem = match std::fs::read(ca) {
+    // Size-capped while reading (lab.17 lane A); the detail
+    // carries no path or content (doctor output is paste-safe).
+    let pem = match crate::capped_file::read_capped(ca, crate::capped_file::MAX_CA_PEM_BYTES) {
         Ok(p) => p,
         Err(e) => {
             return Check::new(
                 "cert",
                 Status::Fail,
-                format!("không đọc được file CA {}: {e}", ca.display()),
+                crate::capped_file::capped_error_message(
+                    "CA",
+                    crate::capped_file::MAX_CA_PEM_BYTES,
+                    &e,
+                ),
             )
             .with_fix(Fix::QuarantineCa)
         }
@@ -452,13 +454,39 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn take(config_path: &Path) -> Self {
-        Self {
-            config_bytes: std::fs::read(config_path).ok(),
+    /// Bounded snapshot (lab.17 lane A). A config that exists
+    /// but cannot be read within the snapshot cap is an error:
+    /// fixes must refuse rather than run without a faithful
+    /// rollback copy (the old unbounded read, and a capped read
+    /// silently treated as "no config", could each lose the
+    /// original on rollback).
+    fn take(config_path: &Path) -> Result<Self> {
+        let config_bytes = if config_path.exists() {
+            Some(
+                crate::capped_file::read_capped(
+                    config_path,
+                    crate::capped_file::MAX_CONFIG_SNAPSHOT_BYTES,
+                )
+                .map_err(|e| {
+                    ClientError::Config(format!(
+                        "{}; doctor từ chối sửa khi không chụp được bản gốc để rollback",
+                        crate::capped_file::capped_error_message(
+                            "cấu hình",
+                            crate::capped_file::MAX_CONFIG_SNAPSHOT_BYTES,
+                            &e,
+                        )
+                    ))
+                })?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            config_bytes,
             config_mode: mode_of(config_path),
             ca_original: None,
             ca_quarantined: None,
-        }
+        })
     }
     fn rollback(&self, config_path: &Path) {
         match &self.config_bytes {
@@ -492,7 +520,7 @@ fn set_mode(_path: &Path, _mode: u32) {}
 /// Apply the planned fixes. All-or-nothing: on any error the snapshot is
 /// restored and the error returned. Returns descriptions of what was done.
 pub fn apply_fixes(config_path: &Path, fixes: &[Fix], opts: &DoctorOptions) -> Result<Vec<String>> {
-    let mut snapshot = Snapshot::take(config_path);
+    let mut snapshot = Snapshot::take(config_path)?;
     let mut done: Vec<String> = Vec::new();
     let result = apply_fixes_inner(config_path, fixes, opts, &mut snapshot, &mut done);
     match result {
@@ -947,6 +975,39 @@ mod tests {
         assert_eq!(rc, 0);
         assert_eq!(mode_of(&cfg), Some(0o600));
         assert!(!String::from_utf8_lossy(&out).contains(&test_token()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Lab.17 lane A: oversized CA fails the cert check with a
+    /// clean detail; a config too large to snapshot makes
+    /// --fix refuse before touching anything.
+    #[test]
+    fn oversized_ca_and_unsnapshotable_config_refused() {
+        let marker = "OVERSIZE-OPERATOR-MARKER";
+        let dir = tmpdir("caps");
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, marker.repeat(1024 * 1024 / marker.len() + 1)).unwrap();
+        let c = check_ca(&ca, 1_700_000_000);
+        assert_eq!(c.status, Status::Fail);
+        assert!(
+            c.detail
+                .contains("file CA vượt giới hạn kích thước (1048576 byte)"),
+            "{}",
+            c.detail
+        );
+        assert!(!c.detail.contains(marker), "content leaked: {}", c.detail);
+        assert!(!c.detail.contains("ca.pem"), "path leaked: {}", c.detail);
+
+        let cfg = dir.join("client.json");
+        let big = marker.repeat(1024 * 1024 / marker.len() + 1);
+        std::fs::write(&cfg, &big).unwrap();
+        let err = apply_fixes(&cfg, &[Fix::RemoveStaleLock], &opts())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("vượt giới hạn kích thước"), "{err}");
+        assert!(!err.contains(marker), "content leaked: {err}");
+        // Untouched: refusal happens before any fix runs.
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), big);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

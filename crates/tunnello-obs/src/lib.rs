@@ -29,6 +29,7 @@ pub use doctor::{
 pub use health::{CheckId, CheckStatus as HealthCheckStatus, Health, HealthBody, Lifecycle};
 pub use logging::{is_sensitive_key, redact_json, redact_str, Level, LogEvent, REDACTED};
 pub use metrics::{
-    AuthFailureReason, Component, Direction, Metrics, MetricsSnapshot, Protocol, QuotaState,
-    SessionResult, StreamResult, MAX_SERIES,
+    AuthFailureReason, CertSlotGeneration, CertSlotLabel, Component, Direction, Metrics,
+    MetricsSnapshot, Protocol, QuotaState, SessionResult, StreamResult, MAX_CERT_CUSTOM_SLOTS,
+    MAX_CERT_SLOT_SERIES, MAX_SERIES,
 };

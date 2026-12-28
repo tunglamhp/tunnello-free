@@ -601,9 +601,10 @@ const WS_HOST: &str = "ws.tunnels.test";
 const ADMIN_HOST: &str = "admin.tunnels.test";
 
 // cert_status() order is the slot load order in start_broker:
-// ws, https-default, https-custom (config order), admin. The two
-// custom slots share the fixed label "https-custom" (no hostname is
-// ever exposed), so they are told apart by position + expiry below.
+// ws, https-default, https-custom (config order), admin. Since
+// lab.17 lane B the two custom slots are told apart by their
+// configuration-order index label (https-custom-0 / -1); no
+// hostname is ever exposed.
 const SLOT_WS: usize = 0;
 const SLOT_DEFAULT: usize = 1;
 const SLOT_CUSTOM_A: usize = 2;
@@ -776,14 +777,18 @@ async fn per_slot_reload_independence_and_cross_tenant_rejection() {
     let https_addr = broker.https_addr().expect("https listener");
     let admin_addr = broker.admin_addr().expect("admin listener");
 
-    let labels: Vec<&str> = broker.cert_status().iter().map(|s| s.label).collect();
+    let labels: Vec<String> = broker
+        .cert_status()
+        .iter()
+        .map(|s| s.label.clone())
+        .collect();
     assert_eq!(
         labels,
         [
             "ws",
             "https-default",
-            "https-custom",
-            "https-custom",
+            "https-custom-0",
+            "https-custom-1",
             "admin"
         ]
     );
@@ -946,6 +951,25 @@ async fn per_slot_reload_independence_and_cross_tenant_rejection() {
     let snapshot = broker.metrics_snapshot();
     assert_eq!(snapshot.cert_reloads_ok, 5);
     assert_eq!(snapshot.cert_reloads_failed, 7);
+    // Per-slot generation gauge (lab.17 lane B): every slot swapped
+    // exactly once, custom slots distinguished by index, and the
+    // aggregate gauge remains the sum for the export hook.
+    let slot_generations: Vec<(&str, u64)> = snapshot
+        .cert_slot_generations
+        .iter()
+        .map(|s| (s.slot.as_str(), s.generation))
+        .collect();
+    assert_eq!(
+        slot_generations,
+        [
+            ("ws", 2),
+            ("https-default", 2),
+            ("https-custom-0", 2),
+            ("https-custom-1", 2),
+            ("admin", 2)
+        ]
+    );
+    assert_eq!(snapshot.cert_generation, Some(10));
     assert!(
         broker
             .cert_status()
@@ -1045,4 +1069,190 @@ async fn oversized_cert_and_key_rejected_previous_keeps_serving() {
     assert_eq!(snapshot.cert_reloads_failed, 2);
 
     broker.shutdown().await;
+}
+
+/// Lab.17 lane B: ws/admin slots with operator-configured expected
+/// names check SAN on reload. A wrong-SAN candidate is rejected
+/// fail-closed (previous certificate keeps serving, generation
+/// does not move, per-slot gauge does not move) on the explicit
+/// SIGHUP path; exact and single-label-wildcard SANs covering the
+/// expected name swap in. Expected names without the slot's TLS
+/// pair, or malformed names, refuse startup instead of silently
+/// doing nothing or rejecting every renewal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_admin_expected_names_san_check_fails_closed() {
+    let ca = TestCa::new("ws-admin-san");
+    let now = now_unix_secs();
+    let leaf = |names: &[&str], days: i64| ca.leaf(names, now - 86_400, now + days * 86_400);
+
+    let ws_tls = slot_tls(&ca, "ws-san");
+    let admin_tls = slot_tls(&ca, "admin-san");
+    let ws_v1 = leaf(&[WS_HOST], 90);
+    let admin_v1 = leaf(&[ADMIN_HOST], 90);
+    install_pair(&ws_tls, &ws_v1);
+    install_pair(&admin_tls, &admin_v1);
+
+    let mut dashboard = DashboardConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        hash_admin_password("lab17-lane-b-test-password").unwrap(),
+    );
+    dashboard.tls = Some(admin_tls.clone());
+    dashboard.tls_expected_names = vec![ADMIN_HOST.to_string()];
+    let config = BrokerConfig {
+        base_domain: BASE.to_string(),
+        tls: Some(ws_tls.clone()),
+        // Case + trailing dot must normalise to the expected name.
+        ws_tls_expected_names: vec!["WS.Tunnels.Test.".to_string()],
+        dashboard: Some(dashboard),
+        cert_reload_interval: Duration::ZERO,
+        ..BrokerConfig::default()
+    };
+    let broker = start_broker(config).await.expect("broker starts");
+    let ws_addr = broker.ws_addr();
+    let admin_addr = broker.admin_addr().expect("admin listener");
+    assert_eq!(handshake_leaf(&ca, ws_addr, WS_HOST).await, ws_v1.der);
+    assert_eq!(
+        handshake_leaf(&ca, admin_addr, ADMIN_HOST).await,
+        admin_v1.der
+    );
+    let slot_generations = |broker: &BrokerHandle| {
+        broker
+            .metrics_snapshot()
+            .cert_slot_generations
+            .iter()
+            .map(|s| (s.slot.clone(), s.generation))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        slot_generations(&broker),
+        [("ws".to_string(), 1), ("admin".to_string(), 1)]
+    );
+
+    // 1) Wrong-SAN ws candidate: rejected, ws keeps v1 at
+    // generation 1, admin untouched.
+    let ws_wrong = leaf(&["other.tunnels.test"], 80);
+    install_pair(&ws_tls, &ws_wrong);
+    let report = broker.reload_certs_now();
+    assert_eq!(report.slots.len(), 2);
+    assert_eq!(report.slots[0].label, "ws");
+    assert_eq!(report.slots[0].outcome, CertReloadOutcome::Rejected);
+    assert_eq!(report.slots[0].generation, 1, "generation must not move");
+    let error = report.slots[0].error.clone().expect("rejection reason");
+    assert!(error.contains("SAN"), "rejection names SAN: {error}");
+    assert!(
+        !error.contains("other.tunnels.test") && !error.contains(WS_HOST),
+        "error must not carry hostnames: {error}"
+    );
+    assert_eq!(report.slots[1].label, "admin");
+    assert_eq!(report.slots[1].outcome, CertReloadOutcome::Unchanged);
+    assert_eq!(handshake_leaf(&ca, ws_addr, WS_HOST).await, ws_v1.der);
+    assert_eq!(
+        slot_generations(&broker),
+        [("ws".to_string(), 1), ("admin".to_string(), 1)],
+        "per-slot gauge must not move on rejection"
+    );
+
+    // 2) Single-label wildcard covering the ws expected name swaps
+    // in (TLS client validation), generation 2.
+    let ws_wildcard = leaf(&["*.tunnels.test"], 80);
+    install_pair(&ws_tls, &ws_wildcard);
+    let report = broker.reload_certs_now();
+    assert_eq!(report.slots[0].outcome, CertReloadOutcome::Reloaded);
+    assert_eq!(report.slots[0].generation, 2);
+    assert_eq!(handshake_leaf(&ca, ws_addr, WS_HOST).await, ws_wildcard.der);
+
+    // 3) Admin candidate carrying the ws name (sibling slot's
+    // certificate): rejected, admin keeps v1, ws stays generation 2.
+    let admin_wrong = leaf(&[WS_HOST], 80);
+    install_pair(&admin_tls, &admin_wrong);
+    let report = broker.reload_certs_now();
+    assert_eq!(report.slots[0].outcome, CertReloadOutcome::Unchanged);
+    assert_eq!(report.slots[0].generation, 2);
+    assert_eq!(report.slots[1].outcome, CertReloadOutcome::Rejected);
+    assert_eq!(report.slots[1].generation, 1);
+    assert_eq!(
+        handshake_leaf(&ca, admin_addr, ADMIN_HOST).await,
+        admin_v1.der
+    );
+    assert_eq!(
+        slot_generations(&broker),
+        [("ws".to_string(), 2), ("admin".to_string(), 1)]
+    );
+    assert_eq!(broker.metrics_snapshot().cert_generation, Some(3));
+
+    // 4) Exact admin renewal swaps in and clears the error.
+    let admin_v2 = leaf(&[ADMIN_HOST], 70);
+    install_pair(&admin_tls, &admin_v2);
+    let report = broker.reload_certs_now();
+    assert_eq!(report.slots[1].outcome, CertReloadOutcome::Reloaded);
+    assert_eq!(report.slots[1].generation, 2);
+    assert_eq!(
+        handshake_leaf(&ca, admin_addr, ADMIN_HOST).await,
+        admin_v2.der
+    );
+    assert!(
+        broker
+            .cert_status()
+            .iter()
+            .all(|s| s.last_reload_error.is_none()),
+        "errors cleared after good renewals: {:?}",
+        broker.cert_status()
+    );
+    broker.shutdown().await;
+
+    // 5) Configuration refusals: expected names are never silently
+    // inert and malformed names never reach the reload path.
+    let no_tls = BrokerConfig {
+        base_domain: BASE.to_string(),
+        ws_tls_expected_names: vec![WS_HOST.to_string()],
+        ..BrokerConfig::default()
+    };
+    match start_broker(no_tls).await {
+        Ok(broker) => {
+            broker.shutdown().await;
+            panic!("ws expected names without TLS must refuse startup");
+        }
+        Err(e) => assert!(
+            e.to_string().contains("ws_tls_expected_names"),
+            "refusal names the setting: {e}"
+        ),
+    }
+
+    let mut dashboard = DashboardConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        hash_admin_password("lab17-lane-b-test-password").unwrap(),
+    );
+    dashboard.tls_expected_names = vec![ADMIN_HOST.to_string()];
+    let admin_no_tls = BrokerConfig {
+        base_domain: BASE.to_string(),
+        dashboard: Some(dashboard),
+        ..BrokerConfig::default()
+    };
+    match start_broker(admin_no_tls).await {
+        Ok(broker) => {
+            broker.shutdown().await;
+            panic!("admin expected names without TLS must refuse startup");
+        }
+        Err(e) => assert!(
+            e.to_string().contains("tls_expected_names"),
+            "refusal names the setting: {e}"
+        ),
+    }
+
+    let malformed = BrokerConfig {
+        base_domain: BASE.to_string(),
+        tls: Some(ws_tls.clone()),
+        ws_tls_expected_names: vec!["*.tunnels.test".to_string()],
+        ..BrokerConfig::default()
+    };
+    match start_broker(malformed).await {
+        Ok(broker) => {
+            broker.shutdown().await;
+            panic!("wildcard expected name must refuse startup");
+        }
+        Err(e) => assert!(
+            e.to_string().contains("expected name"),
+            "refusal names the rule: {e}"
+        ),
+    }
 }

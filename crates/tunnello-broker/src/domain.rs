@@ -791,8 +791,17 @@ impl SystemDnsResolver {
     /// First `nameserver` from `/etc/resolv.conf`. Errors (never a
     /// guessed public resolver) when the file has none.
     pub fn from_resolv_conf() -> Result<Self, DnsError> {
-        let text = std::fs::read_to_string("/etc/resolv.conf")
-            .map_err(|e| DnsError::Server(format!("cannot read resolv.conf: {e}")))?;
+        let text = crate::capped_file::read_capped_string(
+            std::path::Path::new("/etc/resolv.conf"),
+            crate::capped_file::MAX_RESOLV_CONF_BYTES,
+        )
+        .map_err(|e| {
+            DnsError::Server(crate::capped_file::capped_error_message(
+                "resolv.conf",
+                crate::capped_file::MAX_RESOLV_CONF_BYTES,
+                &e,
+            ))
+        })?;
         for line in text.lines() {
             let mut parts = line.split_whitespace();
             if parts.next() == Some("nameserver") {

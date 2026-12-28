@@ -21,6 +21,7 @@
 #![deny(unsafe_code)]
 
 pub mod backoff;
+mod capped_file;
 pub mod cert;
 pub mod config;
 pub mod dns;

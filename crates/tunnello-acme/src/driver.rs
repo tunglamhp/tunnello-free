@@ -103,17 +103,30 @@ fn account_builder(config: &AcmeConfig) -> Result<instant_acme::AccountBuilder> 
     match &config.directory_ca_file {
         Some(path) => {
             use rustls::pki_types::pem::PemObject as _;
-            let der = rustls::pki_types::CertificateDer::from_pem_file(path).map_err(|e| {
-                AcmeError::InvalidConfig(format!(
-                    "cannot read directory CA file {}: {e}",
-                    path.display()
+            // Size-capped read instead of `from_pem_file`
+            // (lab.17 lane A), which loaded the whole file
+            // unbounded. First PEM certificate wins, as before;
+            // errors carry no path or content.
+            let pem = crate::capped_file::read_capped(path, crate::capped_file::MAX_CA_PEM_BYTES)
+                .map_err(|e| {
+                AcmeError::InvalidConfig(crate::capped_file::capped_error_message(
+                    "directory CA",
+                    crate::capped_file::MAX_CA_PEM_BYTES,
+                    &e,
                 ))
             })?;
-            roots.add(der).map_err(|e| {
-                AcmeError::InvalidConfig(format!(
-                    "directory CA file {} is not a usable root: {e}",
-                    path.display()
-                ))
+            let der = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+                .next()
+                .ok_or_else(|| {
+                    AcmeError::InvalidConfig("directory CA file contains no PEM certificate".into())
+                })?
+                .map_err(|_| {
+                    AcmeError::InvalidConfig(
+                        "directory CA file is not a valid PEM certificate".into(),
+                    )
+                })?;
+            roots.add(der).map_err(|_| {
+                AcmeError::InvalidConfig("directory CA file is not a usable root".into())
             })?;
         }
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
@@ -299,5 +312,43 @@ impl AcmeDriver for InstantAcmeDriver {
             key_pem,
             warnings,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Directory;
+    use std::path::PathBuf;
+
+    /// Lab.17 lane A: the lab directory CA file is size-capped
+    /// while reading (no unbounded `from_pem_file`), cleanly.
+    #[test]
+    fn oversized_directory_ca_rejected_cleanly() {
+        let marker = "OVERSIZE-OPERATOR-MARKER";
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-acme-driver-caps-{marker}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("directory-ca.pem");
+        std::fs::write(&ca, marker.repeat(1024 * 1024 / marker.len() + 1)).unwrap();
+
+        let mut config =
+            AcmeConfig::new("example.com", PathBuf::from("/tmp/unused-state")).unwrap();
+        config.directory = Directory::Custom("https://127.0.0.1:14000/dir".into());
+        config.directory_ca_file = Some(ca);
+        let err = match account_builder(&config) {
+            Ok(_) => panic!("oversized directory CA must refuse"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("directory CA file exceeds size limit (1048576 bytes)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+        assert!(!err.contains("directory-ca"), "path leaked: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

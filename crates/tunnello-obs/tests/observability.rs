@@ -8,8 +8,8 @@ use tunnello_obs::doctor::{run_doctor, DoctorInputs, DoctorThresholds, QuotaSour
 use tunnello_obs::health::{CheckId, CheckStatus, Health};
 use tunnello_obs::logging::{redact_str, Level, LogEvent};
 use tunnello_obs::metrics::{
-    AuthFailureReason, Component, Direction, Metrics, Protocol, SessionResult, StreamResult,
-    MAX_SERIES,
+    AuthFailureReason, CertSlotLabel, Component, Direction, Metrics, Protocol, SessionResult,
+    StreamResult, MAX_CERT_CUSTOM_SLOTS, MAX_SERIES,
 };
 use tunnello_obs::{quota_counts, CertWindow, DiskSpace, StoreStatus};
 
@@ -97,6 +97,11 @@ fn busy_metrics() -> Metrics {
     m.stream_opened(Protocol::Http);
     m.set_ready(true);
     m.set_cert_expiry_seconds(45 * 86_400);
+    // Per-slot generations (lab.17 lane B): two custom slots told
+    // apart by configuration-order index, never by domain.
+    assert!(m.set_cert_slot_generation(CertSlotLabel::Ws, 2));
+    assert!(m.set_cert_slot_generation(CertSlotLabel::HttpsCustom(0), 3));
+    assert!(m.set_cert_slot_generation(CertSlotLabel::HttpsCustom(1), 1));
     m.set_quota_accounts(90, 8, 2);
     for secs in [0.0005, 0.003, 0.04, 0.3, 2.0, 30.0] {
         m.observe_request_duration(Protocol::Http, secs);
@@ -134,6 +139,23 @@ fn exposition_parses_and_values_are_right() {
         .find(|(n, _, _)| n == "tunnello_cert_expiry_seconds")
         .map(|(_, _, v)| *v);
     assert_eq!(cert, Some(45.0 * 86_400.0));
+    assert_eq!(
+        get("tunnello_cert_slot_generation", ("slot", "ws")),
+        Some(2.0)
+    );
+    assert_eq!(
+        get("tunnello_cert_slot_generation", ("slot", "https-custom-0")),
+        Some(3.0)
+    );
+    assert_eq!(
+        get("tunnello_cert_slot_generation", ("slot", "https-custom-1")),
+        Some(1.0)
+    );
+    assert_eq!(
+        get("tunnello_cert_slot_generation", ("slot", "admin")),
+        None,
+        "unreported slot renders no series"
+    );
 }
 
 #[test]
@@ -160,7 +182,21 @@ fn cardinality_is_bounded_regardless_of_event_volume() {
         before + 2,
         "only the cert expiry + generation gauges appear once set"
     );
-    assert_eq!(after, MAX_SERIES);
+    // Per-slot generation series are the only other optional series,
+    // hard-capped in the metrics module: filling every slot reaches
+    // exactly MAX_SERIES, and an index past the custom cap is
+    // refused without minting a series (lab.17 lane B).
+    assert!(m.set_cert_slot_generation(CertSlotLabel::Ws, 1));
+    assert!(m.set_cert_slot_generation(CertSlotLabel::HttpsDefault, 1));
+    for index in 0..MAX_CERT_CUSTOM_SLOTS {
+        assert!(m.set_cert_slot_generation(CertSlotLabel::HttpsCustom(index as u16), 1));
+    }
+    assert!(m.set_cert_slot_generation(CertSlotLabel::Admin, 1));
+    assert_eq!(m.series_count(), MAX_SERIES);
+    assert!(
+        !m.set_cert_slot_generation(CertSlotLabel::HttpsCustom(MAX_CERT_CUSTOM_SLOTS as u16), 2)
+    );
+    assert_eq!(m.series_count(), MAX_SERIES, "cap refusal mints no series");
 }
 
 #[test]
@@ -175,6 +211,7 @@ fn only_allowlisted_label_keys_and_values_render() {
         "reason",
         "state",
         "le",
+        "slot",
     ]
     .into_iter()
     .collect();
@@ -188,6 +225,18 @@ fn only_allowlisted_label_keys_and_values_render() {
                 !value.contains('@') && !value.contains("tnl_") && value.len() <= 32,
                 "suspicious label value {value:?}"
             );
+            if key == "slot" {
+                // A hostname would carry a dot; slot values are the
+                // fixed names or https-custom-<index> only.
+                assert!(
+                    !value.contains('.')
+                        && (["ws", "https-default", "admin"].contains(&value.as_str())
+                            || value.strip_prefix("https-custom-").is_some_and(
+                                |n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            )),
+                    "slot label is not a fixed/indexed value: {value:?}"
+                );
+            }
         }
     }
 }

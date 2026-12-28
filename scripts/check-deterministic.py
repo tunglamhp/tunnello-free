@@ -100,7 +100,18 @@ Born from concrete lab.7 errors, not generic lint:
     Markdown markup (** __ ` ~~ and link text) before that scan
     after lab.15 QC planted "Bản **hiện tại** là lab.14" and
     "Bản hiện tại là `lab.14`" past it; the claim patterns
-    themselves are not widened.
+    themselves are not widened. Lab.17 lane C closes the next
+    residual batch recorded at lab.16: current-state synonyms
+    outside the old marker list (hiện nay / cập nhật nhất /
+    đang dùng / newest / currently, including diacritic-less
+    spellings via diacritic folding), HTML tags / entities /
+    zero-width and format characters hiding a claim, and a
+    claim split across wrapped lines (prose, list, blockquote
+    and heading continuations are joined into logical lines;
+    blank lines, table rows and code fences still break them).
+    The marker must still sit directly next to the lab
+    reference -- a loose marker window would fail honest text
+    such as "trạng thái hiện tại (nạp nóng lab.M)".
   * the commercial guard (scripts/check-public-snapshot.sh) runs
     with its self-test, and binary size budgets (broker/acme 6 MiB,
     client 3 MiB — same numbers as scripts/ci-arm64.sh) are checked
@@ -123,6 +134,7 @@ proves the check catches it, plus proves honest negated/historical
 text passes.
 """
 import argparse
+import html
 import json
 import pathlib
 import re
@@ -130,6 +142,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import unicodedata
 
 BUDGETS = {
     "tunnello-broker": 6 * 1024 * 1024,
@@ -390,32 +403,193 @@ STALE_LAB_ALLOWLIST = {
 # old lab version (the lab.13 exemption, widened with the
 # Vietnamese/English spellings the docs actually use). Tight on
 # purpose: a bare "trước"/"before" does not exempt a line.
+# Lab.17: matched against diacritic-folded text, so the labels
+# below are the folded spellings ("lịch sử" -> "lich su").
 STALE_LAB_HISTORICAL_LINE = re.compile(
-    r"historical|lịch sử|số cũ|lúc đó|trước đây|bản cũ|"
-    r"phiên bản cũ|previous|old lab|old version|earlier release",
+    r"historical|lich su|so cu|luc do|truoc day|ban cu|"
+    r"phien ban cu|previous|old lab|old version|earlier release",
+    re.IGNORECASE)
+
+# Lab.17 lane C: current-state markers, in diacritic-folded
+# spelling. Lab.15/16 knew hiện tại/mới nhất/current/latest;
+# the lab.16 residual list named the synonyms that still passed
+# (hiện nay/cập nhật nhất/đang dùng/newest/currently, plus
+# diacritic-less spellings of every marker). The list stays
+# closed: a synonym outside it (bản đang chạy, most recent)
+# still passes and must be added here with a self-test when
+# found. Every pattern keeps the marker directly next to the
+# lab reference -- no loose window (see check_current_lab_version).
+_STALE_VI_MARKER = (r"(?:hien tai|hien nay|moi nhat|"
+                    r"cap nhat nhat|dang dung)")
+_STALE_EN_MARKER = r"(?:current|latest|newest)"
+# Separator between marker and lab reference: optional copula
+# and/or colon/semicolon, never a comma -- "phiên bản lab hiện
+# tại, lab.14 lane C thêm ..." is a list, not a current claim.
+_STALE_SEP = r"\s*(?:la\s*)?[:;]?\s*"
+STALE_CURRENT_PATTERNS = tuple(re.compile(pat, re.IGNORECASE)
+                               for pat in (
+    # bản/phiên bản/gói <marker> (là) lab.M
+    r"(?:ban|phien ban|goi) " + _STALE_VI_MARKER + _STALE_SEP
+    + r"\(?lab\.(\d+)",
+    # <marker> là / <marker>: / <marker> đang ở|chạy (bản) lab.M
+    _STALE_VI_MARKER
+    + r"(?:\s+la\s+|\s*[:;]\s*|\s+dang\s+(?:o|chay)\s+)"
+    + r"(?:ban |phien ban |goi )?\(?lab\.(\d+)",
+    # đang dùng (bản) lab.M, no copula needed
+    r"dang dung (?:ban |phien ban |goi )?\(?lab\.(\d+)",
+    # lab.M <marker> / lab.M là bản <marker>
+    r"lab\.(\d+) " + _STALE_VI_MARKER + r"\b",
+    r"lab\.(\d+) la (?:ban|phien ban|goi) " + _STALE_VI_MARKER
+    + r"\b",
+    # current/latest/newest (release) (is) lab.M
+    _STALE_EN_MARKER
+    + r" (?:lab |release |build |version )?(?:is\s+|[:;]\s*)?"
+    + r"\(?lab\.(\d+)",
+    # currently (on/running/using) (the newest release) lab.M
+    r"currently (?:is |on |running |using |at )?(?:the )?"
+    + r"(?:" + _STALE_EN_MARKER + r" )?"
+    + r"(?:release |build |version )?\(?lab\.(\d+)",
+    # lab.M (is) (the) current/latest/newest/currently
+    r"lab\.(\d+) (?:is )?(?:the )?"
+    + r"(?:current|latest|newest|currently)\b",
+))
+STALE_UNSIGNED_PATTERN = re.compile(
+    r"(?:goi|ban|package|build|release) lab\.(\d+)"
+    r"[^.;]{0,60}(?:van chua ky|still unsigned|chua ky so|"
+    r"unsigned)|lab\.(\d+) package[^.;]{0,40}still unsigned",
     re.IGNORECASE)
 
 
-def strip_markdown_markup(line):
-    """Plain text of a Markdown line for the stale-lab scan (lab.16).
+def _fold_diacritics(text):
+    """Vietnamese diacritic folding for the stale-lab scan:
+    hiện tại -> hien tai, đang dùng -> dang dung. Diacritic-less
+    claims were a named lab.16 residual; folding both the text
+    and the patterns makes the two spellings one. Ambiguity is
+    accepted (đang đứng folds to dang dung) because every
+    pattern still needs a lab reference directly beside the
+    marker."""
+    text = text.replace("đ", "d").replace("Đ", "D")
+    return "".join(ch for ch in unicodedata.normalize("NFD", text)
+                   if unicodedata.category(ch) != "Mn")
 
-    Lab.15 QC planted current-lab claims hidden by markup past the
-    scan ("Bản **hiện tại** là lab.14", "Bản hiện tại là
-    `lab.14`"). Emphasis/code/strikethrough markers and link
-    syntax are presentation, not wording, so they are removed
-    before the (unchanged) claim patterns run: ** __ * _ ` ~~
-    vanish, [text](url) / ![alt](url) / [text][ref] keep only
-    their text. A bare URL or autolink keeps its text, so a
-    full-version download link still fails as before. This does
-    not widen any pattern: a claim shape that passed in plain
-    text still passes, markup or not."""
+
+def normalize_stale_claim_text(line):
+    """Plain folded text of a Markdown line for the stale-lab
+    scan (lab.16 markup, lab.17 HTML/entity/zero-width).
+
+    Presentation must not hide a claim: Markdown emphasis/code/
+    strikethrough/link syntax (lab.16), HTML tags and comments,
+    HTML entities (including double-encoded, decoded twice),
+    zero-width/format/soft-hyphen characters, unicode spaces
+    and hyphens, NFKC compatibility forms (fullwidth lab．Ｍ),
+    backslash escapes and table-cell pipes are all normalised
+    away, then diacritics are folded (lab.17). Zero-width and
+    format characters become a U+200B sentinel the caller
+    expands both ways (deleted inside a word, spaced between
+    words). Block-level tags
+    become a space ("là<br>lab.M" stays two words), inline tags
+    vanish ("hiệ<b>n</b> tại" stays one word). A bare URL or
+    autolink keeps its text, so a full-version download link
+    still fails as before."""
+    for _ in range(2):  # double-encoded entities decode twice
+        unescaped = html.unescape(line)
+        if unescaped == line:
+            break
+        line = unescaped
+    line = unicodedata.normalize("NFKC", line)
+    line = re.sub(r"^\s*(>\s?)+", "", line)  # blockquote marker
+    line = re.sub(r"<!--.*?-->", " ", line, flags=re.DOTALL)
+    line = re.sub(
+        r"</?(?:br|p|div|li|ul|ol|tr|td|th|table|h[1-6]|"
+        r"blockquote|pre|section|article)\b[^>]*>", " ", line,
+        flags=re.IGNORECASE)
+    line = re.sub(r"</?[a-zA-Z][^>]*>", "", line)
     line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
     line = re.sub(r"!?\[([^\]]*)\]\[[^\]]*\]", r"\1", line)
+    line = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|<>])", r"\1", line)
+    line = line.translate({
+        0x200B: "\u200b", 0x200C: "\u200b", 0x200D: "\u200b", 0x200E: "\u200b",
+        0x200F: "\u200b", 0x202A: "\u200b", 0x202B: "\u200b", 0x202C: "\u200b",
+        0x202D: "\u200b", 0x202E: "\u200b", 0x2060: "\u200b", 0xFEFF: "\u200b",
+        0x00AD: "\u200b",
+        0x00A0: " ", 0x2000: " ", 0x2001: " ", 0x2002: " ",
+        0x2003: " ", 0x2004: " ", 0x2005: " ", 0x2006: " ",
+        0x2007: " ", 0x2008: " ", 0x2009: " ", 0x200A: " ",
+        0x202F: " ", 0x205F: " ", 0x3000: " ",
+        0x2010: "-", 0x2011: "-", 0x2012: "-", 0x2212: "-"})
     line = line.replace("**", "").replace("__", "")
     line = line.replace("~~", "").replace("`", "")
-    line = line.replace("*", "")
+    line = line.replace("*", "").replace("|", " ")
     line = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", line)
-    return line
+    line = line.replace("_", " ")
+    line = _fold_diacritics(line)
+    return re.sub(r"\s+", " ", line)
+
+
+def _logical_lines(text):
+    """Yield lists of physical lines forming one logical line
+    for the stale-lab scan (lab.17: claim split by wrapping).
+
+    Wrapped prose, list-item, blockquote and heading
+    continuations join the previous line, so "Bản hiện tại là /
+    lab.M" is judged as one claim. Blank lines, table rows,
+    horizontal rules and code fences break logical lines: a
+    marker at the end of one paragraph must not marry a lab
+    reference starting the next, and each table row / code line
+    keeps the per-line judgement it had before lab.17 (a claim
+    wrapped inside a code fence is a stated residual)."""
+    current = []
+    kind = None
+    in_fence = False
+
+    def flush():
+        nonlocal current, kind
+        done, current, kind = current, [], None
+        return done
+
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if re.match(r"(```|~~~)", stripped):
+            if current:
+                yield flush()
+            in_fence = not in_fence
+            yield [raw]
+            continue
+        if in_fence or not stripped:
+            if current:
+                yield flush()
+            if stripped:
+                yield [raw]
+            continue
+        if re.match(r"#{1,6}\s", stripped):
+            if current:
+                yield flush()
+            current, kind = [raw], "heading"
+        elif stripped.startswith("|") or re.fullmatch(
+                r"([-*_])(\s*\1){2,}", stripped):
+            if current:
+                yield flush()
+            yield [raw]
+        elif re.match(r"\s*([-*+]|\d+[.)])\s", raw):
+            if current:
+                yield flush()
+            current, kind = [raw], "list"
+        elif re.match(r"\s*>", raw):
+            if current and kind == "quote":
+                current.append(raw)
+            else:
+                if current:
+                    yield flush()
+                current, kind = [raw], "quote"
+        elif current and kind in ("para", "list", "quote",
+                                  "heading"):
+            current.append(raw)
+        else:
+            if current:
+                yield flush()
+            current, kind = [raw], "para"
+    if current:
+        yield flush()
 
 
 class Checker:
@@ -539,7 +713,12 @@ class Checker:
         references after the README bump, so lab.15 scans every
         README/docs Markdown file and also catches explicit
         current/latest claims naming another lab, in either
-        language. A reference ahead of the README (docs bumped
+        language. Lab.17 lane C widens the marker list to the
+        synonyms recorded as residual at lab.16 (hiện nay / cập
+        nhật nhất / đang dùng / newest / currently, diacritic-less
+        spellings folded in), normalises HTML/entity/zero-width
+        hiding away, and judges wrapped lines as one logical
+        line. A reference ahead of the README (docs bumped
         first) fails the same way. Exempt, by design: chronology
         files in STALE_LAB_ALLOWLIST (claim register, changelog --
         old versions there are the record itself), a line
@@ -576,58 +755,70 @@ class Checker:
                 allowlisted += 1
                 continue
             scanned += 1
-            for raw_line in path.read_text().splitlines():
-                # Lab.16: markup must not hide a stale/current claim
-                # (see strip_markdown_markup); messages quote the
-                # original line so the author sees what they wrote.
-                line = strip_markdown_markup(raw_line)
-                if STALE_LAB_HISTORICAL_LINE.search(line):
+            for physical in _logical_lines(path.read_text()):
+                # Lab.16/17: presentation must not hide a claim
+                # (see normalize_stale_claim_text) and wrapping
+                # must not split one (see _logical_lines). The
+                # physical lines are judged joined with a space
+                # (wrap at a word boundary), joined with nothing
+                # (wrap mid-word, "lab. / 10"), and with letter
+                # hyphens spaced ("hiện-tại"); matches union
+                # across the candidates and each (kind, lab)
+                # fails once. Messages quote the original lines.
+                parts = [normalize_stale_claim_text(raw)
+                         for raw in physical]
+                candidates = {" ".join(parts), "".join(
+                    part.strip() for part in parts)}
+                candidates |= {re.sub(r"(?<=[a-z])-(?=[a-z])", " ",
+                                      cand)
+                               for cand in list(candidates)}
+                # Zero-width sentinel: deleted (inside a word)
+                # and spaced (between words) are both judged.
+                candidates |= {cand.replace("\u200b", "")
+                               for cand in list(candidates)}
+                candidates |= {cand.replace("\u200b", " ")
+                               for cand in list(candidates)}
+                if any(STALE_LAB_HISTORICAL_LINE.search(cand)
+                       for cand in candidates):
                     continue
-                for m in re.finditer(r"v?0\.1\.0-lab\.(\d+)", line):
-                    if int(m.group(1)) != current:
-                        stale += 1
+                quote = " / ".join(raw.strip()
+                                    for raw in physical)[:160]
+                found = set()
+                for cand in candidates:
+                    for m in re.finditer(r"v?0\.1\.0-lab\.(\d+)",
+                                         cand):
+                        found.add(("version", int(m.group(1))))
+                    for m in STALE_UNSIGNED_PATTERN.finditer(cand):
+                        found.add(("unsigned",
+                                   int(m.group(1) or m.group(2))))
+                    # Explicit current-state claim naming a lab.
+                    # The marker must modify the lab reference
+                    # itself: "trạng thái hiện tại (nạp nóng
+                    # lab.M)" describes current behaviour of an
+                    # older feature and must not fail, so a loose
+                    # marker window is not used.
+                    for pat in STALE_CURRENT_PATTERNS:
+                        for m in pat.finditer(cand):
+                            found.add(("current", int(m.group(1))))
+                for kind, num in sorted(found):
+                    if num == current:
+                        continue
+                    stale += 1
+                    if kind == "version":
                         self.fail(
                             f"{rel}: stale lab version "
-                            f"0.1.0-lab.{m.group(1)} (current is "
-                            f"lab.{current}): {raw_line.strip()[:120]!r}")
-                for m in re.finditer(
-                        r"(?:gói|bản|package|build|release) lab\.(\d+)"
-                        r"[^.;]{0,60}(?:vẫn chưa ký|still unsigned|"
-                        r"chưa ký số|unsigned)|"
-                        r"lab\.(\d+) package[^.;]{0,40}still unsigned",
-                        line, re.IGNORECASE):
-                    num = int(m.group(1) or m.group(2))
-                    if num != current:
-                        stale += 1
+                            f"0.1.0-lab.{num} (current is "
+                            f"lab.{current}): {quote!r}")
+                    elif kind == "unsigned":
                         self.fail(
                             f"{rel}: still-unsigned claim names old "
                             f"lab.{num} package (current is "
-                            f"lab.{current}): {raw_line.strip()[:120]!r}")
-                # Explicit current/latest claim naming a lab. The
-                # marker must modify the lab reference itself:
-                # "trạng thái hiện tại (nạp nóng lab.M)" describes
-                # current behaviour of an older feature and must
-                # not fail, so a loose hiện-tại window is not used.
-                for pat in (
-                        r"(?:bản|phiên bản|gói) (?:hiện tại|mới nhất) "
-                        r"(?:là )?lab\.(\d+)",
-                        r"hiện tại là (?:bản |phiên bản |gói )?"
-                        r"lab\.(\d+)",
-                        r"lab\.(\d+) hiện tại\b",
-                        r"lab\.(\d+) là (?:bản|phiên bản|gói) "
-                        r"(?:hiện tại|mới nhất)\b",
-                        r"(?:current|latest) (?:lab |release |build |"
-                        r"version )?(?:is )?lab\.(\d+)",
-                        r"lab\.(\d+) (?:is )?(?:the )?"
-                        r"(?:current|latest)\b"):
-                    for m in re.finditer(pat, line, re.IGNORECASE):
-                        if int(m.group(1)) != current:
-                            stale += 1
-                            self.fail(
-                                f"{rel}: stale current-lab claim "
-                                f"names lab.{m.group(1)} (current "
-                                f"is lab.{current}): "
-                                f"{raw_line.strip()[:120]!r}")
+                            f"lab.{current}): {quote!r}")
+                    else:
+                        self.fail(
+                            f"{rel}: stale current-lab claim "
+                            f"names lab.{num} (current "
+                            f"is lab.{current}): {quote!r}")
         if not stale:
             self.ok(f"current lab version consistent: lab.{current} "
                     f"across {scanned} README/docs files "
@@ -1866,6 +2057,101 @@ def self_test():
                        "Bản **hiện tại** là `lab.12` "
                        "([v0.1.0-lab.12](https://example.invalid)); "
                        "gói **lab.12** vẫn chưa ký.\n"}))
+    # Lab.17 lane C: residual batch recorded at lab.16 --
+    # synonyms outside the marker list, HTML/entity/zero-width
+    # hiding, claim split by wrapping. Each planted shape must
+    # fail; the same shapes naming the current lab, honest
+    # feature-history with the new markers, a wrapped historical
+    # label, and marker/lab separated by a paragraph, list-item
+    # or table-row boundary must keep passing.
+    for name, body, expect in (
+            ("stale hien-nay claim caught (lab.17)",
+             "Bản hiện nay là lab.10.\n", "stale current-lab claim"),
+            ("stale cap-nhat-nhat claim caught (lab.17)",
+             "Bản cập nhật nhất là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale dang-dung claim caught (lab.17)",
+             "Bản đang dùng là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale dang-dung direct claim caught (lab.17)",
+             "Đang dùng lab.10 cho máy nhà.\n",
+             "stale current-lab claim"),
+            ("stale newest claim caught (lab.17)",
+             "The newest release is lab.10.\n",
+             "stale current-lab claim"),
+            ("stale currently claim caught (lab.17)",
+             "We are currently on lab.10.\n",
+             "stale current-lab claim"),
+            ("stale diacritic-less claim caught (lab.17)",
+             "Ban hien nay la lab.10, goi lab.10 van chua ky.\n",
+             "stale current-lab claim"),
+            ("stale lab hien-nay postposed caught (lab.17)",
+             "lab.10 hiện nay.\n", "stale current-lab claim"),
+            ("stale lab newest postposed caught (lab.17)",
+             "lab.10 is the newest.\n", "stale current-lab claim"),
+            ("stale html-split claim caught (lab.17)",
+             "Bản hiệ<b>n</b> tại là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale entity claim caught (lab.17)",
+             "Bản hi&#7879;n&nbsp;tại là &#108;ab.10.\n",
+             "stale current-lab claim"),
+            ("stale entity full-version caught (lab.17)",
+             "Tải v0.1.0-lab&#46;10 tại đây.\n",
+             "stale lab version"),
+            ("stale zero-width marker caught (lab.17)",
+             "Bản hiện\u200btại là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale zero-width lab caught (lab.17)",
+             "Bản hiện tại là lab\u200b.10.\n",
+             "stale current-lab claim"),
+            ("stale wrapped marker-lab caught (lab.17)",
+             "Bản hiện tại là\nlab.10.\n",
+             "stale current-lab claim"),
+            ("stale wrapped marker caught (lab.17)",
+             "Bản hiện\ntại là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale wrapped lab-dot caught (lab.17)",
+             "Bản hiện tại là lab.\n10.\n",
+             "stale current-lab claim"),
+            ("stale wrapped list claim caught (lab.17)",
+             "- Bản hiện nay là\n  lab.10 cho máy nhà.\n",
+             "stale current-lab claim"),
+            ("stale wrapped quote claim caught (lab.17)",
+             "> Bản hiện tại là\n> lab.10.\n",
+             "stale current-lab claim"),
+            ("stale wrapped heading claim caught (lab.17)",
+             "## Bản hiện tại\nlab.10\n",
+             "stale current-lab claim"),
+            ("stale wrapped still-unsigned caught (lab.17)",
+             "Gói lab.10 vẫn\nchưa ký.\n",
+             "still-unsigned claim names old"),
+            ("stale table-cell claim caught (lab.17)",
+             "| Bản hiện tại | lab.10 |\n",
+             "stale current-lab claim"),
+            ("current synonyms/html/wrap passes (lab.17)",
+             "Bản hiện nay là\nlab.12; gói <b>lab.12</b> vẫn "
+             "chưa ký. The newest release is lab.12, currently "
+             "on lab.12.\n", None),
+            ("feature-history synonyms pass (lab.17)",
+             "Lock đang dùng, hợp nhất ở lab.10; trạng thái "
+             "hiện tại (nạp nóng lab.10) giữ cert cũ. Tunnello "
+             "is currently a lab preview; từ lab.10 broker nạp "
+             "nóng cert, lab.11 thêm SIGHUP.\n", None),
+            ("historical wrapped label passes (lab.17)",
+             "Bản cũ\n`v0.1.0-lab.10` lúc đó, gói lab.10 vẫn "
+             "chưa ký.\n", None),
+            ("marker/lab block boundary passes (lab.17)",
+             "Bản hiện tại đã ổn.\n\nlab.10 thêm SIGHUP.\n"
+             "- Bản hiện tại đã ổn\n- lab.10 thêm SIGHUP\n"
+             "| Trạng thái hiện tại | nạp nóng |\n"
+             "| lab.10 | thêm SIGHUP |\n", None),
+    ):
+        run_case(name,
+                 lambda r, b=body: _fixture(
+                     r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                     GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                     docs={"faq.md": b}),
+                 expect)
     run_case("stale OSV claim caught (lab.9)",
              lambda r: _fixture(
                  r, GOOD_VI.replace("OSV 1 package", "OSV 177 package"),

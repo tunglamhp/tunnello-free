@@ -16,6 +16,7 @@
 
 pub mod abuse;
 mod bandwidth;
+mod capped_file;
 mod cert_watch;
 pub mod dashboard;
 pub mod domain;
@@ -310,6 +311,17 @@ pub struct BrokerConfig {
     pub tcp_bind_ip: IpAddr,
     pub base_domain: String,
     pub tls: Option<TlsConfig>,
+    /// Expected DNS names for the tunnel-WS certificate (lab.17
+    /// lane B): the concrete host(s) clients dial. When non-empty,
+    /// a hot-reload candidate whose leaf SANs do not cover every
+    /// name (exact, or a single-label wildcard covering it) is
+    /// rejected fail-closed and the previous certificate keeps
+    /// serving; startup only warns, like the other slots. Empty
+    /// (default) keeps the previous behaviour: no SAN expectation
+    /// for this slot. Setting names without `tls` refuses startup
+    /// rather than silently doing nothing. CLI:
+    /// `--tls-expected-name` (repeatable).
+    pub ws_tls_expected_names: Vec<String>,
     /// Public HTTPS visitor listener (lab.12 SNI termination).
     /// `https_bind` and `https_tls` must be set together; with
     /// neither set there is no HTTPS listener and custom domains
@@ -416,6 +428,9 @@ impl std::fmt::Debug for BrokerConfig {
             .field("http_bind", &self.http_bind)
             .field("base_domain", &self.base_domain)
             .field("https_bind", &self.https_bind)
+            // Count only: expected names are operator hostnames and
+            // stay out of debug/log surfaces like every other name.
+            .field("ws_tls_expected_names", &self.ws_tls_expected_names.len())
             .field(
                 "https_custom_certs",
                 &self.https_tls.as_ref().map(|t| t.custom_certs.len()),
@@ -438,6 +453,7 @@ impl Default for BrokerConfig {
             tcp_bind_ip: "127.0.0.1".parse().unwrap(),
             base_domain: "localhost".to_string(),
             tls: None,
+            ws_tls_expected_names: Vec::new(),
             https_bind: None,
             https_tls: None,
             cert_reload_interval: Duration::from_secs(30),
@@ -822,16 +838,73 @@ impl SlugRegistry {
 // Token store (JSON file, hashes only, mode 600)
 // ---------------------------------------------------------------------------
 
-/// Load a token store file. A missing file is an error here; callers that
-/// create a fresh store use [`load_token_store_or_empty`].
+/// Cap on secret/key/password-hash files the CLI reads
+/// (lab.17 lane A; see `capped_file` for the full table).
+pub use capped_file::MAX_SECRET_FILE_BYTES;
+
+/// Load a token store file, size-capped while reading
+/// (lab.17 lane A). A missing file is an error here; callers
+/// that create a fresh store use [`load_token_store_or_empty`].
+/// Errors are fixed categories: no path, no file content (the
+/// JSON error contributes only line/column).
 pub fn load_token_store(path: &Path) -> Result<Vec<TokenRecord>, BrokerError> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| BrokerError::Store(format!("cannot read {}: {e}", path.display())))?;
+    let raw =
+        capped_file::read_capped_string(path, capped_file::MAX_TOKEN_STORE_BYTES).map_err(|e| {
+            BrokerError::Store(capped_file::capped_error_message(
+                "token store",
+                capped_file::MAX_TOKEN_STORE_BYTES,
+                &e,
+            ))
+        })?;
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    serde_json::from_str(&raw)
-        .map_err(|e| BrokerError::Store(format!("invalid token store {}: {e}", path.display())))
+    serde_json::from_str(&raw).map_err(|e| {
+        BrokerError::Store(format!(
+            "invalid token store file (JSON error at line {} column {})",
+            e.line(),
+            e.column()
+        ))
+    })
+}
+
+/// Change fingerprint for the serve loop's token-store poll:
+/// the capped raw file text, or empty when it cannot be read
+/// within the cap. An oversized store therefore never replaces
+/// the running set — `load_token_store` on the same poll
+/// reports the fixed size-limit error and the previous set
+/// keeps serving.
+pub fn token_store_fingerprint(path: &Path) -> String {
+    capped_file::read_capped_string(path, capped_file::MAX_TOKEN_STORE_BYTES).unwrap_or_default()
+}
+
+/// Load a blocked/allowed slug list file, size-capped while
+/// reading (lab.17 lane A). `kind` is the fixed file-kind label
+/// for the clean error (`blocked-slug` / `allowed-slug`).
+pub fn load_slug_list_file(path: &Path, kind: &str) -> Result<Vec<String>, BrokerError> {
+    let text =
+        capped_file::read_capped_string(path, capped_file::MAX_SLUG_LIST_BYTES).map_err(|e| {
+            BrokerError::Config(capped_file::capped_error_message(
+                kind,
+                capped_file::MAX_SLUG_LIST_BYTES,
+                &e,
+            ))
+        })?;
+    Ok(parse_blocklist_file(&text))
+}
+
+/// Read an operator secret file (admin password hash, OIDC
+/// client secret), size-capped while reading (lab.17 lane A).
+/// `kind` is the fixed file-kind label for the clean error;
+/// the path and content never appear in it.
+pub fn read_secret_file(path: &Path, kind: &str) -> Result<String, BrokerError> {
+    capped_file::read_capped_string(path, capped_file::MAX_SECRET_FILE_BYTES).map_err(|e| {
+        BrokerError::Config(capped_file::capped_error_message(
+            kind,
+            capped_file::MAX_SECRET_FILE_BYTES,
+            &e,
+        ))
+    })
 }
 
 pub fn load_token_store_or_empty(path: &Path) -> Result<Vec<TokenRecord>, BrokerError> {
@@ -915,13 +988,23 @@ pub fn load_slug_freeze_file(path: &Path) -> Result<Vec<FrozenSlug>, BrokerError
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let raw = fs::read_to_string(path)
-        .map_err(|e| BrokerError::Store(format!("cannot read {}: {e}", path.display())))?;
+    let raw =
+        capped_file::read_capped_string(path, capped_file::MAX_SLUG_FREEZE_BYTES).map_err(|e| {
+            BrokerError::Store(capped_file::capped_error_message(
+                "slug freeze",
+                capped_file::MAX_SLUG_FREEZE_BYTES,
+                &e,
+            ))
+        })?;
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
     serde_json::from_str(&raw).map_err(|e| {
-        BrokerError::Store(format!("invalid slug freeze file {}: {e}", path.display()))
+        BrokerError::Store(format!(
+            "invalid slug freeze file (JSON error at line {} column {})",
+            e.line(),
+            e.column()
+        ))
     })
 }
 
@@ -1723,6 +1806,12 @@ impl BrokerState {
                     .set_cert_expiry_seconds(window.not_after_unix - now);
                 self.metrics
                     .set_cert_generation(self.cert_watch.generation_total());
+                // Per-slot ack gauge (lab.17 lane B): custom slots
+                // by configuration-order index, never by domain;
+                // the metrics module caps cardinality fail-closed.
+                for (slot, generation) in self.cert_watch.slot_generations() {
+                    self.metrics.set_cert_slot_generation(slot, generation);
+                }
                 let tier = cert_watch::expiry_tier(window, now);
                 self.health.set_check(
                     CheckId::Cert,
@@ -1996,7 +2085,8 @@ impl BrokerHandle {
     }
 
     /// Serving TLS certificates: validity windows and hot-reload
-    /// outcomes per fixed slot label (no hostname). Empty without TLS.
+    /// outcomes per slot id (custom slots numbered by configuration
+    /// order, no hostname). Empty without TLS.
     pub fn cert_status(&self) -> Vec<CertStatusInfo> {
         self.state.cert_watch.statuses()
     }
@@ -2336,6 +2426,27 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
     if let Some(dashboard) = &config.dashboard {
         dashboard.validate()?;
     }
+    // Expected-name SAN checks (lab.17 lane B) must never be
+    // silently inert: names without the slot's TLS pair refuse
+    // startup, and malformed names refuse here rather than
+    // rejecting every renewal later.
+    if !config.ws_tls_expected_names.is_empty() && config.tls.is_none() {
+        return Err(BrokerError::Config(
+            "ws_tls_expected_names needs the ws TLS pair (tls)".to_string(),
+        ));
+    }
+    cert_watch::normalize_expected_names("ws", &config.ws_tls_expected_names)?;
+    match &config.dashboard {
+        Some(dashboard) if !dashboard.tls_expected_names.is_empty() && dashboard.tls.is_none() => {
+            return Err(BrokerError::Config(
+                "dashboard tls_expected_names needs the admin TLS pair (dashboard.tls)".to_string(),
+            ));
+        }
+        Some(dashboard) => {
+            cert_watch::normalize_expected_names("admin", &dashboard.tls_expected_names)?;
+        }
+        None => {}
+    }
     config
         .abuse_policy
         .validate()
@@ -2573,7 +2684,12 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
     let mut cert_slots: Vec<Arc<cert_watch::CertSlot>> = Vec::new();
     let tls_acceptor = match &config.tls {
         Some(tls) => {
-            let slot = cert_watch::CertSlot::load("ws", tls, Vec::new())?;
+            let slot = cert_watch::CertSlot::load(
+                tunnello_obs::CertSlotLabel::Ws,
+                tls,
+                cert_watch::normalize_expected_names("ws", &config.ws_tls_expected_names)?,
+                cert_watch::SanPolicy::ExactOrWildcard,
+            )?;
             cert_slots.push(slot.clone());
             Some(build_tls_acceptor(slot)?)
         }
@@ -2582,16 +2698,26 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
     let https_cert_slots = match &config.https_tls {
         Some(public) => {
             let default_slot = cert_watch::CertSlot::load(
-                "https-default",
+                tunnello_obs::CertSlotLabel::HttpsDefault,
                 &public.default_cert,
                 vec![base_domain.clone(), format!("*.{base_domain}")],
+                cert_watch::SanPolicy::Exact,
             )?;
             cert_slots.push(default_slot.clone());
             let mut custom_slots = HashMap::new();
-            for entry in &public.custom_certs {
+            // Custom slots are numbered by configuration order
+            // (lab.17 lane B): the index distinguishes the slot in
+            // cert_status/ack log/metrics without exposing the
+            // customer domain, and the configuration cap above
+            // (MAX_CUSTOM_DOMAIN_CERTS) bounds the series count.
+            for (index, entry) in public.custom_certs.iter().enumerate() {
                 let domain = validate_custom_domain(&entry.domain, &base_domain)?;
-                let slot =
-                    cert_watch::CertSlot::load("https-custom", &entry.tls, vec![domain.clone()])?;
+                let slot = cert_watch::CertSlot::load(
+                    tunnello_obs::CertSlotLabel::HttpsCustom(index as u16),
+                    &entry.tls,
+                    vec![domain.clone()],
+                    cert_watch::SanPolicy::Exact,
+                )?;
                 cert_slots.push(slot.clone());
                 custom_slots.insert(domain, slot);
             }
@@ -2602,7 +2728,12 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
     let admin_cert_slot = match &config.dashboard {
         Some(dashboard) => match &dashboard.tls {
             Some(tls) => {
-                let slot = cert_watch::CertSlot::load("admin", tls, Vec::new())?;
+                let slot = cert_watch::CertSlot::load(
+                    tunnello_obs::CertSlotLabel::Admin,
+                    tls,
+                    cert_watch::normalize_expected_names("admin", &dashboard.tls_expected_names)?,
+                    cert_watch::SanPolicy::ExactOrWildcard,
+                )?;
                 cert_slots.push(slot.clone());
                 Some(slot)
             }

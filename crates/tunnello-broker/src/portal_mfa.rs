@@ -281,12 +281,18 @@ fn hex(bytes: &[u8]) -> String {
 /// Load the operator key file (base64, exactly 32 bytes — same
 /// format as the admin TOTP key file, different file).
 pub fn load_portal_mfa_key(path: &Path) -> Result<[u8; 32], BrokerError> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        BrokerError::Config(format!(
-            "portal MFA key: cannot read key file {}: {e}",
-            path.display()
-        ))
-    })?;
+    let raw =
+        crate::capped_file::read_capped_string(path, crate::capped_file::MAX_SECRET_FILE_BYTES)
+            .map_err(|e| {
+                BrokerError::Config(format!(
+                    "portal MFA key: {}",
+                    crate::capped_file::capped_error_message(
+                        "key",
+                        crate::capped_file::MAX_SECRET_FILE_BYTES,
+                        &e,
+                    )
+                ))
+            })?;
     let bytes = STANDARD
         .decode(raw.trim())
         .map_err(|_| BrokerError::Config("portal MFA key: key file is not base64".into()))?;
