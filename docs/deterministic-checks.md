@@ -82,11 +82,13 @@ python3 scripts/osv-scan.py --allow-advisory RUSTSEC-2026-0543
 # khi Cargo.lock đổi: làm mới manifest licence
 cargo metadata --format-version 1 --offline > /tmp/metadata.json
 python3 scripts/refresh-sbom-licences.py /tmp/metadata.json
-# khi đã có binary stripped:
-python3 scripts/check-deterministic.py --bin-dir dist/arm64
+# khi đã có binary stripped đóng gói x86_64 (khớp tuyệt đối size README):
+python3 scripts/check-deterministic.py --bin-dir <thư-mục-bin-đóng-gói>
+# binary kiến trúc khác (ARM64 CI, size khác hợp lệ): chỉ trần ngân sách
+python3 scripts/check-deterministic.py --bin-dir dist/arm64 --budget-only
 ```
 
-`--self-test` (155/155 tại lab.14 lane C, branch chưa merge;
+`--self-test` (156/156 tại lab.14 tích hợp; 155/155 tại lane C;
 152/152 tại lab.13 tích hợp; 82/82 tại
 lab.11) trồng từng lỗi (số package sai, size README lệch 1 B so
 binary đóng gói ở cả vi/en, claim cấm gồm "băng thông

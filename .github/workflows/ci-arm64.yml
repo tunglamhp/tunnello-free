@@ -81,7 +81,7 @@ jobs:
         run: scripts/ci-arm64.sh --test --require-qemu --out-dir dist/arm64
 
       - name: Binary size budgets (deterministic checks, lab.8)
-        run: python3 scripts/check-deterministic.py --bin-dir dist/arm64
+        run: python3 scripts/check-deterministic.py --bin-dir dist/arm64 --budget-only
 
       - name: Upload stripped ARM64 binaries
         uses: actions/upload-artifact@v4

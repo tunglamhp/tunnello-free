@@ -20,7 +20,7 @@ router, không cần IP tĩnh phía client.
 
 > **Trạng thái: lab/preview `v0.1.0-lab.14`, chưa phát hành chính
 > thức.** Kiểm chứng nội bộ: 520 test workspace đạt QC độc lập
-> lab.14 (520/0/0, 45 suite; deterministic self-test 155/155;
+> lab.14 (520/0/0, 45 suite; deterministic self-test 156/156;
 > lab.13 là 515/0/0, 45 suite, self-test 152/152), SIGHUP nạp
 > chứng chỉ ngay + ack generation, nạp nóng per-slot độc lập
 > (ws/https mặc định/từng tên miền riêng/admin), lỗi nạp không lộ

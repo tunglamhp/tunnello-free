@@ -93,7 +93,12 @@ Born from concrete lab.7 errors, not generic lint:
 
 Usage:
   scripts/check-deterministic.py [--root .] [--sbom-dir dist/sbom]
-                                 [--bin-dir dist/arm64] [--skip-guard]
+                                 [--bin-dir dist/arm64] [--budget-only]
+                                 [--skip-guard]
+  --bin-dir exact-matches README stated sizes against the packaged
+  binaries (x86_64 package.sh output); --budget-only keeps only the
+  size budgets, for other-arch binaries (ARM64 CI) whose sizes
+  legitimately differ from the README package numbers.
   scripts/check-deterministic.py --self-test
 
 Exit 0 = all checks pass, 1 = a check failed (each failure printed),
@@ -737,7 +742,7 @@ class Checker:
                         m.group(1).replace(sep, ""))
         return stated
 
-    def check_bin_dir(self, bin_dir):
+    def check_bin_dir(self, bin_dir, exact=True):
         bin_dir = pathlib.Path(bin_dir)
         stated = self._stated_readme_sizes()
         for name, budget in BUDGETS.items():
@@ -750,11 +755,15 @@ class Checker:
                 self.fail(f"{name} size {size} B exceeds budget {budget} B")
             else:
                 self.ok(f"{name} size {size} B within budget {budget} B")
+            if not exact:
+                continue
             # Exact-match the packaged size the READMEs claim. The
             # bin-dir must be the stripped packaged binaries
             # (scripts/package.sh output); a direct cargo build
             # differs by the path-remap delta and will fail here,
             # which is the point: README numbers describe the package.
+            # Other-arch binaries (ARM64 musl in CI) use
+            # --budget-only: their sizes differ legitimately.
             short = name.removeprefix("tunnello-")
             for rel, claimed in sorted(stated.get(short, {}).items()):
                 if claimed != size:
@@ -1032,7 +1041,8 @@ class Checker:
             else:
                 self.ok(f"{label} PASS")
 
-    def run(self, sbom_dir=None, bin_dir=None, skip_guard=False):
+    def run(self, sbom_dir=None, bin_dir=None, skip_guard=False,
+            budget_only=False):
         counts = self.lock_counts()
         if counts:
             self.check_doc_numbers(counts)
@@ -1045,7 +1055,7 @@ class Checker:
         self.check_forbidden_claims()
         self.check_readme_sizes()
         if bin_dir:
-            self.check_bin_dir(bin_dir)
+            self.check_bin_dir(bin_dir, exact=not budget_only)
         if not skip_guard:
             self.check_guard()
         return self
@@ -1666,6 +1676,32 @@ def self_test():
             print(f"self-test {'PASS' if ok else 'FAIL'}: {name}"
                   + ("" if ok else f" -- {'; '.join(checker.failures)}"))
 
+    # Lab.14 integrator: ARM64 CI binaries differ from the x86_64
+    # README package sizes legitimately; --budget-only must pass a
+    # drifted-but-under-budget size and still catch oversize.
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        _fixture(root, GOOD_VI, GOOD_EN)
+        bindir = root / "bin"
+        bindir.mkdir()
+        for bin_name, size in (("tunnello-broker", 4_868_488),
+                               ("tunnello-client", 1000),
+                               ("tunnello-acme", 1000)):
+            with open(bindir / bin_name, "wb") as fh:
+                fh.truncate(size)
+        checker = Checker(root).run(bin_dir=bindir, skip_guard=True,
+                                    budget_only=True)
+        ok = not checker.failures
+        with open(bindir / "tunnello-broker", "wb") as fh:
+            fh.truncate(6 * 1024 * 1024 + 1)
+        checker = Checker(root).run(bin_dir=bindir, skip_guard=True,
+                                    budget_only=True)
+        ok = ok and any("exceeds" in f for f in checker.failures)
+        name = "budget-only passes arch drift, catches oversize (lab.14)"
+        cases.append((name, ok, "; ".join(checker.failures)))
+        print(f"self-test {'PASS' if ok else 'FAIL'}: {name}"
+              + ("" if ok else f" -- {'; '.join(checker.failures)}"))
+
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
         _fixture(root, GOOD_VI, GOOD_EN)
@@ -1789,6 +1825,9 @@ def main(argv=None):
     ap.add_argument("--root", default=".")
     ap.add_argument("--sbom-dir", default=None)
     ap.add_argument("--bin-dir", default=None)
+    ap.add_argument("--budget-only", action="store_true",
+                    help="with --bin-dir: size budgets only, no exact "
+                         "README size match (other-arch binaries)")
     ap.add_argument("--skip-guard", action="store_true",
                     help="skip commercial guard (self-test fixtures only)")
     ap.add_argument("--self-test", action="store_true")
@@ -1797,7 +1836,8 @@ def main(argv=None):
         return self_test()
     checker = Checker(args.root).run(sbom_dir=args.sbom_dir,
                                      bin_dir=args.bin_dir,
-                                     skip_guard=args.skip_guard)
+                                     skip_guard=args.skip_guard,
+                                     budget_only=args.budget_only)
     for msg in checker.passes:
         print(f"ok: {msg}")
     for msg in checker.failures:

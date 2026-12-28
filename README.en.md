@@ -20,7 +20,7 @@ is configured). No inbound router ports, no static IP client-side.
 
 > **Status: lab/preview `v0.1.0-lab.14`, not an official release.**
 > Internal verification: 520 workspace tests passed independent QC
-> in lab.14 (520/0/0, 45 suites; deterministic self-test 155/155;
+> in lab.14 (520/0/0, 45 suites; deterministic self-test 156/156;
 > lab.13 was 515/0/0, 45 suites, self-test 152/152), SIGHUP
 > immediate certificate reload with a generation ack, independent
 > per-slot hot reload (ws / default HTTPS / each custom domain /
