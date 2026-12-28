@@ -372,6 +372,103 @@ check8() {
     record 8 FAIL "export hook did not request systemctl reload"
     return 1
   fi
+  # Lab.15: opt-in ack verification. Fake curl serves scripted
+  # metrics from state files; fake systemctl moves them, exactly
+  # like a broker swap/rejection would. Six sub-cases:
+  # ack verified (generation rises), ack timeout (rejected: failed
+  # counter rises, generation stays), reload request failure,
+  # ack URL without RELOAD=1 (refused before export), non-loopback
+  # ack URL (refused), baseline scrape failure (export+reload still
+  # happen, exit nonzero as UNVERIFIED). None may claim success.
+  local ack_gen="$WORK/ack-gen" ack_failed="$WORK/ack-failed" ack_out="$WORK/ack-out.log"
+  cat >"$fakebin/curl" <<CURL
+#!/bin/sh
+[ -f "$WORK/curl-fail" ] && exit 22
+printf 'tunnello_cert_generation %s\ntunnello_cert_reloads_total{result="ok"} 0\ntunnello_cert_reloads_total{result="failed"} %s\n' "\$(cat "$ack_gen")" "\$(cat "$ack_failed")"
+CURL
+  chmod 755 "$fakebin/curl"
+  local ack_url="http://127.0.0.1:9/metrics"
+  ack_run() { # extra env assignments as arguments
+    env PATH="$fakebin:$PATH" TUNNELLO_CERT_PATH="$src/fullchain.pem" \
+        TUNNELLO_KEY_PATH="$src/privkey.pem" TUNNELLO_CERT_EXPORT_DIR="$dst" \
+        "$@" "$PREFIX/current/packaging/acme-export-cert.sh" >"$ack_out" 2>&1
+  }
+  # (1) generation 3 -> 4 on reload: ack verified, exit 0.
+  echo 3 >"$ack_gen"; echo 0 >"$ack_failed"; rm -f "$WORK/curl-fail"
+  printf '#!/bin/sh\necho 4 >"%s"\n' "$ack_gen" >"$fakebin/systemctl"
+  chmod 755 "$fakebin/systemctl"
+  if ! ack_run TUNNELLO_BROKER_RELOAD=1 TUNNELLO_BROKER_RELOAD_ACK_URL="$ack_url" \
+       TUNNELLO_BROKER_RELOAD_ACK_TIMEOUT_SECS=5 TUNNELLO_BROKER_RELOAD_ACK_INTERVAL_SECS=0.1; then
+    record 8 FAIL "ack-verified hook run failed: $(tail -n1 "$ack_out")"
+    return 1
+  fi
+  if ! grep -qF 'reload ack verified: tunnello_cert_generation 3 -> 4' "$ack_out"; then
+    record 8 FAIL "ack success not reported with generation move"
+    return 1
+  fi
+  # (2) rejected candidate: failed 0 -> 1, generation stays 4:
+  # timeout, exit nonzero, no success claim.
+  echo 0 >"$ack_failed"
+  printf '#!/bin/sh\necho 1 >"%s"\n' "$ack_failed" >"$fakebin/systemctl"
+  chmod 755 "$fakebin/systemctl"
+  if ack_run TUNNELLO_BROKER_RELOAD=1 TUNNELLO_BROKER_RELOAD_ACK_URL="$ack_url" \
+       TUNNELLO_BROKER_RELOAD_ACK_TIMEOUT_SECS=2 TUNNELLO_BROKER_RELOAD_ACK_INTERVAL_SECS=0.1; then
+    record 8 FAIL "ack timeout run exited 0 (false success)"
+    return 1
+  fi
+  if ! grep -qF 'reload ack timeout' "$ack_out" \
+     || grep -qF 'ack verified' "$ack_out"; then
+    record 8 FAIL "ack timeout not reported clearly"
+    return 1
+  fi
+  # (3) systemctl reload itself fails: exit nonzero, clear error.
+  printf '#!/bin/sh\nexit 1\n' >"$fakebin/systemctl"
+  chmod 755 "$fakebin/systemctl"
+  if ack_run TUNNELLO_BROKER_RELOAD=1 TUNNELLO_BROKER_RELOAD_ACK_URL="$ack_url"; then
+    record 8 FAIL "reload-failure hook run exited 0"
+    return 1
+  fi
+  if ! grep -qF 'systemctl reload tunnello-broker.service failed' "$ack_out"; then
+    record 8 FAIL "reload failure not reported clearly"
+    return 1
+  fi
+  # (4) ack URL without RELOAD=1: refused before exporting.
+  local dst4="$WORK/cert-export-ack-refused"
+  mkdir -p "$dst4"
+  if env PATH="$fakebin:$PATH" TUNNELLO_BROKER_RELOAD_ACK_URL="$ack_url" \
+       TUNNELLO_CERT_PATH="$src/fullchain.pem" TUNNELLO_KEY_PATH="$src/privkey.pem" \
+       TUNNELLO_CERT_EXPORT_DIR="$dst4" \
+       "$PREFIX/current/packaging/acme-export-cert.sh" >"$ack_out" 2>&1; then
+    record 8 FAIL "ack URL without RELOAD=1 was accepted"
+    return 1
+  fi
+  if [ -e "$dst4/fullchain.pem" ]; then
+    record 8 FAIL "ack misconfiguration still exported the pair"
+    return 1
+  fi
+  # (5) non-loopback ack URL: refused (metrics has no token auth).
+  if ack_run TUNNELLO_BROKER_RELOAD=1 \
+       TUNNELLO_BROKER_RELOAD_ACK_URL="http://192.0.2.1/metrics"; then
+    record 8 FAIL "non-loopback ack URL was accepted"
+    return 1
+  fi
+  # (6) baseline scrape fails: pair exported + reload requested,
+  # but exit nonzero as UNVERIFIED, never a success claim.
+  touch "$WORK/curl-fail"
+  rm -f "$dst/fullchain.pem" "$reload_log"
+  printf '#!/bin/sh\necho "$@" >>"%s"\n' "$reload_log" >"$fakebin/systemctl"
+  chmod 755 "$fakebin/systemctl"
+  if ack_run TUNNELLO_BROKER_RELOAD=1 TUNNELLO_BROKER_RELOAD_ACK_URL="$ack_url"; then
+    record 8 FAIL "baseline-scrape-failure run exited 0 (false success)"
+    return 1
+  fi
+  if [ ! -f "$dst/fullchain.pem" ] \
+     || ! grep -qxF 'reload tunnello-broker.service' "$reload_log" 2>/dev/null \
+     || ! grep -qF 'ack UNVERIFIED' "$ack_out"; then
+    record 8 FAIL "baseline failure must still export+reload and report UNVERIFIED"
+    return 1
+  fi
+  rm -f "$WORK/curl-fail"
   local analyze="systemd-analyze not run"
   if command -v systemd-analyze >/dev/null 2>&1; then
     if systemd-analyze verify "$PREFIX/current/packaging/systemd/"*.service \
@@ -390,7 +487,7 @@ check8() {
     fi
   fi
   if [ "$missing" = "0" ]; then
-    record 8 PASS "broker/client/acme units carry all hardening directives + ExecReload; cert export 600->640 + reload request works; $analyze"
+    record 8 PASS "broker/client/acme units carry all hardening directives + ExecReload; cert export 600->640 + reload request works; ack verification 6/6 sub-cases (verified/timeout-rejected/reload-fail/no-reload-refused/non-loopback-refused/baseline-unverified); $analyze"
     return 0
   fi
   record 8 FAIL "unit hardening directives missing (see log)"

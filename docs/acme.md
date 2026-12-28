@@ -199,6 +199,32 @@ cũ vẫn phục vụ). Không SIGHUP thì broker vẫn poll thư mục đó
 (mặc định 30 giây, tối đa hai chu kỳ poll sau export) như lab.13.
 Không cần restart sau gia hạn ở cả hai đường.
 
+Từ lab.15 hook tự đọc ack khi operator opt-in
+`TUNNELLO_BROKER_RELOAD_ACK_URL=http://127.0.0.1:<admin-port>/metrics`
+(kèm `TUNNELLO_BROKER_RELOAD=1`, đặt trong `/etc/tunnello/acme.env`):
+hook scrape gauge `tunnello_cert_generation` **trước khi** export
+(để cả swap do poll 30 giây cũng tính là ack), gửi reload, rồi chờ
+generation tăng mới exit `0`. Hết
+`TUNNELLO_BROKER_RELOAD_ACK_TIMEOUT_SECS` (mặc định 10, trần 20 vì
+`tunnello-acme` giết hook sau 30 giây cố định) mà generation không
+tăng, `systemctl reload` lỗi, hoặc scrape baseline lỗi đều exit
+khác `0` kèm thông báo rõ — hook không tuyên bố cặp mới đang phục
+vụ khi chưa thấy generation nhúc nhích; baseline lỗi vẫn export +
+reload (gia hạn không kẹt vì metrics sập) nhưng báo `UNVERIFIED`.
+Giới hạn nói thẳng: `/metrics` chỉ miễn session cho peer loopback
+và không có token auth, nên URL ack bắt buộc host loopback
+(`127.0.0.1`/`[::1]`/`localhost`, cần `--admin-bind` loopback và
+`curl` trong PATH của user ACME); gauge là **tổng mọi slot** nên
+reload đồng thời của slot khác có thể làm generation tăng thay
+slot export (counter `failed` tăng kèm sẽ được cảnh báo, vẫn cần
+đọc ack log để chắc per-slot); export lại đúng cặp đang phục vụ
+(unchanged) không làm generation tăng nên ack sẽ timeout — đó là
+fail-closed có chủ đích, kiểm ack log thấy `unchanged` thì cặp đã
+phục vụ sẵn; broker restart giữa cửa sổ ack có thể báo
+`UNVERIFIED`/timeout dù cặp mới đã nạp lúc khởi động. Hook exit
+khác `0` thì marker `reload-pending` phía ACME giữ nguyên và lần
+`ensure` sau chạy lại hook.
+
 - Chạy `ensure` bằng systemd timer mỗi 12 giờ (unit mẫu ở
   `packaging/systemd/`, xem [install.md](install.md)). Exit code:
   `doctor` `0` khoẻ (kể cả khi có cảnh báo hết hạn < 45 ngày trên
@@ -255,10 +281,14 @@ rủi ro; mặc định yêu cầu uid khác nhau.
   không hostname), generation mỗi slot bắt đầu 1 và +1 mỗi lần swap
   thành công, gauge `tunnello_cert_generation` (tổng generation),
   counter `tunnello_cert_reloads_total{result}`, doctor/dashboard
-  nêu lỗi nạp gần nhất. Hook ghi generation trước khi gửi, chờ
-  generation tăng = cặp mới đang phục vụ; counter `failed` tăng =
-  ứng viên bị từ chối (marker `reload-pending` phía ACME vẫn là cơ
-  chế retry của hook).
+  nêu lỗi nạp gần nhất. Từ lab.15 hook tự thực hiện hợp đồng này
+  khi opt-in `TUNNELLO_BROKER_RELOAD_ACK_URL` (loopback `/metrics`):
+  ghi generation trước khi export, gửi SIGHUP, chờ generation tăng
+  = cặp mới đang phục vụ mới exit `0`; counter `failed` tăng mà
+  generation không tăng tới timeout = ứng viên bị từ chối/unchanged,
+  exit khác `0` (marker `reload-pending` phía ACME vẫn là cơ chế
+  retry của hook). Không opt-in thì hành vi lab.14 giữ nguyên: hook
+  chỉ yêu cầu reload và nói rõ ack chưa được xác minh.
 - Reload lỗi → giữ cert cũ phục vụ, log lỗi không chứa key/token.
   Gửi SIGHUP lại trên cùng file hỏng được đếm lại (mỗi tín hiệu một
   ack); đường poll vẫn không đếm lặp cùng file hỏng giữa các tín
@@ -266,7 +296,8 @@ rủi ro; mặc định yêu cầu uid khác nhau.
 - Kết nối đang mở không bị cắt khi swap; handshake mới dùng cert mới.
 - Chưa có control socket; hook nhận
   `TUNNELLO_CERT_PATH`/`TUNNELLO_KEY_PATH` qua environment, không
-  có secret nào trong hook/argv/env của hook.
+  có secret nào trong hook/argv/env của hook; ack lab.15 đọc
+  `/metrics` loopback (không token, URL không bao giờ vào log).
 
 Trạng thái lab.13: listener HTTPS khách truy cập
 (`--https-bind/--https-tls-cert/--https-tls-key`, xem

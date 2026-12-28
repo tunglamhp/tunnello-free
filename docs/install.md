@@ -260,7 +260,18 @@ tự gửi `systemctl reload`, unit mẫu
 có `ExecReload`) thì broker nạp ngay không chờ poll, ack dòng log
 `SIGHUP cert reload ack: ... generation=<n>` + gauge
 `tunnello_cert_generation`; ứng viên hỏng ack `rejected`, cert cũ
-vẫn phục vụ. Chưa có control socket. Export vẫn chỉ atomic **từng file**
+vẫn phục vụ. Từ lab.15 đặt thêm
+`TUNNELLO_BROKER_RELOAD_ACK_URL=http://127.0.0.1:<admin-port>/metrics`
+trong `/etc/tunnello/acme.env` (cần `--admin-bind` loopback +
+`curl`) thì hook tự scrape generation trước export, gửi reload và
+chỉ exit `0` khi generation tăng trong
+`TUNNELLO_BROKER_RELOAD_ACK_TIMEOUT_SECS` (mặc định 10, trần 20);
+timeout/reload lỗi/baseline scrape lỗi đều exit khác `0` rõ ràng,
+không tuyên bố thành công giả. Không đặt URL ack thì hành vi cũ
+giữ nguyên (chỉ yêu cầu reload, ack chưa xác minh). Giới hạn:
+gauge tổng mọi slot, export lại cặp unchanged sẽ timeout
+fail-closed, `/metrics` không token nên URL bắt buộc loopback —
+chi tiết ở [acme.md](acme.md). Chưa có control socket. Export vẫn chỉ atomic **từng file**
 (temp-file + rename), không atomic theo cặp: crash giữa hai lần
 rename để lại cặp cert/key lệch trong thư mục export; broker đang
 chạy giữ cặp cũ trong bộ nhớ và từ chối ứng viên lệch, còn
