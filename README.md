@@ -118,10 +118,16 @@ router, không cần IP tĩnh phía client.
 
 ## Số đo (kèm điều kiện — không phải số Internet)
 
-Loopback cùng máy, WebSocket không TLS, đóng cổng Wave 6 load1
-~2,9–4,7: độ trễ thêm p95 trung vị 0,143 ms; throughput 3.024,7
-Mbit/s (1 stream), 4.091,2 Mbit/s (100 stream); 1.000 stream theo
-đợt không rò fd; reconnect sau restart trung vị 0,58s. Binary
+Loopback cùng máy, WebSocket không TLS, bench lab.14 lane C
+(branch chưa merge, broker/client/echo cùng tiến trình, 3 lượt,
+load1 5,81→5,66, i7-8700): độ trễ thêm p95 trung vị 0,157 ms;
+throughput 2.942,2 Mbit/s (1 stream), 4.635,5 Mbit/s (100 stream);
+1.000 stream theo đợt fd delta 0; reconnect sau restart trung vị
+0,11s; mọi ngưỡng QC-08..QC-10 PASS. Prune audit SQLite 25.000/50.000
+hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
+so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
+mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
+0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
 stripped lab.13 tích hợp (đóng gói bằng `scripts/package.sh`):
 broker 5.336.144 B (trần 6 MiB; lab.12 tích hợp 5.258.064 B,
 +78.080 B ròng = nạp nóng/cảnh báo cert lane A +129.664 B, thu

@@ -132,11 +132,17 @@ is configured). No inbound router ports, no static IP client-side.
 
 ## Measured numbers (with conditions — not Internet numbers)
 
-Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
-load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
-3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
-streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab.13 integrated binaries (packaged with
+Same-machine loopback, plain WebSocket without TLS, lab.14 lane C
+bench (branch not merged, broker/client/echo in-process, 3 runs,
+load1 5.81->5.66, i7-8700): added p95 latency 0.157 ms median;
+throughput 2,942.2 Mbit/s (1 stream), 4,635.5 Mbit/s (100 streams);
+1,000 streams in batches, fd delta 0; reconnect after restart
+0.11 s median; all QC-08..QC-10 thresholds PASS. SQLite audit prune
+of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
+20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
+little at this scale, default ON stays. Historical Wave 6 numbers
+(load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
+reconnect 0.58 s. Stripped lab.13 integrated binaries (packaged with
 `scripts/package.sh`): broker 5,336,144 B (6 MiB budget; lab.12
 integrated 5,258,064 B, +78,080 B net = lane A cert hot
 reload/expiry warnings +129,664 B, lane B trim/hardening -47,104 B
