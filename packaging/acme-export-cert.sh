@@ -110,11 +110,13 @@ fi
 # Prometheus exposition. Returns nonzero on transport failure or if
 # any of the three series is missing/non-integer (e.g. broker has no
 # TLS slot, so the generation gauge is absent). The response body
-# and the URL are never printed.
+# and the URL are never printed. The scrape body is capped at
+# 1 MiB (--max-filesize) so a bogus local server cannot make the
+# hook buffer an unbounded response; over-cap fails closed.
 GEN="" RELOADS_OK="" RELOADS_FAILED=""
 scrape_metrics() {
   local body parsed
-  body="$(curl -q -fsS --proto '=http,https' --max-time 2 -- "$ACK_URL" 2>/dev/null)" || return 1
+  body="$(curl -q -fsS --proto '=http,https' --max-time 2 --max-filesize 1048576 -- "$ACK_URL" 2>/dev/null)" || return 1
   parsed="$(printf '%s\n' "$body" | awk '
     $1 == "tunnello_cert_generation" { gen = $2 }
     $1 == "tunnello_cert_reloads_total{result=\"ok\"}" { ok = $2 }

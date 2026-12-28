@@ -73,7 +73,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.14 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.15 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
@@ -88,7 +88,8 @@ python3 scripts/check-deterministic.py --bin-dir <thư-mục-bin-đóng-gói>
 python3 scripts/check-deterministic.py --bin-dir dist/arm64 --budget-only
 ```
 
-`--self-test` (156/156 tại lab.14 tích hợp; 155/155 tại lane C;
+`--self-test` (156/156 tại lab.15 tích hợp, không đổi so lab.14
+tích hợp; 155/155 tại lane C lab.14;
 152/152 tại lab.13 tích hợp; 82/82 tại
 lab.11) trồng từng lỗi (số package sai, size README lệch 1 B so
 binary đóng gói ở cả vi/en, claim cấm gồm "băng thông

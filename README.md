@@ -18,10 +18,15 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.14`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 520 test workspace đạt QC độc lập
-> lab.14 (520/0/0, 45 suite; deterministic self-test 156/156;
-> lab.13 là 515/0/0, 45 suite, self-test 152/152), SIGHUP nạp
+> **Trạng thái: lab/preview `v0.1.0-lab.15`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 523 test workspace đạt QC độc lập
+> lab.15 (523/0/0, 45 suite; deterministic self-test 156/156;
+> lab.14 là 520/0/0, 45 suite, self-test 156/156), trần kích
+> thước file cert/key fail-closed (cert-chain 256 KiB, key
+> 64 KiB, áp ngay khi đọc ở khởi động/poll/SIGHUP mọi slot),
+> hook export opt-in tự đọc ack reload qua gauge generation
+> loopback (timeout/baseline lỗi exit khác 0, không thành công
+> giả), SIGHUP nạp
 > chứng chỉ ngay + ack generation, nạp nóng per-slot độc lập
 > (ws/https mặc định/từng tên miền riêng/admin), lỗi nạp không lộ
 > đường dẫn, wildcard domain cha cho tên miền riêng vẫn bị từ chối
@@ -67,7 +72,9 @@ router, không cần IP tĩnh phía client.
   listener TLS (poll 30 giây, tối đa hai chu kỳ, ứng viên
   hỏng/hết hạn/lệch key/sai SAN giữ cert cũ) + cảnh báo hết hạn
   45/14/3; lab.14 thêm SIGHUP nạp ngay + ack generation, nạp
-  per-slot độc lập, lỗi nạp không lộ đường dẫn — ACME cho tên miền riêng vẫn mock/lab, chưa cấp/gia hạn
+  per-slot độc lập, lỗi nạp không lộ đường dẫn; lab.15 thêm
+  trần kích thước cert/key 256/64 KiB fail-closed + hook export
+  opt-in tự xác minh ack reload (chỉ loopback) — ACME cho tên miền riêng vẫn mock/lab, chưa cấp/gia hạn
   tự động, chưa chứng chỉ thật; lab.5
   thêm DNSSEC stub-resolver
   authenticated/insecure/bogus fail-closed + re-verify tự động
@@ -97,7 +104,7 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.14)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.15)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
   (lab.11: phủ định phải quản trị claim trong cùng mệnh đề,
   cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
@@ -112,7 +119,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.14 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.15 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -133,11 +140,11 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.14 tích hợp (đóng gói bằng `scripts/package.sh`,
+stripped lab.15 tích hợp (đóng gói bằng `scripts/package.sh`,
 checker `--bin-dir` khớp từng byte với số này):
-broker 5.347.152 B (trần 6 MiB; lab.13 tích hợp 5.336.144 B,
-+11.008 B ròng = SIGHUP/ack generation lane A, lỗi nạp sạch lane B
-bù một phần), client 2.213.336 B (trần 3 MiB, không đổi),
+broker 5.343.312 B (trần 6 MiB; lab.14 tích hợp 5.347.152 B,
+−3.840 B ròng = đọc cert/key có trần thay `fs::read` không giới
+hạn), client 2.213.336 B (trần 3 MiB, không đổi),
 acme 2.855.944 B (không đổi). Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
@@ -162,7 +169,8 @@ production vẫn BLOCK (cơ chế TLS SNI bằng file người vận hành cấp
 đã có từ lab.12, nhưng chưa chứng chỉ LE staging/production, chưa
 cấp/gia hạn tự động cho tên miền riêng; nạp nóng cert + cảnh báo
 hết hạn 45/14/3 đã có từ lab.13, SIGHUP + ack generation cho
-hook export đã có ở lab.14, chưa chứng chỉ thật);
+hook export đã có ở lab.14, lab.15 thêm trần kích thước
+cert/key + hook opt-in tự đọc ack reload, chưa chứng chỉ thật);
 dashboard TLS thật + nghiệm thu UI thiết bị thật; HA hai máy thật +
 WSS Internet; IdP thật; billing + mở cổng khách cho khách thật
 (SMTP thật/điều khoản/pháp lý); DNSSEC xác thực cục bộ/DoH/DoT
