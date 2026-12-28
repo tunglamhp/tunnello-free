@@ -327,7 +327,7 @@ check8() {
                    'SystemCallFilter=@system-service' \
                    'ReadWritePaths=/var/lib/tunnello' \
                    'StateDirectory=tunnello' 'Restart=on-failure' \
-                   'LimitNOFILE=65536'; do
+                   'LimitNOFILE=65536' 'ExecReload=/bin/kill -HUP $MAINPID'; do
     if ! grep -qxF "$directive" "$unit"; then
       log "check 8: missing directive: $directive"
       missing=1
@@ -354,6 +354,24 @@ check8() {
     record 8 FAIL "exported cert pair mode is not 640"
     return 1
   fi
+  # Lab.14: with TUNNELLO_BROKER_RELOAD=1 the hook must ask systemd
+  # to reload (SIGHUP) after exporting -- proven with a fake
+  # systemctl first in PATH, never the real one.
+  local fakebin="$WORK/fakebin" reload_log="$WORK/reload-requested.log"
+  mkdir -p "$fakebin"
+  printf '#!/bin/sh\necho "$@" >>"%s"\n' "$reload_log" >"$fakebin/systemctl"
+  chmod 755 "$fakebin/systemctl"
+  if ! PATH="$fakebin:$PATH" TUNNELLO_BROKER_RELOAD=1 \
+       TUNNELLO_CERT_PATH="$src/fullchain.pem" TUNNELLO_KEY_PATH="$src/privkey.pem" \
+       TUNNELLO_CERT_EXPORT_DIR="$dst" \
+       "$PREFIX/current/packaging/acme-export-cert.sh" >>"$LOG" 2>&1; then
+    record 8 FAIL "acme-export-cert.sh with BROKER_RELOAD failed"
+    return 1
+  fi
+  if ! grep -qxF 'reload tunnello-broker.service' "$reload_log" 2>/dev/null; then
+    record 8 FAIL "export hook did not request systemctl reload"
+    return 1
+  fi
   local analyze="systemd-analyze not run"
   if command -v systemd-analyze >/dev/null 2>&1; then
     if systemd-analyze verify "$PREFIX/current/packaging/systemd/"*.service \
@@ -372,7 +390,7 @@ check8() {
     fi
   fi
   if [ "$missing" = "0" ]; then
-    record 8 PASS "broker/client/acme units carry all hardening directives; cert export 600->640 works; $analyze"
+    record 8 PASS "broker/client/acme units carry all hardening directives + ExecReload; cert export 600->640 + reload request works; $analyze"
     return 0
   fi
   record 8 FAIL "unit hardening directives missing (see log)"

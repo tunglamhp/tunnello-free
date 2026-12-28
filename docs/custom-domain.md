@@ -218,7 +218,16 @@ tunnello-broker serve --db <sqlite> --base-domain <domain> \
   được, khớp key, còn hạn và SAN phủ đúng tên miền mới được swap cho
   bắt tay mới; hỏng/hết hạn/lệch key/sai SAN thì giữ chứng chỉ cũ
   phục vụ, ghi log + doctor/metrics báo lỗi nạp, kết nối đang mở
-  không bị cắt. Sau khi thay file, kiểm chứng bắt tay HTTPS với SNI
+  không bị cắt. Gửi SIGHUP sau khi thay file (lab.14) thì nạp ngay
+  không chờ poll và ack `generation` trong log/metrics. SAN phải nêu **đúng tên miền**: chứng chỉ wildcard
+  của domain cha (`*.example.com` cho `shop.example.com`) bị từ
+  chối chủ đích — kiểm tra đúng tên là bằng chứng khoá chỉ thuộc
+  phạm vi một tenant, broker không chứng minh quyền sở hữu domain
+  cha. Mỗi slot (ws/https mặc định/từng tên miền riêng/admin) nạp
+  độc lập: một slot hỏng không ảnh hưởng slot khác. Lỗi nạp ghi
+  theo loại cố định + nhãn slot, không chứa đường dẫn file hay nội
+  dung file.
+  Sau khi thay file, kiểm chứng bắt tay HTTPS với SNI
   đúng tên miền trình cert mới còn hạn và SNI lạ vẫn bị huỷ bắt tay.
   Cảnh báo hết hạn ở ngưỡng 45/14/3 ngày qua doctor, `/metrics`,
   health, dashboard và log broker. Broker không tự cấp/gia hạn

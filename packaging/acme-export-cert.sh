@@ -23,11 +23,20 @@
 #   TUNNELLO_CERT_PATH / TUNNELLO_KEY_PATH  paths of the new pair
 # Optional operator environment:
 #   TUNNELLO_CERT_EXPORT_DIR   default /var/lib/tunnello-certs
+#   TUNNELLO_BROKER_RELOAD=1   also `systemctl reload
+#                              tunnello-broker.service` after both
+#                              renames: SIGHUP (unit ExecReload) makes
+#                              the broker hot-reload the pair now and
+#                              ack generation in its log/metrics
+#                              (lab.14; needs a narrow permission for
+#                              the ACME user). Without it the broker
+#                              still picks the pair up by file poll
+#                              (lab.13, default 30 s, two polls).
 #   TUNNELLO_BROKER_RESTART=1  also `systemctl try-restart
-#                              tunnello-broker.service` (needs a narrow
-#                              permission for the ACME user; the broker
-#                              has no live cert-reload interface yet, so
-#                              this is a brief tunnel interruption)
+#                              tunnello-broker.service` (brief tunnel
+#                              interruption; only needed when reload
+#                              is unavailable, e.g. an old unit without
+#                              ExecReload)
 set -euo pipefail
 
 CERT_SRC="${TUNNELLO_CERT_PATH:-}"
@@ -60,6 +69,11 @@ export_one() { # src dst-name
 export_one "$CERT_SRC" fullchain.pem
 export_one "$KEY_SRC" privkey.pem
 echo "acme-export-cert: exported fullchain.pem + privkey.pem (640) to $EXPORT_DIR"
+
+if [ "${TUNNELLO_BROKER_RELOAD:-0}" = "1" ]; then
+  systemctl reload tunnello-broker.service
+  echo "acme-export-cert: tunnello-broker.service reload (SIGHUP) requested; check the broker log for the generation ack"
+fi
 
 if [ "${TUNNELLO_BROKER_RESTART:-0}" = "1" ]; then
   systemctl try-restart tunnello-broker.service

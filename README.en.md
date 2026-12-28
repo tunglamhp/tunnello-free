@@ -18,14 +18,17 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.13`, not an official release.**
-> Internal verification: 515 workspace tests passed independent QC
-> in lab.13 (515/0/0, 45 suites; deterministic self-test 152/152;
-> lab.12 was 510/0/0, 44 suites, self-test 82/82), fail-closed TLS
-> certificate hot reload + 45/14/3-day expiry warnings (real
-> broker over loopback with a test CA: swap while running, 4
-> refusal cases keep the old certificate, live connections
-> survive; real certificates / production ACME still BLOCKED), an
+> **Status: lab/preview `v0.1.0-lab.14`, not an official release.**
+> Internal verification: 520 workspace tests passed independent QC
+> in lab.14 (520/0/0, 45 suites; deterministic self-test 156/156;
+> lab.13 was 515/0/0, 45 suites, self-test 152/152), SIGHUP
+> immediate certificate reload with a generation ack, independent
+> per-slot hot reload (ws / default HTTPS / each custom domain /
+> admin), path-free reload errors, parent-domain wildcard for a
+> custom domain still refused fail-closed, loopback bench and an
+> exact-size packaged-binary checker (real broker over loopback
+> with a test CA; real certificates / production ACME still
+> BLOCKED), an
 > automated restore drill 14/14 (backup -> delete all state ->
 > restore -> broker runs again; revoked tokens stay refused, slug
 > freezes survive), a 10-case TLS SNI matrix on the real broker
@@ -33,7 +36,7 @@ is configured). No inbound router ports, no static IP client-side.
 > quick parser/auth pentest in the lab round, packaging 14/14. SBOM
 > shipped with the lab build: 326 registry packages, 333 entries in
 > Cargo.lock, real licences for all 333 entries (no more
-> NOASSERTION). OSV scan of 326 registry packages on 2026-12-27
+> NOASSERTION). OSV scan of 326 registry packages on 2026-12-28
 > (`scripts/osv-scan.py`): 1 informational advisory
 > RUSTSEC-2026-0543 (chrono 0.4.46 unmaintained, in the lock via
 > serde_with's optional dependency with the chrono feature off, so
@@ -69,7 +72,9 @@ is configured). No inbound router ports, no static IP client-side.
   files, fail-closed; lab.13 adds certificate hot reload on every
   TLS listener (30-second poll, at most two cycles, a
   bad/expired/mismatched/wrong-SAN candidate keeps the old
-  certificate) + 45/14/3-day expiry warnings — ACME for custom
+  certificate) + 45/14/3-day expiry warnings; lab.14 adds SIGHUP
+  immediate reload with a generation ack, independent per-slot
+  reload and path-free reload errors — ACME for custom
   domains is still mock/lab, with no automatic issuance/renewal
   and no real certificate yet;
   lab.5 adds stub-resolver DNSSEC
@@ -102,13 +107,14 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.11)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.14)**:
   package counts in the README are recomputed from `Cargo.lock`,
   forbidden claims (lab.11: the negation must govern the claim
   within its clause, within 100 characters — an unrelated negation
   can no longer launder a claim; including the forbidden
-  "unlimited bandwidth" claim), the commercial guard and
-  binary size budgets are machine-enforced in CI; CycloneDX/SPDX
+  "unlimited bandwidth" claim), the commercial guard, binary
+  size budgets and (lab.14, with `--bin-dir`) README sizes matching
+  the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
   official CycloneDX/SPDX validators, with spdx-tools' transitive
   dependencies pinned by version and hash —
@@ -119,7 +125,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.13 package itself is still unsigned
+  rejected; the lab.14 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -132,19 +138,23 @@ is configured). No inbound router ports, no static IP client-side.
 
 ## Measured numbers (with conditions — not Internet numbers)
 
-Same-machine loopback, plain WebSocket without TLS, Wave 6 gate at
-load1 ~2.9–4.7: added p95 latency 0.143 ms median; throughput
-3,024.7 Mbit/s (1 stream), 4,091.2 Mbit/s (100 streams); 1,000
-streams in batches with no fd leak; reconnect after restart 0.58 s
-median. Stripped lab.13 integrated binaries (packaged with
-`scripts/package.sh`): broker 5,336,144 B (6 MiB budget; lab.12
-integrated 5,258,064 B, +78,080 B net = lane A cert hot
-reload/expiry warnings +129,664 B, lane B trim/hardening -47,104 B
-(unused SQLite surface omitted + `SECURE_DELETE`/mmap disabled,
-argon2 0.6/sha2 0.11 unified, Cargo.lock 337 -> 333, build-machine
-paths remapped out), layout difference for the rest), client
-2,213,336 B (3 MiB budget, -4,096 B remap), acme 2,855,944 B
-(-8,192 B remap). Building needs
+Same-machine loopback, plain WebSocket without TLS, lab.14
+bench (broker/client/echo in-process, 3 runs,
+load1 5.81->5.66, i7-8700): added p95 latency 0.157 ms median;
+throughput 2,942.2 Mbit/s (1 stream), 4,635.5 Mbit/s (100 streams);
+1,000 streams in batches, fd delta 0; reconnect after restart
+0.11 s median; all QC-08..QC-10 thresholds PASS. SQLite audit prune
+of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
+20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
+little at this scale, default ON stays. Historical Wave 6 numbers
+(load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
+reconnect 0.58 s. Stripped lab.14 integrated binaries (packaged with
+`scripts/package.sh`, checker `--bin-dir` matches these numbers
+byte for byte): broker 5,347,152 B (6 MiB budget; lab.13
+integrated 5,336,144 B, +11,008 B net = lane A SIGHUP/generation
+ack, partly offset by lane B path-free reload errors), client
+2,213,336 B (3 MiB budget, unchanged), acme 2,855,944 B
+(unchanged). Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate
@@ -170,8 +180,9 @@ production SNI still BLOCKED (the SNI TLS mechanism with
 operator-supplied files exists since lab.12, but there is no LE
 staging/production certificate yet, and no automatic
 issuance/renewal for custom domains; certificate hot reload +
-45/14/3-day expiry warnings exist since lab.13 but there is no
-SIGHUP/ack for the export hook and no real certificate yet); real dashboard
+45/14/3-day expiry warnings exist since lab.13 and SIGHUP with a
+generation ack for the export hook exists in lab.14, but
+there is no real certificate yet); real dashboard
 TLS + UI acceptance on real devices; HA across
 two real machines + WSS over the Internet; a real IdP;
 billing + opening the portal to real customers (real SMTP/terms/legal); local DNSSEC validation/DoH/DoT (lab.6 only rehearsed classification over DoH to real resolvers; the binary against a real zone is still BLOCKED); trademark + legal/accounting review (lab.7 public search found a same-name prior Tunnello VPN by Tunnello SAS, France, since 2016 and an active Tunnelo.app one letter away — registries not yet fully searched, no legal conclusion, hosted sale/brand investment BLOCKED until lawyer clearance; see claim register);

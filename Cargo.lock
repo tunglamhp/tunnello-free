@@ -2692,6 +2692,7 @@ name = "tunnello-bench"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "rusqlite",
  "serde_json",
  "tokio",
  "tokio-tungstenite",

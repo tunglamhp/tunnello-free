@@ -59,7 +59,7 @@ pub use abuse::{
     BoundedRateLimiter, RateDecision, ReportStatus, ReportTargetKind, TakedownOutcome,
     MAX_LIMITER_ENTRIES, REASON_CODES,
 };
-pub use cert_watch::CertStatusInfo;
+pub use cert_watch::{CertReloadOutcome, CertReloadReport, CertReloadSlotReport, CertStatusInfo};
 pub use dashboard::{hash_admin_password, DashboardConfig, LoginPolicy};
 pub use domain::{
     acme_txt_record_name, check_acme_challenge, check_ownership, cname_target,
@@ -319,8 +319,10 @@ pub struct BrokerConfig {
     /// How often the broker checks TLS cert/key files for changes
     /// and hot-reloads a validated renewal (lab.13). Applies to every
     /// TLS listener (tunnel WS, public HTTPS default + custom, admin).
-    /// `Duration::ZERO` disables the watcher (renewal then needs a
-    /// restart, as before lab.13); expiry doctor/metrics still work.
+    /// `Duration::ZERO` disables the poll watcher; expiry
+    /// doctor/metrics still work and an explicit reload (SIGHUP in
+    /// the CLI, [`BrokerHandle::reload_certs_now`]) still applies a
+    /// validated renewal immediately, without a restart.
     pub cert_reload_interval: Duration,
     pub tokens: Vec<TokenRecord>,
     pub limits: Limits,
@@ -1719,6 +1721,8 @@ impl BrokerState {
                 let now = now_unix_secs();
                 self.metrics
                     .set_cert_expiry_seconds(window.not_after_unix - now);
+                self.metrics
+                    .set_cert_generation(self.cert_watch.generation_total());
                 let tier = cert_watch::expiry_tier(window, now);
                 self.health.set_check(
                     CheckId::Cert,
@@ -1995,6 +1999,26 @@ impl BrokerHandle {
     /// outcomes per fixed slot label (no hostname). Empty without TLS.
     pub fn cert_status(&self) -> Vec<CertStatusInfo> {
         self.state.cert_watch.statuses()
+    }
+
+    /// Reload every TLS certificate slot from disk now (the SIGHUP
+    /// path): no poll wait, same parse/key-match/validity/SAN
+    /// validation, fail-closed — a rejected candidate keeps the
+    /// previous certificate serving and open connections are never
+    /// touched. Returns the per-slot ack (unchanged / reloaded /
+    /// rejected + serving generation). Blocking file IO; async
+    /// callers run it on a blocking thread.
+    pub fn reload_certs_now(&self) -> CertReloadReport {
+        let report = self.state.cert_watch.reload_now(now_unix_secs());
+        for slot in &report.slots {
+            match slot.outcome {
+                CertReloadOutcome::Reloaded => self.state.metrics.inc_cert_reload(true),
+                CertReloadOutcome::Rejected => self.state.metrics.inc_cert_reload(false),
+                CertReloadOutcome::Unchanged => {}
+            }
+        }
+        self.state.refresh_obs();
+        report
     }
 
     /// Doctor report over live state (cert expiry tiers 45/14/3

@@ -1,6 +1,6 @@
 # Cài đặt Tunnello (một lệnh, verify checksum trước)
 
-> **Trạng thái: lab/preview `v0.1.0-lab.13`, chưa phát hành chính thức.**
+> **Trạng thái: lab/preview `v0.1.0-lab.14`, chưa phát hành chính thức.**
 > Tài liệu này mô tả cơ chế đóng gói/cài đặt đã test staging trong sandbox
 > (xem mục "Bằng chứng"). Đã có GitHub prerelease lab (gói chưa ký số
 > `signed=0 signed2=0`), chưa ký số production, chưa cài systemd thật trên máy sạch. Những phần chưa chứng minh ghi rõ ở cuối — không suy diễn
@@ -104,14 +104,14 @@ bash scripts/package.sh --include-echo  # gói test/playbook (có tunnello-echo)
 
 ## Cài đặt
 
-### Từ GitHub release (bản lab `v0.1.0-lab.13` đã có; bản chính thức chưa)
+### Từ GitHub release (bản lab `v0.1.0-lab.14` đã có; bản chính thức chưa)
 
 ```bash
 # Tải installer + checksum, verify installer trước khi chạy:
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.13/install.sh
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.13/SHA256SUMS
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.14/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.14/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh phải OK
-bash install.sh --version 0.1.0-lab.13 --repo tunglamhp/tunnello-free
+bash install.sh --version 0.1.0-lab.14 --repo tunglamhp/tunnello-free
 ```
 
 Repo không hard-code trong script: `--repo` hoặc biến `TUNNELLO_REPO`
@@ -254,8 +254,13 @@ cert/key (mặc định 30 giây), ứng viên phải ổn định qua hai lần
 poll rồi qua kiểm parse/khớp key/còn hạn/SAN mới swap cho bắt tay
 mới, kết nối đang mở không bị cắt; ứng viên hỏng/hết hạn/lệch
 key/sai SAN bị từ chối, cert cũ vẫn phục vụ, lỗi hiện ở
-log/doctor/metrics/dashboard. Chưa có SIGHUP/control socket và
-chưa có ack cho hook. Export vẫn chỉ atomic **từng file**
+log/doctor/metrics/dashboard. Lab.14 lane A thêm **SIGHUP +
+ack**: export xong gửi SIGHUP (hook đặt `TUNNELLO_BROKER_RELOAD=1`
+tự gửi `systemctl reload`, unit mẫu
+có `ExecReload`) thì broker nạp ngay không chờ poll, ack dòng log
+`SIGHUP cert reload ack: ... generation=<n>` + gauge
+`tunnello_cert_generation`; ứng viên hỏng ack `rejected`, cert cũ
+vẫn phục vụ. Chưa có control socket. Export vẫn chỉ atomic **từng file**
 (temp-file + rename), không atomic theo cặp: crash giữa hai lần
 rename để lại cặp cert/key lệch trong thư mục export; broker đang
 chạy giữ cặp cũ trong bộ nhớ và từ chối ứng viên lệch, còn
@@ -463,7 +468,7 @@ Chưa chứng minh / BLOCK:
    sandbox trong test + `systemd-analyze verify` tư vấn. Chưa chứng minh
    enable/start/restart, `LoadCredential`, capability bind 443, hay
    `StateDirectory` trên hệ thống đích.
-3. **GitHub prerelease lab `v0.1.0-lab.13`** (`signed=0 signed2=0`,
+3. **GitHub prerelease lab `v0.1.0-lab.14`** (`signed=0 signed2=0`,
    tarball/hash ở trang release): chưa có bản phát hành chính thức/ký
    số; cài từ release lab trên VPS/Internet thật chưa được kiểm chứng
    đầu-cuối.
@@ -472,8 +477,8 @@ Chưa chứng minh / BLOCK:
    (LE staging/production) và DNS wildcard thật đều chưa chạy
    (Pebble lab local đã chạy PASS, cert không được tin công khai).
 5. **Nạp nóng cert đã có từ lab.13** (poll 30 giây, tối đa hai chu
-   kỳ, fail-closed giữ cert cũ; cảnh báo hết hạn 45/14/3), nhưng
-   chưa có SIGHUP/ack cho hook export và chưa chứng minh với
-   chứng chỉ thật/ACME production.
+   kỳ, fail-closed giữ cert cũ; cảnh báo hết hạn 45/14/3) và
+   **SIGHUP + ack generation từ lab.14 lane A**, nhưng chưa chứng
+   minh với chứng chỉ thật/ACME production.
 6. Thời gian cài đo trong sandbox cùng máy, không phải thời gian tải
    qua Internet.

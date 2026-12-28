@@ -45,6 +45,7 @@ và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn.
 | `tunnello_active_streams` | gauge | `protocol` | Stream đang mở |
 | `tunnello_cert_expiry_seconds` | gauge | — | Giây tới khi cert phục vụ hết hạn sớm nhất trong các listener TLS (âm khi đã hết); vắng mặt tới lần set đầu để cảnh báo `absent()` hoạt động |
 | `tunnello_cert_reloads_total` | counter | `result`: ok/failed | Lượt nạp nóng chứng chỉ: `ok` = cặp mới đã phục vụ, `failed` = ứng viên bị từ chối, cert cũ vẫn phục vụ |
+| `tunnello_cert_generation` | gauge | — | Tổng generation cert đang phục vụ mọi slot (mỗi slot bắt đầu 1, +1 mỗi lần swap); ack cho hook sau SIGHUP — generation tăng = cặp mới đang phục vụ, vắng mặt tới lần set đầu |
 | `tunnello_quota_accounts` | gauge | `state`: ok/warning/exhausted | Số tài khoản theo trạng thái quota tổng hợp |
 | `tunnello_request_duration_seconds` | histogram | `protocol` | Thời lượng stream/request, bucket cố định 1ms…10s + `+Inf` |
 | `tunnello_handshake_duration_seconds` | histogram | — | Thời lượng bắt tay control-channel |
@@ -159,10 +160,13 @@ Broker (không sửa trong Track C vì Track A đang làm song song):
    `add_bytes`; handshake → `observe_handshake_duration`; mỗi vòng
    probe → `set_check` cho store/listener/cert/disk/clock và
    `set_ready(health.ready())`.
-4. Cert: broker tự nạp nóng cặp cert/key khi file thay đổi (kiểm
-   parse/khớp key/còn hạn/SAN trước khi swap, lỗi thì giữ cert cũ),
-   tự set `set_cert_expiry_seconds` theo cert hết hạn sớm nhất và
-   đếm `inc_cert_reload(ok)`; không set hostname/SAN vào metrics/log.
+4. Cert: broker tự nạp nóng cặp cert/key khi file thay đổi (poll
+   30 giây) hoặc ngay khi nhận SIGHUP (lab.14; kiểm parse/khớp
+   key/còn hạn/SAN trước khi swap, lỗi thì giữ cert cũ), tự set
+   `set_cert_expiry_seconds` theo cert hết hạn sớm nhất,
+   `set_cert_generation` theo tổng generation các slot và đếm
+   `inc_cert_reload(ok)`; ack SIGHUP là dòng log per-slot
+   outcome+generation; không set hostname/SAN vào metrics/log.
 5. Log: thay log tự do bằng `LogEvent` với tên sự kiện cố định; bỏ
    slug/IP khỏi câu log (redaction sẽ xoá, nhưng đừng dựa vào nó).
 
