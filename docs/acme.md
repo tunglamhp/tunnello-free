@@ -187,8 +187,9 @@ sudo -u tunnello-acme tunnello-acme ensure \
   --reload-program /opt/tunnello/current/packaging/acme-export-cert.sh
 ```
 
-Hook export ở trên chỉ chép cặp cert/key sang thư mục broker đọc
-được; export xong gửi SIGHUP cho broker (lab.14, hoặc
+Hook export ở trên chép cặp cert/key sang thư mục broker đọc
+được; đặt `TUNNELLO_BROKER_RELOAD=1` thì hook tự gửi reload
+(SIGHUP) sau khi export xong (lab.14, hoặc operator tự
 `systemctl reload tunnello-broker` — unit mẫu có
 `ExecReload=/bin/kill -HUP $MAINPID`) để nạp nóng ngay và đọc ack
 `SIGHUP cert reload ack: ... generation=<n>` trong log, hoặc theo
