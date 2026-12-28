@@ -2949,6 +2949,7 @@ fn scope_label(record: &TokenRecord) -> String {
         .map(|s| match s {
             TunnelKind::Http => "HTTP",
             TunnelKind::Tcp => "TCP",
+            TunnelKind::Udp => "UDP",
         })
         .collect::<Vec<_>>()
         .join(" + ")
@@ -3182,13 +3183,17 @@ fn tunnels_page(
                 .map(|k| match k {
                     TunnelKind::Http => "HTTP",
                     TunnelKind::Tcp => "TCP",
+                    TunnelKind::Udp => "UDP",
                 })
                 .collect::<Vec<_>>()
                 .join(" + ");
-            let address = match s.tcp_port {
-                Some(port) => format!("{}.{} · cổng TCP {}", s.slug, state.base_domain, port),
-                None => format!("{}.{}", s.slug, state.base_domain),
-            };
+            let mut address = format!("{}.{}", s.slug, state.base_domain);
+            if let Some(port) = s.tcp_port {
+                address.push_str(&format!(" · cổng TCP {port}"));
+            }
+            if let Some(port) = s.udp_port {
+                address.push_str(&format!(" · cổng UDP {port}"));
+            }
             rows.push_str(&format!(
                 "<tr><td data-label=\"Địa chỉ\">{}</td><td data-label=\"Loại\">{}</td><td class=\"num\" data-label=\"Stream\">{}</td><td data-label=\"Token\">{}</td></tr>",
                 esc(&address),

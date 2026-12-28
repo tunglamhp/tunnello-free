@@ -18,12 +18,18 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.17`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 542 test workspace (QC độc lập
-> lab.17: 538/542 trong sandbox integrator — 4 ca DNS fake-server
-> qua UDP bị sandbox cấm, đã ghi từ lab.16; lane B trên máy thật
-> 528/0/0 trước hợp nhất; deterministic self-test 200/200;
-> lab.16 tích hợp là 523/0/0, 45 suite, self-test 174/174), trần kích
+> **Trạng thái: lab/preview `v0.1.0-lab.18`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 571 test workspace (QC độc lập
+> lab.18 trên máy thật lamqt-ev: 571/571, 47 suite, gồm socket
+> UDP thật round-trip 9/9 + echo client↔đích local; deterministic
+> self-test 233/233; lab.17 tích hợp là 542 test, self-test
+> 200/200), chuyển tiếp UDP datagram qua WSS tới đích local cố
+> định (scope token `udp` riêng, đăng ký không field đích chống
+> SSRF, mapping theo nguồn hết hạn idle 30s, ngân sách trả lời
+> ≤4× byte vào +4.096 byte chống khuếch đại, rate-limit
+> 1.000 gói+4 MiB/nguồn/s và 4.000 gói+32 MiB/session/s, quota
+> tính cả hai chiều — [docs/udp.md](docs/udp.md); chưa đo
+> Internet thật, không tuyên bố UDP nhanh hơn TCP), trần kích
 > thước file operator ngoài slot cert fail-closed áp lúc đọc
 > (token store 16 MiB, slug-freeze/slug list 4 MiB, secret/key
 > 64 KiB, CA bundle 1 MiB, config/token client 64 KiB, account
@@ -72,6 +78,15 @@ router, không cần IP tĩnh phía client.
 - Tunnel **HTTP + TCP thô** qua một kết nối WSS 443, mux credit
   flow-control, giới hạn cứng; slug ngẫu nhiên ~80 bit, tên dành
   riêng/giả mạo bị chặn, freeze 30 ngày khi hết hạn.
+- Tunnel **UDP datagram** (lab.18) tới đúng một đích local cố
+  định client cấu hình (`--udp-target ip:port`, loopback trừ khi
+  `--allow-private-target`, link-local/metadata luôn từ chối):
+  broker chỉ bind cổng UDP sau đăng ký thành công (scope `udp`,
+  `--udp-bind-ip` mặc định loopback), frame chỉ chọn id mapping
+  không chọn đích, datagram trần 65.507 byte, mapping hết hạn
+  idle 30s từ gói vào cuối, mỗi mapping 1 slot stream + trần
+  256/session, byte hai chiều tính bucket + meter tháng, ngân
+  sách trả lời chống khuếch đại — [docs/udp.md](docs/udp.md).
 - **Token + quota**: chỉ lưu hash SHA-256, thu hồi đóng phiên ngay,
   bucket băng thông chung mọi phiên, meter tháng UTC fail-closed,
   audit redact lưu mặc định 90 ngày — [docs/token-quota.md](docs/token-quota.md).
@@ -121,7 +136,7 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.17)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.18)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
   (lab.11: phủ định phải quản trị claim trong cùng mệnh đề,
   cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
@@ -131,7 +146,10 @@ router, không cần IP tĩnh phía client.
   markup markdown (** __ ` ~~ link text) và (lab.17) đồng nghĩa
   hiện nay/cập nhật nhất/đang dùng/newest/currently + gập dấu,
   HTML/entity/zero-width/fullwidth và nối dòng wrap trước khi
-  xét claim hiện tại/chưa ký, và (lab.14, khi có
+  xét claim hiện tại/chưa ký, (lab.18) lớp claim UDP quá đà
+  (nhanh hơn/lossless/no-log/không quota/amplification-proof/
+  mọi cổng vẫn cấm; cấm claim hỗ trợ UDP đã gỡ kèm bằng chứng
+  socket thật khi hợp nhất), và (lab.14, khi có
   `--bin-dir`) size README khớp từng byte binary đóng gói bị máy
   chặn;
   SBOM CycloneDX/SPDX licence thật từ metadata crate qua validator
@@ -141,7 +159,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.17 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.18 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -162,13 +180,12 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.17 tích hợp (đóng gói bằng `scripts/package.sh`,
-checker `--bin-dir` khớp từng byte với số này):
-broker 5.364.840 B (trần 6 MiB; lab.16 tích hợp 5.357.544 B,
-+7.296 B ròng trên gói đóng lab.17 — trần file operator +
-gauge per-slot/SAN ws/admin + 1 sửa lint clippy integrator),
-client 2.222.544 B (trần 3 MiB; lab.16 2.218.000 B, +4.544 B),
-acme 2.855.488 B (lab.16 2.857.600 B, −2.112 B). Build cần Rust ≥ 1.89.
+stripped lab.18 tích hợp (đóng gói bằng `scripts/package.sh`
+trên lamqt-ev, checker `--bin-dir` khớp từng byte với số này):
+broker 5.399.888 B (trần 6 MiB; lab.17 tích hợp 5.364.840 B,
++35.048 B — protocol/broker UDP + sửa ack idle integrator),
+client 2.269.848 B (trần 3 MiB; lab.17 2.222.544 B, +47.304 B),
+acme 2.857.736 B (lab.17 2.855.488 B, +2.248 B). Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng

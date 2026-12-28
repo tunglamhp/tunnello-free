@@ -28,7 +28,7 @@ crate `tunnello-obs` và cách broker/dashboard đã gắn nó: `/metrics`,
 Định dạng text exposition của Prometheus (0.0.4), render bằng
 `Metrics::render_prometheus()`. Mọi giá trị label lấy từ enum đóng
 trong code — không có API nhận label tự do — nên số series bị chặn cứng
-ở `MAX_SERIES = 341` bất kể số tenant/phiên. Label duy nhất không phải
+ở `MAX_SERIES = 364` bất kể số tenant/phiên. Label duy nhất không phải
 enum là `version` trên `tunnello_build_info`, lấy từ hằng số biên dịch
 và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. Label
 `slot` của gauge generation theo slot (lab.17 lane B) cũng là enum đóng:
@@ -36,7 +36,7 @@ và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. L
 `https-custom-<chỉ số>` theo thứ tự cấu hình của operator (không bao
 giờ là tên miền khách), chỉ số bị chặn cứng 256 ngay trong module
 metrics — setter từ chối chỉ số từ 256 trở lên và không tạo series —
-nên trần 341 = 82 series cũ + tối đa 259 series slot (3 cố định + 256
+nên trần 364 = 105 series cũ (gồm nhãn protocol `udp` lab.18) + tối đa 259 series slot (3 cố định + 256
 tên miền riêng, khớp trần cấu hình cert tên miền riêng của broker); chỉ
 slot đã cấu hình mới render.
 

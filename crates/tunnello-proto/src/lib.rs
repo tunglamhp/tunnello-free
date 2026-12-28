@@ -23,7 +23,7 @@ mod window;
 
 pub use control::{
     ErrorPayload, Hello, HelloAck, Limits, Open, OpenAck, PingPong, TunnelKind, TunnelRequest,
-    WindowUpdate,
+    UdpRegister, UdpRegisterAck, WindowUpdate,
 };
 pub use frame::{is_broker_stream, Frame, Opcode, PeerRole, StreamIdAllocator};
 pub use slug::{generate_slug, is_reserved_slug, is_valid_slug, validate_slug, RESERVED_SLUGS};
@@ -54,6 +54,19 @@ pub const MAX_STREAMS: u32 = 2048;
 /// Hard cap on the aggregate credit a receiver may have outstanding across
 /// all streams of one session: 64 MiB. Enforced with [`SessionWindow`].
 pub const MAX_SESSION_WINDOW: u32 = 64 * 1024 * 1024;
+/// Hard cap on one UDP datagram carried by an `UdpDatagram` frame:
+/// 65,507 bytes, the largest IPv4 UDP payload and therefore <= 64 KiB.
+/// Larger datagrams are refused at encode and decode (fail-closed);
+/// they are never fragmented by the tunnel.
+pub const MAX_UDP_DATAGRAM: usize = 65_507;
+/// Hard cap on concurrent UDP source mappings in one session. Each
+/// mapping also consumes one token stream slot, so a lower
+/// `Limits::max_streams` binds first.
+pub const MAX_UDP_SESSIONS: u32 = 256;
+/// Default idle lifetime of a UDP source mapping, in seconds. Short on
+/// purpose: a mapping is the only thing that lets client datagrams
+/// reach a public source, so it must not outlive the exchange.
+pub const UDP_IDLE_TIMEOUT_SECS: u64 = 30;
 /// Slug length in Crockford base32 characters (16 × 5 bits ≈ 80 bits).
 pub const SLUG_LEN: usize = 16;
 /// Raw entropy bytes in a token before base64url encoding.
@@ -85,6 +98,8 @@ pub enum ProtoError {
     NonZeroStreamId { opcode: Opcode, stream_id: u32 },
     #[error("Data frame with empty payload (use HalfClose for EOF)")]
     EmptyData,
+    #[error("UDP datagram too large: {len} bytes (max {MAX_UDP_DATAGRAM})")]
+    DatagramTooLarge { len: usize },
     #[error("opcode {opcode:?} must have an empty payload, got {len} byte(s)")]
     UnexpectedPayload { opcode: Opcode, len: usize },
     #[error("invalid control payload JSON: {0}")]

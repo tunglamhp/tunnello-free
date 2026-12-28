@@ -30,6 +30,7 @@ pub mod rbac;
 mod session;
 pub mod sso;
 pub mod store;
+mod udp;
 
 use std::collections::HashMap;
 use std::fs;
@@ -309,6 +310,17 @@ pub struct BrokerConfig {
     pub http_bind: SocketAddr,
     /// Interface the per-session public TCP listeners bind to.
     pub tcp_bind_ip: IpAddr,
+    /// Interface the per-session public UDP socket binds to. The
+    /// socket is bound only after the client registers its fixed
+    /// local UDP target (lab.18); before that no UDP port exists
+    /// for the session.
+    pub udp_bind_ip: IpAddr,
+    /// Idle lifetime of one UDP source mapping, measured from the
+    /// last inbound datagram. Must be within 1ms..=300s: zero would
+    /// expire every mapping instantly and an unbounded value would
+    /// keep a spoofed-source mapping alive, so both refuse startup
+    /// (fail-closed).
+    pub udp_idle_timeout: Duration,
     pub base_domain: String,
     pub tls: Option<TlsConfig>,
     /// Expected DNS names for the tunnel-WS certificate (lab.17
@@ -451,6 +463,8 @@ impl Default for BrokerConfig {
             ws_bind: "127.0.0.1:0".parse().unwrap(),
             http_bind: "127.0.0.1:0".parse().unwrap(),
             tcp_bind_ip: "127.0.0.1".parse().unwrap(),
+            udp_bind_ip: "127.0.0.1".parse().unwrap(),
+            udp_idle_timeout: Duration::from_secs(tunnello_proto::UDP_IDLE_TIMEOUT_SECS),
             base_domain: "localhost".to_string(),
             tls: None,
             ws_tls_expected_names: Vec::new(),
@@ -523,6 +537,7 @@ pub(crate) fn protocol_of(kind: TunnelKind) -> Protocol {
     match kind {
         TunnelKind::Http => Protocol::Http,
         TunnelKind::Tcp => Protocol::Tcp,
+        TunnelKind::Udp => Protocol::Udp,
     }
 }
 
@@ -534,6 +549,9 @@ pub struct SessionInfo {
     pub token_id: String,
     pub kinds: Vec<TunnelKind>,
     pub tcp_port: Option<u16>,
+    /// Public UDP port, present only after the client registered
+    /// its UDP target.
+    pub udp_port: Option<u16>,
     pub streams: usize,
     pub expires_at: Option<i64>,
 }
@@ -1122,6 +1140,8 @@ pub fn create_token_record_with_policy(
 pub(crate) struct BrokerState {
     pub(crate) base_domain: String,
     tcp_bind_ip: IpAddr,
+    udp_bind_ip: IpAddr,
+    udp_idle_timeout: Duration,
     limits: Limits,
     ping_interval: Duration,
     pong_deadline: Duration,
@@ -1538,6 +1558,7 @@ impl BrokerState {
                 token_id: s.token_id.clone(),
                 kinds: s.kinds.clone(),
                 tcp_port: *s.tcp_port.lock().unwrap(),
+                udp_port: s.udp_port(),
                 streams: s.stream_count(),
                 expires_at: s.expires_at,
             })
@@ -2415,6 +2436,13 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
             MAX_SLUG_FREEZE.as_secs() / 86_400
         )));
     }
+    if config.udp_idle_timeout < Duration::from_millis(1)
+        || config.udp_idle_timeout > Duration::from_secs(300)
+    {
+        return Err(BrokerError::Config(
+            "udp_idle_timeout must be within 1ms..=300s".to_string(),
+        ));
+    }
     if config.ping_interval.is_zero()
         || config.pong_deadline.is_zero()
         || config.handshake_timeout.is_zero()
@@ -2831,6 +2859,8 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
     let state = Arc::new(BrokerState {
         base_domain,
         tcp_bind_ip: config.tcp_bind_ip,
+        udp_bind_ip: config.udp_bind_ip,
+        udp_idle_timeout: config.udp_idle_timeout,
         limits: config.limits,
         ping_interval: config.ping_interval,
         pong_deadline: config.pong_deadline,
@@ -3675,6 +3705,8 @@ async fn handle_ws_conn<S>(
         limits,
         record.expires_at,
         quota_runtime,
+        state.udp_bind_ip,
+        state.udp_idle_timeout,
         outbound_tx.clone(),
         shutdown_tx,
         force_close_tx,

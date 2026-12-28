@@ -29,7 +29,7 @@ fn usage() -> &'static str {
      \n\
      USAGE:\n\
      \x20 tunnello-broker token create (--db <sqlite> | --store <json>) [--slug <slug>]\n\
-     \x20     [--scope http,tcp] [--tenant <name>] [--ttl <30d|12h|90m|3600s>]\n\
+     \x20     [--scope http,tcp,udp] [--tenant <name>] [--ttl <30d|12h|90m|3600s>]\n\
      \x20     [--bandwidth-bps <n>] [--monthly-bytes <n>] [--max-sessions <n>]\n\
      \x20     [--max-streams <n>] [--max-tunnels <n>] [--account <id-or-label>]\n\
      \x20     [--blocked-slug-file <file>] [--allowed-slug-file <file>]\n\
@@ -81,7 +81,8 @@ fn usage() -> &'static str {
      \x20 tunnello-broker admin user-enable --db <sqlite> <username>\n\
      \x20 tunnello-broker admin user-password --db <sqlite> <username>\n\
      \x20 tunnello-broker serve (--db <sqlite> | --store <json>) [--ws-bind <addr>]\n\
-     \x20     [--http-bind <addr>] [--tcp-bind-ip <ip>] [--base-domain <domain>]\n\
+     \x20     [--http-bind <addr>] [--tcp-bind-ip <ip>] [--udp-bind-ip <ip>]\n\
+     \x20     [--base-domain <domain>]\n\
      \x20     [--tls-cert <cert.pem> --tls-key <key.pem>\n\
      \x20      [--tls-expected-name <host>]...] [--allow-plain-dev]\n\
      \x20     [--https-bind <addr> --https-tls-cert <cert.pem> --https-tls-key <key.pem>\n\
@@ -323,9 +324,10 @@ fn parse_scopes(raw: Option<&str>) -> Result<Vec<TunnelKind>, String> {
         let kind = match part.trim() {
             "http" => TunnelKind::Http,
             "tcp" => TunnelKind::Tcp,
+            "udp" => TunnelKind::Udp,
             other => {
                 return Err(format!(
-                    "unknown scope {other:?} (expected http and/or tcp)"
+                    "unknown scope {other:?} (expected http, tcp and/or udp)"
                 ))
             }
         };
@@ -334,7 +336,7 @@ fn parse_scopes(raw: Option<&str>) -> Result<Vec<TunnelKind>, String> {
         }
     }
     if scopes.is_empty() {
-        return Err("scope must include at least one of http,tcp".to_string());
+        return Err("scope must include at least one of http,tcp,udp".to_string());
     }
     Ok(scopes)
 }
@@ -612,6 +614,7 @@ fn scope_label(record: &TokenRecord) -> String {
         .map(|k| match k {
             TunnelKind::Http => "http",
             TunnelKind::Tcp => "tcp",
+            TunnelKind::Udp => "udp",
         })
         .collect::<Vec<_>>()
         .join(",")
@@ -1930,6 +1933,11 @@ async fn serve(args: &Args) -> Result<(), String> {
         config.tcp_bind_ip = v
             .parse::<IpAddr>()
             .map_err(|e| format!("invalid --tcp-bind-ip {v:?}: {e}"))?;
+    }
+    if let Some(v) = args.get("udp-bind-ip") {
+        config.udp_bind_ip = v
+            .parse::<IpAddr>()
+            .map_err(|e| format!("invalid --udp-bind-ip {v:?}: {e}"))?;
     }
     if let Some(v) = args.get("base-domain") {
         config.base_domain = v.to_string();

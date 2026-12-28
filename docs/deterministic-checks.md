@@ -9,7 +9,10 @@ hợp nhất lane C đó + chuẩn hoá markup markdown trước khi xét
 claim phiên bản hiện tại (residual QC lab.15 trồng qua), lab.17
 lane C siết residual còn lại của vòng đó (đồng nghĩa hiện
 nay/cập nhật nhất/đang dùng/newest/currently + không dấu,
-che bằng HTML/entity/zero-width, claim ngắt dòng). Mục đích:
+che bằng HTML/entity/zero-width, claim ngắt dòng), lab.18
+lane C thêm lớp claim UDP-scoped và integrator lab.18 gỡ cấm
+claim hỗ trợ UDP kèm bằng chứng socket thật khi hợp nhất
+(các cấm claim UDP quá đà còn lại giữ nguyên). Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
@@ -32,6 +35,8 @@ ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
 | Link cài đặt lab.10 sống sót qua lab.11+lab.12 trong install/getting-started trong khi README đã lab.12; README còn gọi gói lab.10 là gói chưa ký hiện tại | Lab.13: README vi/en phải khớp `v0.1.0-lab.N` hiện tại, README/install/getting-started không được trỏ `0.1.0-lab.M` cũ (trừ dòng ghi rõ lịch sử/bản cũ), và claim "gói lab.M vẫn chưa ký" phải nêu đúng lab hiện tại. Lab.15 lane C (integrator lab.14 phải sửa tay 16 tham chiếu stale còn sót sau khi README lên bản mới): nguồn sự thật là phiên bản trạng thái `v0.1.0-lab.N` đầu tiên trong README vi/en (không hardcode số lab trong checker); quét mọi file Markdown README + `docs/**` (và `CHANGELOG.md` nếu có) cho tham chiếu đầy đủ `0.1.0-lab.M`, claim gói vẫn chưa ký và claim hiện tại/mới nhất/current/latest nêu lab khác, kể cả docs đi trước README. Allowlist có lý do ghi trong checker: `docs/claim-register.md` + changelog là niên biểu, số cũ ở đó là chính bản ghi; dòng ghi rõ lịch sử/bản cũ được miễn; kể lịch sử tính năng trần ("từ lab.M", "lab.M thêm …", "như bản lab.M") không phải claim hiện tại nên vẫn qua. Lab.16 (QC độc lập lab.15 trồng 35 ca, bắt 14/35; residual mạnh nhất chưa khai là markup): chuẩn hoá markup markdown (** __ * _ ` ~~ và link text, gồm ảnh/link tham chiếu) thành văn bản trần trước khi xét cả ba dạng claim trên, không nới pattern nào — "Bản **hiện tại** là lab.M", "Bản hiện tại là `lab.M`", __/~~/link-text và gói **lab.M** vẫn chưa ký đều bị bắt, hiện hành kèm markup vẫn qua (+8 ca self-test, 174/174). Lab.17 lane C (branch `lab17-c`, chưa hợp nhất/phát hành): mở danh sách marker hiện tại thêm hiện nay/cập nhật nhất/đang dùng/newest/currently và gập dấu tiếng Việt nên chính tả không dấu của mọi marker đều bị xét như có dấu; chuẩn hoá thêm HTML tag/comment, entity (kể cả mã hoá hai lớp), zero-width/ký tự định dạng, khoảng trắng/gạch unicode, dạng fullwidth và ô bảng trước khi xét; nối dòng wrap của văn xuôi/list/blockquote/heading thành dòng logic (nối cả chỗ ngắt giữa từ) nên claim ngắt dòng bị bắt, trong khi dòng trống/hàng bảng/code fence vẫn là biên. Marker vẫn phải đứng sát tham chiếu lab — không cửa sổ lỏng, để "trạng thái hiện tại (nạp nóng lab.M)" và kể lịch sử tính năng vẫn qua (+26 ca self-test, 200/200) |
 | Claim cấm trong claim-register nhưng chưa vào danh sách máy kiểm (miễn phí vĩnh viễn), cùng các claim sai ngoài danh sách: zero-downtime/không downtime, official release, E2EE/mã hóa đầu-cuối, unmetered, ready for production, available for purchase/for sale, buy/subscribe/mua ngay, 100% secure/bảo mật tuyệt đối, bank/military/enterprise-grade, guaranteed uptime/SLA 99.x, fastest/nhanh nhất, GDPR/SOC2 compliant, completely anonymous/no tracking, tốt nhất/best tunnel, bán hosted/now selling, đăng ký ngay, certified secure, và claim tính năng chưa có gia hạn/cấp tự động (reload nóng/hot reload từng bị cấm ở lane C khi lane A chưa có bằng chứng; integrator gỡ pattern đó khi lane A landing kèm test cert_reload, giữ cấm gia hạn/cấp tự động) | Lab.13 đưa tất cả vào danh sách claim cấm (phủ định quản trị cùng mệnh đề vẫn qua: "not an official release", "không tuyên bố miễn phí vĩnh viễn", "no hosted plan for sale"); quét thêm `packaging/**` (config/unit/hook mẫu là văn bản công khai) |
 | Rửa claim bằng chính tả/markup: bỏ dấu tiếng Việt (san sang production, dang ban, goi da ky so), chèn markdown/HTML/zero-width/gạch unicode vào giữa claim (production-**ready**, signed <b>packages</b>), phủ định đôi khẳng định claim (not not production-ready, không phải không sẵn sàng production), danh sách hai chấm phạm vi cho người khác (not yet available to anyone else:, chưa có ở đâu khác:), chủ thể đối thủ ngoài danh sách cũ (no other tunnel, không giải pháp nào khác), BLOCK trần sau dấu phẩy rửa claim của chính Tunnello (production-ready, BLOCK on trademark only) | Lab.13: pattern không dấu + phủ định chua/khong, chuẩn hoá markup/zero-width/gạch unicode/NBSP trước khi quét, phủ định đôi trực tiếp trước claim không còn miễn trừ, đầu danh sách hai chấm chứa anyone else/ở đâu khác/đối thủ không còn quản trị, mở rộng danh sách chủ thể đối thủ, BLOCK sau dấu phẩy chỉ miễn trừ khi có bên thứ ba được nêu trước claim (dạng tiền lệ đối thủ trung thực vẫn qua) |
+
+| Claim UDP quá đà chưa có check riêng: danh sách cấm toàn cục bắt unlimited/không giới hạn/no logs/fastest nhưng lọt dạng UDP-specific ("UDP nhanh hơn TCP", "faster than TCP", "không mất gói"/lossless, no-log/không log, không quota/không trần/no cap, amplification-proof/không thể bị lạm dụng, mọi cổng/any port) và claim tính năng "hỗ trợ UDP"/"UDP forwarding is available" khi UDP forwarding chưa merge | Lab.18 lane C + integrator tích hợp: lớp `UDP_CLAIM_PHRASES` trong `check_udp_claims()` quét cùng tập README/docs/packaging, cụm claim chỉ tính khi `udp` cùng mệnh đề trong 80 ký tự, phủ định quản trị cùng mệnh đề vẫn qua kể cả "UDP không nhanh hơn TCP" và dạng "cấm claim…" của claim-register, rửa claim bằng dấu phẩy/not-only/BLOCK sau claim vẫn bị bắt; integrator gỡ pattern claim tính năng kèm bằng chứng hợp nhất socket UDP thật (tiền lệ reload nóng lab.13), các cấm quá đà giữ nguyên. Self-test +33 ca (tích hợp: 18 trồng quá đà bị bắt gồm không dấu + markdown-split + 3 dạng rửa claim; 15 trung thực qua gồm tuyên bố hỗ trợ UDP) |
 
 ## SBOM: phạm vi và số đếm
 
@@ -81,7 +86,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.17 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.18 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
@@ -96,7 +101,11 @@ python3 scripts/check-deterministic.py --bin-dir <thư-mục-bin-đóng-gói>
 python3 scripts/check-deterministic.py --bin-dir dist/arm64 --budget-only
 ```
 
-`--self-test` (200/200 tại lab.17 tích hợp (lane C), gồm +26 ca đồng
+`--self-test` (233/233 tại lab.18 tích hợp, gồm +33 ca claim
+UDP ở bảng trên — 18 dạng quá đà bị bắt, 15 dạng trung thực qua
+gồm tuyên bố hỗ trợ UDP sau khi gỡ cấm kèm bằng chứng; 200/200
+tại lab.17
+tích hợp (lane C), gồm +26 ca đồng
 nghĩa/HTML/entity/zero-width/ngắt dòng ở bảng trên; 174/174
 tại lab.16, gồm +8 ca markup che claim
 stale/hiện tại/chưa ký + hiện hành kèm markup vẫn qua; 166/166
@@ -135,6 +144,13 @@ README/docs/packaging/scripts/Cargo.lock) + bước size trong
   số đó vẫn từ lượt chạy QC thật.
 - Claim cấm là danh sách đóng: claim sai mới ngoài danh sách vẫn
   lọt; thêm vào danh sách khi phát hiện, kèm self-test.
+- Lớp claim UDP lab.18 cũng là danh sách đóng: đồng nghĩa
+  ngoài danh sách, claim cách xa chữ `udp` quá 80 ký tự hoặc khác
+  mệnh đề, và phủ định cú pháp quản trị nhưng khác nghĩa vẫn qua —
+  QC người đọc diff; cấm claim tính năng UDP đã gỡ ở lab.18 tích
+  hợp kèm bằng chứng hợp nhất trong claim-register, các cấm claim
+  quá đà (nhanh hơn/lossless/no-log/không quota/
+  amplification-proof/mọi cổng) giữ nguyên.
 - Phủ định xét theo quản trị mệnh đề + khoảng cách ≤100 ký tự
   (lab.10, siết lab.11): vẫn là kiểm tra cú pháp danh sách đóng,
   không phải ngữ nghĩa — phủ định cú pháp quản trị claim nhưng ý khác vẫn có

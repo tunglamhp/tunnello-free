@@ -1,10 +1,12 @@
 //! Tunnello client (Wave 1): outbound WSS to a broker, exposing one fixed
-//! local HTTP target and/or one fixed local TCP target.
+//! local HTTP target, one fixed local TCP target and/or one fixed
+//! local UDP target (lab.18).
 //!
 //! # Anti-SSRF invariant
 //! The destination of every stream is fixed by this client's local
 //! configuration, selected only by tunnel `kind` (`http` -> `http_target`,
-//! `tcp` -> `tcp_target`). The broker's `Open` frame carries no host/port
+//! `tcp` -> `tcp_target`, `udp` -> `udp_target`). The broker's `Open`
+//! frame and the UDP registration/datagram frames carry no host/port
 //! (see `docs/protocol.md` §6) and this client never takes a destination
 //! from the network. Non-loopback targets are rejected unless
 //! `allow_private_target` is set; link-local / cloud-metadata addresses are
@@ -36,6 +38,8 @@ mod capped_file;
 pub use capped_file::MAX_TOKEN_FILE_BYTES;
 pub mod connect;
 pub mod doctor;
+mod udp;
+pub use udp::UdpCaps;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -45,7 +49,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -58,8 +62,8 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::Connector;
 use tunnello_proto::{
     ErrorPayload, Frame, Hello, HelloAck, Limits, Opcode, Open, OpenAck, PingPong, RecvWindow,
-    SendWindow, SessionWindow, Token, TunnelKind, TunnelRequest, WindowUpdate, HEADER_LEN,
-    MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, RECOMMENDED_CHUNK,
+    SendWindow, SessionWindow, Token, TunnelKind, TunnelRequest, UdpRegister, WindowUpdate,
+    HEADER_LEN, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, RECOMMENDED_CHUNK,
 };
 
 // ---------------------------------------------------------------- errors
@@ -157,6 +161,11 @@ pub struct ClientConfig {
     pub token: Token,
     pub http_target: Option<SocketAddr>,
     pub tcp_target: Option<SocketAddr>,
+    /// Fixed local UDP service (lab.18). When set, the client asks
+    /// for a `udp` tunnel in `Hello` and registers after `HelloAck`;
+    /// datagrams are forwarded only to this address, one connected
+    /// socket per broker mapping.
+    pub udp_target: Option<SocketAddr>,
     /// Explicit opt-in required for any non-loopback target.
     pub allow_private_target: bool,
     /// Extra CA bundle (PEM) for self-hosted brokers with a private CA.
@@ -179,6 +188,7 @@ impl ClientConfig {
             token,
             http_target: None,
             tcp_target: None,
+            udp_target: None,
             allow_private_target: false,
             ca_pem: None,
             insecure_dev: false,
@@ -194,6 +204,10 @@ impl ClientConfig {
         match kind {
             TunnelKind::Http => self.http_target,
             TunnelKind::Tcp => self.tcp_target,
+            // UDP never arrives as an Open stream (lab.18): it is
+            // registered once per session and forwarded per mapping
+            // in udp.rs. An Open for it is rejected fail-closed.
+            TunnelKind::Udp => None,
         }
     }
 }
@@ -206,6 +220,7 @@ impl fmt::Debug for ClientConfig {
             .field("token", &"***")
             .field("http_target", &self.http_target)
             .field("tcp_target", &self.tcp_target)
+            .field("udp_target", &self.udp_target)
             .field("allow_private_target", &self.allow_private_target)
             .field("ca_pem", &self.ca_pem)
             .field("insecure_dev", &self.insecure_dev)
@@ -225,6 +240,10 @@ pub struct SessionInfo {
     pub slug: String,
     pub hostname: String,
     pub tcp_port: Option<u16>,
+    /// Public UDP port bound by the broker, present when a UDP
+    /// target is configured and registration succeeded (the
+    /// `Connected` event is only emitted after that ack).
+    pub udp_port: Option<u16>,
     pub limits: Limits,
 }
 
@@ -382,12 +401,19 @@ fn validate_config_inner(config: &ClientConfig, warn: bool) -> Result<ParsedServ
             ));
         }
     }
-    if config.http_target.is_none() && config.tcp_target.is_none() {
+    if config.http_target.is_none() && config.tcp_target.is_none() && config.udp_target.is_none() {
         return Err(ClientError::Config(
-            "no tunnel target configured (set http_target and/or tcp_target)".into(),
+            "no tunnel target configured (set http_target, tcp_target and/or udp_target)".into(),
         ));
     }
-    for target in [config.http_target, config.tcp_target]
+    if let Some(udp) = config.udp_target {
+        if udp.port() == 0 {
+            return Err(ClientError::Config(
+                "udp_target port must not be 0; name the local UDP service port".into(),
+            ));
+        }
+    }
+    for target in [config.http_target, config.tcp_target, config.udp_target]
         .into_iter()
         .flatten()
     {
@@ -560,7 +586,8 @@ tunnello-client — expose a fixed local service through a Tunnello broker
 
 USAGE:
   TUNNELLO_TOKEN=tnl_… tunnello-client --server wss://broker.example:443 \\
-      --http-target 127.0.0.1:8080 [--tcp-target 127.0.0.1:22]
+      --http-target 127.0.0.1:8080 [--tcp-target 127.0.0.1:22] \
+      [--udp-target 127.0.0.1:51820]
 
 OPTIONS:
   --server <wss://host[:port]>   Broker URL (plain ws:// only for loopback dev)
@@ -568,6 +595,8 @@ OPTIONS:
                                  (repeatable, max 8; same token)
   --http-target <ip:port>        Local HTTP service to expose (fixed destination)
   --tcp-target <ip:port>         Local TCP service to expose (fixed destination)
+  --udp-target <ip:port>         Local UDP service to expose (fixed destination;
+                                 needs a token with the udp scope)
   --allow-private-target         Allow a non-loopback target (exposes that
                                  service to the Internet through the broker;
                                  link-local/metadata targets are always refused)
@@ -594,6 +623,7 @@ pub struct Cli {
     pub fallback_server_urls: Vec<String>,
     pub http_target: Option<SocketAddr>,
     pub tcp_target: Option<SocketAddr>,
+    pub udp_target: Option<SocketAddr>,
     pub allow_private_target: bool,
     pub ca_pem: Option<PathBuf>,
     pub insecure_dev: bool,
@@ -611,6 +641,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction> 
     let mut fallback_server_urls: Vec<String> = Vec::new();
     let mut http_target: Option<SocketAddr> = None;
     let mut tcp_target: Option<SocketAddr> = None;
+    let mut udp_target: Option<SocketAddr> = None;
     let mut allow_private_target = false;
     let mut ca_pem: Option<PathBuf> = None;
     let mut insecure_dev = false;
@@ -648,6 +679,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction> 
             "--tcp-target" => {
                 tcp_target = Some(parse_target_arg("--tcp-target", &take_value(&mut iter)?)?)
             }
+            "--udp-target" => {
+                udp_target = Some(parse_target_arg("--udp-target", &take_value(&mut iter)?)?)
+            }
             "--allow-private-target" => allow_private_target = true,
             "--ca-file" => ca_pem = Some(PathBuf::from(take_value(&mut iter)?)),
             "--insecure-dev" => insecure_dev = true,
@@ -665,9 +699,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction> 
 
     let server_url =
         server_url.ok_or_else(|| ClientError::Config("--server wss://host is required".into()))?;
-    if http_target.is_none() && tcp_target.is_none() {
+    if http_target.is_none() && tcp_target.is_none() && udp_target.is_none() {
         return Err(ClientError::Config(
-            "at least one of --http-target / --tcp-target is required".into(),
+            "at least one of --http-target / --tcp-target / --udp-target is required".into(),
         ));
     }
     Ok(CliAction::Run(Box::new(Cli {
@@ -675,6 +709,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction> 
         fallback_server_urls,
         http_target,
         tcp_target,
+        udp_target,
         allow_private_target,
         ca_pem,
         insecure_dev,
@@ -697,6 +732,7 @@ impl Cli {
         config.fallback_server_urls = self.fallback_server_urls;
         config.http_target = self.http_target;
         config.tcp_target = self.tcp_target;
+        config.udp_target = self.udp_target;
         config.allow_private_target = self.allow_private_target;
         config.ca_pem = self.ca_pem;
         config.insecure_dev = self.insecure_dev;
@@ -874,7 +910,7 @@ fn build_tls_connector(config: &ClientConfig, server: &ParsedServer) -> Result<O
 
 // ------------------------------------------------------------ session mux
 
-enum Outbound {
+pub(crate) enum Outbound {
     Frame(Frame),
     WsPong(Vec<u8>),
     WsClose,
@@ -886,13 +922,17 @@ enum StreamMsg {
     HalfClose,
 }
 
-enum StreamEvent {
+pub(crate) enum StreamEvent {
     /// Bytes written to the origin; main may grant that much credit back.
     Consumed {
         id: u32,
         bytes: u32,
     },
     Ended {
+        id: u32,
+    },
+    /// A UDP mapping relay ended on its own (local error / idle).
+    UdpEnded {
         id: u32,
     },
     ProtocolError(String),
@@ -1093,6 +1133,95 @@ fn map_ws_error(err: WsError) -> ClientError {
     }
 }
 
+/// Wait for the broker's `UdpRegisterAck` after `HelloAck`
+/// (lab.18). Answers broker/WS pings while waiting; anything else
+/// is a protocol error. Refusal and out-of-cap values are decided
+/// by [`udp::validate_ack`] (fatal / protocol respectively).
+async fn wait_udp_register_ack<S, R>(
+    config: &ClientConfig,
+    shutdown: &CancellationToken,
+    sink: &mut S,
+    reader: &mut R,
+) -> Result<UdpCaps>
+where
+    S: Sink<Message, Error = WsError> + Unpin,
+    R: Stream<Item = std::result::Result<Message, WsError>> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + config.connect_timeout;
+    loop {
+        let msg = tokio::select! {
+            _ = shutdown.cancelled() => return Err(ClientError::Shutdown),
+            result = tokio::time::timeout_at(deadline, reader.next()) => {
+                match result {
+                    Ok(Some(Ok(msg))) => msg,
+                    Ok(Some(Err(e))) => return Err(map_ws_error(e)),
+                    Ok(None) => return Err(ClientError::Transient(
+                        "broker closed during UDP registration".into())),
+                    Err(_) => return Err(ClientError::Transient(
+                        "timed out waiting for UdpRegisterAck (broker may not support UDP)".into())),
+                }
+            }
+        };
+        match msg {
+            Message::Binary(bytes) => {
+                let frame = Frame::decode_exact(&bytes).map_err(|e| {
+                    ClientError::Protocol(format!("bad frame during UDP registration: {e}"))
+                })?;
+                match frame.opcode {
+                    Opcode::UdpRegisterAck => {
+                        let ack = frame.parse_json().map_err(|e| {
+                            ClientError::Protocol(format!("bad UdpRegisterAck: {e}"))
+                        })?;
+                        return udp::validate_ack(&ack);
+                    }
+                    Opcode::Error => {
+                        let err: ErrorPayload = frame.parse_json().unwrap_or(ErrorPayload {
+                            code: "internal".into(),
+                            message: String::new(),
+                        });
+                        return Err(error_frame_to_client_error(&err));
+                    }
+                    Opcode::Ping => {
+                        let ping: PingPong = frame
+                            .parse_json()
+                            .map_err(|e| ClientError::Protocol(format!("bad Ping: {e}")))?;
+                        let pong = frame_json(Opcode::Pong, 0, &ping)?;
+                        sink.send(Message::Binary(
+                            pong.encode()
+                                .map_err(|e| ClientError::Protocol(e.to_string()))?
+                                .into(),
+                        ))
+                        .await
+                        .map_err(map_ws_error)?;
+                    }
+                    other => {
+                        return Err(ClientError::Protocol(format!(
+                            "unexpected {other:?} frame during UDP registration"
+                        )))
+                    }
+                }
+            }
+            Message::Ping(payload) => {
+                sink.send(Message::Pong(payload))
+                    .await
+                    .map_err(map_ws_error)?;
+            }
+            Message::Close(_) => {
+                return Err(ClientError::Transient(
+                    "broker closed during UDP registration".into(),
+                ))
+            }
+            Message::Text(_) => {
+                return Err(ClientError::Protocol(
+                    "text WebSocket message during UDP registration (protocol is binary frames)"
+                        .into(),
+                ))
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Run a single session: connect, handshake, relay until the broker closes,
 /// an error occurs, the broker goes silent, or `shutdown` is cancelled.
 /// Session info is emitted as [`ClientEvent::Connected`] as soon as
@@ -1179,6 +1308,13 @@ async fn connect_once_inner(
         });
         capabilities.push("tcp".to_string());
     }
+    if config.udp_target.is_some() {
+        tunnels.push(TunnelRequest {
+            kind: TunnelKind::Udp,
+            name: None,
+        });
+        capabilities.push("udp".to_string());
+    }
     let hello = Hello {
         versions: vec![PROTOCOL_VERSION],
         capabilities,
@@ -1237,6 +1373,7 @@ async fn connect_once_inner(
                                 slug: ack.slug,
                                 hostname: ack.hostname,
                                 tcp_port: ack.tcp_port,
+                                udp_port: None,
                                 limits: ack.limits,
                             };
                         }
@@ -1288,12 +1425,39 @@ async fn connect_once_inner(
         }
     };
 
+    // UDP registration (lab.18): only after HelloAck, only when a
+    // fixed local target is configured. The register frame carries
+    // no destination; the broker binds its public UDP port only
+    // now. Connected is emitted after the ack so SessionInfo can
+    // carry udp_port like tcp_port; a refusal is fatal (scope /
+    // max_tunnels), never a silently half-configured session.
+    let mut info = info;
+    let udp_caps = if config.udp_target.is_some() {
+        let register = frame_json(Opcode::UdpRegister, 0, &UdpRegister {})?;
+        sink.send(Message::Binary(
+            register
+                .encode()
+                .map_err(|e| ClientError::Protocol(format!("cannot encode UdpRegister: {e}")))?
+                .into(),
+        ))
+        .await
+        .map_err(map_ws_error)?;
+        let caps = wait_udp_register_ack(config, &shutdown, &mut sink, &mut reader).await?;
+        info.udp_port = Some(caps.udp_port);
+        Some(caps)
+    } else {
+        None
+    };
+
     eprintln!(
-        "tunnello-client: connected slug={} hostname={}{}",
+        "tunnello-client: connected slug={} hostname={}{}{}",
         sanitize_terminal(&info.slug),
         sanitize_terminal(&info.hostname),
         info.tcp_port
             .map(|p| format!(" tcp_port={p}"))
+            .unwrap_or_default(),
+        info.udp_port
+            .map(|p| format!(" udp_port={p}"))
             .unwrap_or_default()
     );
     emit(&events, ClientEvent::Connected(info.clone()));
@@ -1322,6 +1486,7 @@ async fn connect_once_inner(
 
     let (stream_event_tx, mut stream_event_rx) = mpsc::channel::<StreamEvent>(1024);
     let mut streams: HashMap<u32, StreamState> = HashMap::new();
+    let mut udp_registry = udp::UdpRegistry::new(udp_caps);
     let mut session_window = SessionWindow::new();
     let initial_window = info.limits.initial_window;
     let max_streams = info.limits.max_streams;
@@ -1388,6 +1553,9 @@ async fn connect_once_inner(
                             session_window.release(state.recv_window.available());
                         }
                     }
+                    StreamEvent::UdpEnded { id } => {
+                        udp_registry.on_ended(id);
+                    }
                     StreamEvent::ProtocolError(message) => {
                         break 'session Err(ClientError::Protocol(message));
                     }
@@ -1411,7 +1579,8 @@ async fn connect_once_inner(
                             }
                         };
                         match dispatch_frame(
-                            frame, config, &mut streams, &mut session_window,
+                            frame, config, &mut streams, &mut udp_registry,
+                            &mut session_window,
                             initial_window, max_streams,
                             &outbound_tx, &stream_event_tx, &mut anomalies,
                         ) {
@@ -1437,6 +1606,7 @@ async fn connect_once_inner(
     for (_, state) in streams.drain() {
         state.task.abort();
     }
+    udp_registry.shutdown();
     writer.abort();
     match &result {
         Ok(_) => emit(
@@ -1487,6 +1657,7 @@ fn dispatch_frame(
     frame: Frame,
     config: &ClientConfig,
     streams: &mut HashMap<u32, StreamState>,
+    udp_registry: &mut udp::UdpRegistry,
     session_window: &mut SessionWindow,
     initial_window: u32,
     max_streams: u32,
@@ -1595,7 +1766,10 @@ fn dispatch_frame(
             Ok(())
         }
         Opcode::Close => {
-            if let Some(state) = streams.remove(&id) {
+            if udp_registry.on_close(id) {
+                // Mapping expired/closed broker-side: socket dropped,
+                // nothing sent back for that ID.
+            } else if let Some(state) = streams.remove(&id) {
                 session_window.release(state.recv_window.available());
                 state.task.abort();
             } else {
@@ -1620,10 +1794,44 @@ fn dispatch_frame(
             });
             Err(error_frame_to_client_error(&err))
         }
-        Opcode::Hello | Opcode::HelloAck | Opcode::OpenAck => Err(ClientError::Protocol(format!(
-            "unexpected {:?} frame from broker",
-            frame.opcode
-        ))),
+        Opcode::UdpDatagram => {
+            // Destination is only ever config.udp_target (fixed
+            // local configuration); the frame selects a mapping ID.
+            // Not registered / bad ID = anomaly, table full or
+            // over-cap = drop, per udp::DatagramPlan.
+            match udp_registry.plan(id, frame.payload.len()) {
+                udp::DatagramPlan::Anomaly => note_anomaly(anomalies),
+                udp::DatagramPlan::Drop => Ok(()),
+                udp::DatagramPlan::Forward => {
+                    udp_registry.forward(id, frame.payload);
+                    Ok(())
+                }
+                udp::DatagramPlan::Create => {
+                    let (Some(target), Some(caps)) = (config.udp_target, udp_registry.caps())
+                    else {
+                        return note_anomaly(anomalies);
+                    };
+                    let (tx, rx) = mpsc::channel::<Vec<u8>>(udp::MAPPING_QUEUE);
+                    let task = tokio::spawn(udp::relay_udp(
+                        id,
+                        target,
+                        caps,
+                        rx,
+                        outbound.clone(),
+                        stream_events.clone(),
+                    ));
+                    udp_registry.insert(id, tx, task);
+                    udp_registry.forward(id, frame.payload);
+                    Ok(())
+                }
+            }
+        }
+        // Registration is settled during the handshake; a second
+        // ack is unsolicited and dropped as an anomaly.
+        Opcode::UdpRegisterAck => note_anomaly(anomalies),
+        Opcode::Hello | Opcode::HelloAck | Opcode::OpenAck | Opcode::UdpRegister => Err(
+            ClientError::Protocol(format!("unexpected {:?} frame from broker", frame.opcode)),
+        ),
     }
 }
 
@@ -2170,6 +2378,43 @@ mod tests {
         config.silence_timeout = Duration::from_secs(20);
         assert!(validate_config(&config).is_err());
     }
+    #[test]
+    fn udp_target_config_and_cli() {
+        // UDP-only client is a valid configuration.
+        let mut config =
+            ClientConfig::new("wss://broker.example:443", tunnello_proto::generate_token());
+        config.udp_target = Some(addr("127.0.0.1:51820"));
+        assert!(validate_config(&config).is_ok());
+        // Same anti-SSRF rules as http/tcp targets.
+        config.udp_target = Some(addr("192.168.1.10:53"));
+        assert!(validate_config(&config).is_err(), "private without flag");
+        config.allow_private_target = true;
+        assert!(validate_config(&config).is_ok());
+        config.udp_target = Some(addr("169.254.169.254:53"));
+        assert!(validate_config(&config).is_err(), "metadata always refused");
+        config.udp_target = Some(addr("127.0.0.1:0"));
+        assert!(validate_config(&config).is_err(), "port 0 refused");
+
+        let action = parse_args(
+            [
+                "--server",
+                "wss://broker.example:443",
+                "--udp-target=127.0.0.1:51820",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        match action {
+            CliAction::Run(cli) => {
+                assert_eq!(cli.udp_target, Some(addr("127.0.0.1:51820")));
+                assert!(cli.http_target.is_none() && cli.tcp_target.is_none());
+            }
+            CliAction::Help => panic!("expected Run"),
+        }
+        assert!(HELP.contains("--udp-target"));
+    }
+
     /// Lab.17 lane A: token file, token stdin reader and CA
     /// file are size-capped while reading, with clean errors.
     #[test]

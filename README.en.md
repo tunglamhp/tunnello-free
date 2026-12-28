@@ -18,13 +18,20 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.17`, not an official release.**
-> Internal verification: 542 workspace tests (independent QC
-> lab.17: 538/542 in the integrator sandbox — 4 fake-DNS UDP
-> tests the sandbox forbids, recorded since lab.16; lane B on a
-> real host 528/0/0 before integration; deterministic self-test
-> 200/200; lab.16 integrated was 523/0/0, 45 suites, self-test
-> 174/174), fail-closed size caps enforced while reading every
+> **Status: lab/preview `v0.1.0-lab.18`, not an official release.**
+> Internal verification: 571 workspace tests (independent QC
+> lab.18 on a real host: 571/571, 47 suites, including real UDP
+> socket round trips 9/9 and client-to-local-target echo;
+> deterministic self-test 233/233; lab.17 integrated was 542
+> tests, self-test 200/200), UDP datagram forwarding over WSS
+> to a fixed local target (separate token `udp` scope,
+> destination-free registration against SSRF, per-source
+> mappings expiring after 30 s idle, reply budget at most 4x
+> inbound bytes + 4,096 bytes against amplification, rate
+> limits 1,000 packets + 4 MiB/source/s and 4,000 packets +
+> 32 MiB/session/s, quota charged both ways —
+> [docs/udp.en.md](docs/udp.en.md); no real-Internet measurement,
+> no claim that UDP is faster than TCP), fail-closed size caps enforced while reading every
 > operator file outside the cert slots (token store 16 MiB,
 > slug-freeze/slug lists 4 MiB, secrets/keys 64 KiB, CA bundles
 > 1 MiB, client config/token 64 KiB, ACME account 256 KiB —
@@ -78,6 +85,17 @@ is configured). No inbound router ports, no static IP client-side.
 - **HTTP + raw TCP** tunnels over one WSS 443 connection, credit
   flow-control mux with hard caps; ~80-bit random slugs,
   reserved/impersonation names blocked, 30-day freeze after expiry.
+- **UDP datagram** tunnels (lab.18) to exactly one fixed local
+  target the client configures (`--udp-target ip:port`, loopback
+  unless `--allow-private-target`, link-local/metadata always
+  refused): the broker binds a UDP port only after successful
+  registration (`udp` scope, `--udp-bind-ip` loopback by
+  default), frames select a mapping ID never a destination,
+  datagrams capped at 65,507 bytes, mappings expire 30 s after
+  the last inbound packet, each mapping takes one stream slot
+  with a 256/session cap, bytes both ways charge the bandwidth
+  bucket and monthly meter, and a reply budget bounds
+  amplification — [docs/udp.en.md](docs/udp.en.md).
 - **Tokens + quotas**: SHA-256 hashes only, revocation closes live
   sessions, one bandwidth bucket across sessions, fail-closed UTC
   monthly metering, redacted audit log (90-day default retention) —
@@ -133,7 +151,7 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.17)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.18)**:
   package counts in the README are recomputed from `Cargo.lock`,
   forbidden claims (lab.11: the negation must govern the claim
   within its clause, within 100 characters — an unrelated negation
@@ -144,7 +162,11 @@ is configured). No inbound router ports, no static IP client-side.
   link text) and (lab.17) synonyms (hiện nay/cập nhật nhất/
   đang dùng/newest/currently) with diacritic folding,
   HTML/entity/zero-width/fullwidth normalisation and line-wrap
-  joining before current/unsigned claims are judged, and
+  joining before current/unsigned claims are judged, (lab.18) a
+  UDP-overclaim layer (faster/lossless/no-log/no-quota/
+  amplification-proof/any-port claims still forbidden; the ban on
+  stating UDP support was removed with real-socket evidence at
+  integration), and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
@@ -157,7 +179,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.17 package itself is still unsigned
+  rejected; the lab.18 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -180,14 +202,13 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.17 integrated binaries (packaged with
-`scripts/package.sh`, checker `--bin-dir` matches these numbers
-byte for byte): broker 5,364,840 B (6 MiB budget; lab.16
-integrated 5,357,544 B, +7,296 B net on the lab.17 packaged
-build — operator file caps + per-slot gauge/ws-admin SAN + one
-integrator clippy lint fix), client
-2,222,544 B (3 MiB budget; lab.16 2,218,000 B, +4,544 B),
-acme 2,855,488 B (lab.16 2,857,600 B, -2,112 B). Building needs
+reconnect 0.58 s. Stripped lab.18 integrated binaries (packaged with
+`scripts/package.sh` on a real host, checker `--bin-dir`
+matches these numbers byte for byte): broker 5,399,888 B
+(6 MiB budget; lab.17 integrated 5,364,840 B, +35,048 B — UDP
+protocol/broker plus the integrator idle-ack fix), client
+2,269,848 B (3 MiB budget; lab.17 2,222,544 B, +47,304 B),
+acme 2,857,736 B (lab.17 2,855,488 B, +2,248 B). Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

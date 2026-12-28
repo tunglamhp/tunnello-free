@@ -234,6 +234,9 @@ async fn cmd_connect(args: &[String]) -> i32 {
                     if let Some(port) = info.tcp_port {
                         println!("Cổng TCP công khai: {port}");
                     }
+                    if let Some(port) = info.udp_port {
+                        println!("Cổng UDP công khai: {port}");
+                    }
                     println!("Giữ cửa sổ này mở; Ctrl-C để dừng.");
                 }
                 ClientEvent::Disconnected { reason } => {
@@ -505,6 +508,7 @@ fn cmd_code(args: &[String]) -> i32 {
     let mut fallback: Vec<String> = Vec::new();
     let mut http: Option<String> = None;
     let mut tcp: Option<String> = None;
+    let mut udp: Option<String> = None;
     let mut allow_private = false;
     let mut ttl_hours = DEFAULT_CODE_TTL_HOURS;
     let mut as_link = false;
@@ -522,7 +526,8 @@ fn cmd_code(args: &[String]) -> i32 {
             "--allow-private-target" => allow_private = true,
             "--link" => as_link = true,
             "--token-stdin" => token_stdin = true,
-            "--server" | "--fallback-server" | "--http-target" | "--tcp-target" | "--ttl-hours" => {
+            "--server" | "--fallback-server" | "--http-target" | "--tcp-target"
+            | "--udp-target" | "--ttl-hours" => {
                 let raw = match value(&mut iter) {
                     Ok(v) => v,
                     Err(e) => {
@@ -535,6 +540,7 @@ fn cmd_code(args: &[String]) -> i32 {
                     "--fallback-server" => fallback.push(raw),
                     "--http-target" => http = Some(raw),
                     "--tcp-target" => tcp = Some(raw),
+                    "--udp-target" => udp = Some(raw),
                     "--ttl-hours" => match raw.parse::<u64>() {
                         Ok(n) if (1..=720).contains(&n) => ttl_hours = n,
                         _ => {
@@ -557,8 +563,10 @@ fn cmd_code(args: &[String]) -> i32 {
         eprintln!("tunnello-client code: thiếu --server wss://host\n\n{CODE_HELP}");
         return 2;
     };
-    if http.is_none() && tcp.is_none() {
-        eprintln!("tunnello-client code: cần ít nhất một trong --http-target / --tcp-target");
+    if http.is_none() && tcp.is_none() && udp.is_none() {
+        eprintln!(
+            "tunnello-client code: cần ít nhất một trong --http-target / --tcp-target / --udp-target"
+        );
         return 2;
     }
     if !token_stdin {
@@ -578,6 +586,7 @@ fn cmd_code(args: &[String]) -> i32 {
         fallback,
         http,
         tcp,
+        udp,
         allow_private,
         token: raw_token.trim().to_string(),
         exp: Some(now_unix() + ttl_hours * 3600),

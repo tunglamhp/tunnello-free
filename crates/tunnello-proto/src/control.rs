@@ -16,6 +16,7 @@ use crate::{ProtoError, INITIAL_WINDOW, MAX_STREAMS, MAX_WINDOW};
 pub enum TunnelKind {
     Http,
     Tcp,
+    Udp,
 }
 
 /// One tunnel the client asks the broker to expose in its `Hello`.
@@ -94,6 +95,43 @@ pub struct OpenAck {
     pub error: Option<String>,
 }
 
+/// Client -> broker: register the fixed local UDP target the client
+/// has configured, asking the broker to bind a public UDP port for
+/// this session.
+///
+/// SECURITY INVARIANT: like [`Open`], this message has **no** host,
+/// port or destination field; `deny_unknown_fields` makes one a parse
+/// error. The target is fixed by the client's local configuration.
+/// Registration is also the anti-amplification gate: before it
+/// succeeds the broker has no public UDP socket for the session and
+/// forwards nothing, and client datagrams for a mapping are only
+/// forwarded while that mapping (created by an inbound datagram from
+/// the public source) is alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpRegister {}
+
+/// Broker -> client: result of an [`UdpRegister`]. On success
+/// `udp_port` is the public UDP port bound for this session and the
+/// remaining fields advertise the caps the broker enforces; on
+/// failure `ok` is false and no port was bound (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpRegisterAck {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_port: Option<u16>,
+    /// Idle seconds after which a source mapping expires.
+    pub idle_timeout_secs: u64,
+    /// Largest datagram forwarded, in bytes
+    /// ([`crate::MAX_UDP_DATAGRAM`] unless the broker is stricter).
+    pub max_datagram: u32,
+    /// Most concurrent source mappings in this session.
+    pub max_sessions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Session-level fatal error. The sender closes the session right after.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,7 +172,7 @@ pub struct Limits {
     /// Max concurrent streams in the session (hard protocol cap
     /// [`MAX_STREAMS`]).
     pub max_streams: u32,
-    /// Max tunnels (HTTP + TCP) per session/token.
+    /// Max tunnels (HTTP + TCP + UDP) per session/token.
     pub max_tunnels: u32,
     /// Optional sustained bandwidth cap in bits per second, enforced by the
     /// broker as one token bucket per session over the aggregate `Data`

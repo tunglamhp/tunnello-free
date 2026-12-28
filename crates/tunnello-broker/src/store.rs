@@ -3755,6 +3755,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<TokenRecord> {
         .filter_map(|s| match s {
             "http" => Some(TunnelKind::Http),
             "tcp" => Some(TunnelKind::Tcp),
+            "udp" => Some(TunnelKind::Udp),
             _ => None,
         })
         .collect();
@@ -3798,6 +3799,7 @@ fn insert_record_conn(
         .map(|k| match k {
             TunnelKind::Http => "http",
             TunnelKind::Tcp => "tcp",
+            TunnelKind::Udp => "udp",
         })
         .collect();
     let now = now_unix_secs();
@@ -3837,6 +3839,7 @@ fn describe(record: &TokenRecord) -> String {
         .map(|k| match k {
             TunnelKind::Http => "http",
             TunnelKind::Tcp => "tcp",
+            TunnelKind::Udp => "udp",
         })
         .collect();
     // No slug/tenant in audit detail (identity-free audit contract);

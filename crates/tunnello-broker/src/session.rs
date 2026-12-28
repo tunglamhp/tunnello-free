@@ -16,6 +16,7 @@
 //! - Stream IDs are odd, monotonic, never reused (`StreamIdAllocator`).
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,10 +28,12 @@ use tokio_tungstenite::tungstenite::Message;
 
 use tunnello_proto::{
     ErrorPayload, Frame, Limits, Opcode, Open, OpenAck, PeerRole, PingPong, RecvWindow, SendWindow,
-    SessionWindow, StreamIdAllocator, TunnelKind, WindowUpdate, MAX_FRAME_PAYLOAD,
+    SessionWindow, StreamIdAllocator, TunnelKind, UdpRegister, UdpRegisterAck, WindowUpdate,
+    MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM, MAX_UDP_SESSIONS,
 };
 
 use crate::quota::{Direction, TokenRuntime};
+use crate::udp::{DatagramRateLimiter, UdpMappings};
 use crate::{now_unix_secs, BrokerError, StatsInner};
 
 /// Bounded outbound frame queue per session. At most this many frames wait
@@ -40,6 +43,10 @@ pub(crate) const OUTBOUND_QUEUE: usize = 1024;
 /// Bounded per-stream inbound queue (events). A stream whose public consumer
 /// does not drain this queue is closed individually.
 pub(crate) const STREAM_QUEUE: usize = 16;
+/// Bounded queue of client datagrams waiting for the UDP relay task
+/// to send. Full means drop (UDP semantics), never block the recv
+/// loop.
+pub(crate) const UDP_REPLY_QUEUE: usize = 256;
 
 #[derive(Debug)]
 pub(crate) enum Outbound {
@@ -98,6 +105,35 @@ struct StreamEntry {
     inbound_tx: mpsc::Sender<InboundEvent>,
 }
 
+/// UDP forwarding state for one session (lab.18). `registered`
+/// flips only when the client registers its fixed local target and
+/// the public socket is bound; before that no datagram is forwarded
+/// in either direction.
+#[derive(Default)]
+struct UdpShared {
+    registered: bool,
+    port: Option<u16>,
+    mappings: UdpMappings,
+    limiter: DatagramRateLimiter,
+    reply_tx: Option<mpsc::Sender<(u32, Vec<u8>)>>,
+}
+
+/// Outcome of one client->public datagram (see
+/// [`SessionHandle::forward_client_datagram`]).
+enum UdpReplyOutcome {
+    /// Queued to the relay task for sending.
+    Queued,
+    /// Silently dropped: unknown/expired mapping, reply budget,
+    /// rate limit, bandwidth bucket, or a full reply queue.
+    Dropped,
+    /// Client sent a datagram without registering a UDP target:
+    /// protocol violation, the session is torn down.
+    NotRegistered,
+    /// Monthly quota crossed: Error frame + session teardown,
+    /// mirroring the `Data` path.
+    QuotaExceeded,
+}
+
 pub(crate) struct SessionHandle {
     pub(crate) slug: String,
     pub(crate) session_id: String,
@@ -116,6 +152,11 @@ pub(crate) struct SessionHandle {
     quota_released: AtomicBool,
     pub(crate) tcp_port: Mutex<Option<u16>>,
     outbound_tx: mpsc::Sender<Outbound>,
+    /// Interface the per-session public UDP socket binds to, and
+    /// the idle lifetime of one source mapping.
+    udp_bind_ip: IpAddr,
+    udp_idle_timeout: Duration,
+    udp: Mutex<UdpShared>,
     streams: Mutex<HashMap<u32, StreamEntry>>,
     allocator: Mutex<StreamIdAllocator>,
     session_window: Mutex<SessionWindow>,
@@ -137,6 +178,8 @@ impl SessionHandle {
         limits: Limits,
         expires_at: Option<i64>,
         quota: Arc<TokenRuntime>,
+        udp_bind_ip: IpAddr,
+        udp_idle_timeout: Duration,
         outbound_tx: mpsc::Sender<Outbound>,
         shutdown_tx: watch::Sender<bool>,
         force_close_tx: watch::Sender<bool>,
@@ -155,6 +198,9 @@ impl SessionHandle {
             quota_released: AtomicBool::new(false),
             tcp_port: Mutex::new(None),
             outbound_tx,
+            udp_bind_ip,
+            udp_idle_timeout,
+            udp: Mutex::new(UdpShared::default()),
             streams: Mutex::new(HashMap::new()),
             allocator: Mutex::new(StreamIdAllocator::new(PeerRole::Broker)),
             session_window: Mutex::new(SessionWindow::new()),
@@ -173,7 +219,15 @@ impl SessionHandle {
     }
 
     pub(crate) fn stream_count(&self) -> usize {
-        self.streams.lock().unwrap().len()
+        self.streams.lock().unwrap().len() + self.udp_mapping_count()
+    }
+
+    pub(crate) fn udp_mapping_count(&self) -> usize {
+        self.udp.lock().unwrap().mappings.len()
+    }
+
+    pub(crate) fn udp_port(&self) -> Option<u16> {
+        self.udp.lock().unwrap().port
     }
 
     pub(crate) fn is_shutdown(&self) -> bool {
@@ -202,6 +256,142 @@ impl SessionHandle {
         let ids: Vec<u32> = self.streams.lock().unwrap().keys().copied().collect();
         for id in ids {
             self.cleanup_stream(id, false);
+        }
+        self.clear_udp_mappings();
+    }
+
+    /// Release the token stream slots + metrics gauge for mappings
+    /// already removed from the table, optionally telling the
+    /// client with `Close` frames (expiry path).
+    fn release_udp_mappings(&self, ids: Vec<u32>, notify_client: bool) {
+        for id in ids {
+            self.quota.release_stream();
+            self.stats
+                .metrics
+                .stream_closed(crate::protocol_of(TunnelKind::Udp));
+            if notify_client && !self.is_shutdown() {
+                if let Ok(frame) = Frame::new(Opcode::Close, id, Vec::new()) {
+                    self.queue_frame_try(frame);
+                }
+            }
+        }
+    }
+
+    fn clear_udp_mappings(&self) {
+        let ids = self.udp.lock().unwrap().mappings.clear();
+        self.release_udp_mappings(ids, false);
+    }
+
+    /// Client `Close` for a mapping ID. Returns false when the ID
+    /// is not a live mapping (late/unknown frame: drop and count).
+    fn remove_udp_mapping(&self, id: u32) -> bool {
+        let removed = self.udp.lock().unwrap().mappings.remove(id);
+        match removed {
+            Some(_) => {
+                self.release_udp_mappings(vec![id], false);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Register the client's fixed local UDP target: bind the
+    /// public UDP socket and spawn the relay task. Idempotent
+    /// within a session (a repeated registration returns the same
+    /// port). No socket exists before this succeeds, so nothing is
+    /// forwarded for an unregistered client. The caller has already
+    /// checked the tunnel kind is granted.
+    fn register_udp(self: &Arc<Self>) -> Result<u16, String> {
+        {
+            let shared = self.udp.lock().unwrap();
+            if shared.registered {
+                return shared
+                    .port
+                    .ok_or_else(|| "udp registration incomplete".to_string());
+            }
+        }
+        let std_socket = std::net::UdpSocket::bind((self.udp_bind_ip, 0))
+            .map_err(|_| "could not allocate a UDP port".to_string())?;
+        std_socket
+            .set_nonblocking(true)
+            .map_err(|_| "could not allocate a UDP port".to_string())?;
+        let port = std_socket
+            .local_addr()
+            .map(|a| a.port())
+            .map_err(|_| "could not allocate a UDP port".to_string())?;
+        let socket = tokio::net::UdpSocket::from_std(std_socket)
+            .map_err(|_| "could not allocate a UDP port".to_string())?;
+        let (reply_tx, reply_rx) = mpsc::channel(UDP_REPLY_QUEUE);
+        {
+            let mut shared = self.udp.lock().unwrap();
+            if shared.registered {
+                // Lost a race with a concurrent registration; the
+                // socket bound above is dropped unforwarded.
+                return shared
+                    .port
+                    .ok_or_else(|| "udp registration incomplete".to_string());
+            }
+            shared.registered = true;
+            shared.port = Some(port);
+            shared.reply_tx = Some(reply_tx);
+        }
+        tokio::spawn(udp_relay_loop(self.clone(), socket, reply_rx));
+        Ok(port)
+    }
+
+    /// One client datagram for mapping `id`, on its way to the
+    /// public source. Fail-closed at every step (see `udp.rs`):
+    /// registration, live mapping, reply budget, rate limit,
+    /// bandwidth bucket (drop, never debt), monthly quota. Bytes
+    /// are charged to the token exactly like `Data` payload.
+    fn forward_client_datagram(&self, id: u32, payload: Vec<u8>) -> UdpReplyOutcome {
+        let len = payload.len() as u64;
+        let now = std::time::Instant::now();
+        let reply_tx = {
+            let mut shared = self.udp.lock().unwrap();
+            if !shared.registered {
+                return UdpReplyOutcome::NotRegistered;
+            }
+            let Some(source) = shared
+                .mappings
+                .check_reply(id, len, now, self.udp_idle_timeout)
+            else {
+                self.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+                return UdpReplyOutcome::Dropped;
+            };
+            if !shared.limiter.check_and_charge(source, len, now) {
+                self.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+                return UdpReplyOutcome::Dropped;
+            }
+            match &shared.reply_tx {
+                Some(tx) => tx.clone(),
+                None => return UdpReplyOutcome::Dropped,
+            }
+        };
+        if let Some(bucket) = &self.quota.bucket() {
+            if !bucket.try_charge_no_debt(len) {
+                self.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+                return UdpReplyOutcome::Dropped;
+            }
+        }
+        if self.quota.quota_exhausted() {
+            return UdpReplyOutcome::QuotaExceeded;
+        }
+        // Commit the reply budget only once every other gate has
+        // passed; a mapping that expired in between drops the
+        // datagram instead of sending to a stale source.
+        if !self.udp.lock().unwrap().mappings.note_outbound(id, len) {
+            return UdpReplyOutcome::Dropped;
+        }
+        match reply_tx.try_send((id, payload)) {
+            Ok(()) => {
+                self.stats.record_bytes_in(TunnelKind::Udp, len);
+                if self.quota.charge(Direction::In, len).exceeded {
+                    return UdpReplyOutcome::QuotaExceeded;
+                }
+                UdpReplyOutcome::Queued
+            }
+            Err(_) => UdpReplyOutcome::Dropped,
         }
     }
 
@@ -251,7 +441,10 @@ impl SessionHandle {
         let initial = self.limits.initial_window;
         let (state, inbound_rx, ack_rx) = {
             let mut streams = self.streams.lock().unwrap();
-            if streams.len() as u32 >= self.limits.max_streams {
+            // UDP mappings share the session stream cap (and the
+            // token stream quota below), so the two together can
+            // never exceed what the token paid for.
+            if (streams.len() + self.udp_mapping_count()) as u32 >= self.limits.max_streams {
                 return Err(BrokerError::TooManyStreams);
             }
             // Aggregate per-token stream cap across all its sessions.
@@ -618,9 +811,202 @@ pub(crate) async fn run_session<S>(
     session.close_all_streams();
 }
 
+/// Public UDP socket relay for one registered session. Owns the
+/// socket; inbound datagrams become `UdpDatagram` frames to the
+/// client, client replies queued by the recv loop are sent back to
+/// their mapping's source. Exits on session shutdown; the socket
+/// (and therefore the public port) dies with the task.
+async fn udp_relay_loop(
+    session: Arc<SessionHandle>,
+    socket: tokio::net::UdpSocket,
+    mut reply_rx: mpsc::Receiver<(u32, Vec<u8>)>,
+) {
+    let mut shutdown = session.shutdown_rx();
+    // Sweep expired mappings at least four times per idle window
+    // (bounded so a long idle timeout does not mean a busy loop and
+    // a short test timeout still expires promptly).
+    let sweep =
+        (session.udp_idle_timeout / 4).clamp(Duration::from_millis(50), Duration::from_secs(1));
+    let mut ticker = tokio::time::interval(sweep);
+    // One byte past the cap so an oversized datagram is detected
+    // and dropped whole, never truncated into a valid-looking one.
+    let mut buf = vec![0u8; MAX_UDP_DATAGRAM + 1];
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = ticker.tick() => {
+                let expired = session
+                    .udp
+                    .lock()
+                    .unwrap()
+                    .mappings
+                    .expire(std::time::Instant::now(), session.udp_idle_timeout);
+                session.release_udp_mappings(expired, true);
+            }
+            reply = reply_rx.recv() => {
+                let Some((id, payload)) = reply else { break };
+                // Re-resolve the source at send time: a mapping
+                // removed/expired since queueing must not receive
+                // the datagram.
+                let source = {
+                    let shared = session.udp.lock().unwrap();
+                    shared.mappings.check_reply(
+                        id,
+                        0,
+                        std::time::Instant::now(),
+                        session.udp_idle_timeout,
+                    )
+                };
+                match source {
+                    Some(source) => {
+                        if socket.send_to(&payload, source).await.is_err() {
+                            session.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    None => {
+                        session.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            received = socket.recv_from(&mut buf) => {
+                match received {
+                    Ok((n, source)) => {
+                        let payload = buf[..n].to_vec();
+                        handle_public_datagram(&session, source, payload);
+                    }
+                    Err(_) => {
+                        // Transient recv error (e.g. ICMP refused
+                        // surfaced by the OS): keep serving, but do
+                        // not spin.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        }
+    }
+    session.clear_udp_mappings();
+}
+
+/// One inbound public datagram on its way to the client. Creates
+/// the source mapping on first sight (charging a token stream
+/// slot), then applies rate limit, bandwidth bucket and monthly
+/// quota exactly like the reply path. Every refusal drops the
+/// datagram silently; only a crossed monthly quota also tears the
+/// session down, mirroring `Data`.
+fn handle_public_datagram(session: &Arc<SessionHandle>, source: SocketAddr, payload: Vec<u8>) {
+    if session.is_shutdown() {
+        return;
+    }
+    if payload.len() > MAX_UDP_DATAGRAM {
+        session.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let len = payload.len() as u64;
+    let now = std::time::Instant::now();
+    // Count streams before taking the UDP lock: open_stream takes
+    // streams -> udp, so this path must never take udp -> streams.
+    let stream_len = session.streams.lock().unwrap().len();
+    let id = {
+        let mut shared = session.udp.lock().unwrap();
+        if !shared.registered {
+            // Socket exists only after registration; this guards a
+            // teardown race. Fail-closed: forward nothing.
+            return;
+        }
+        if !shared.limiter.check_and_charge(source, len, now) {
+            session.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match shared.mappings.id_for_source(source) {
+            Some(id) => id,
+            None => {
+                // New mapping: session cap (shared with streams),
+                // protocol UDP cap, then the token stream quota.
+                let session_used = stream_len + shared.mappings.len();
+                if shared.mappings.len() as u32 >= MAX_UDP_SESSIONS
+                    || session_used as u32 >= session.limits.max_streams
+                {
+                    session.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if !session.quota.try_acquire_stream() {
+                    session.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let id = match session.allocator.lock().unwrap().next_id() {
+                    Ok(id) => id,
+                    Err(_) => {
+                        session.quota.release_stream();
+                        return;
+                    }
+                };
+                shared.mappings.insert(id, source, now);
+                session
+                    .stats
+                    .metrics
+                    .stream_opened(crate::protocol_of(TunnelKind::Udp));
+                session.stats.metrics.inc_stream(
+                    crate::protocol_of(TunnelKind::Udp),
+                    tunnello_obs::StreamResult::Ok,
+                );
+                id
+            }
+        }
+    };
+    if let Some(bucket) = &session.quota.bucket() {
+        if !bucket.try_charge_no_debt(len) {
+            session.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    if session.quota.quota_exhausted() {
+        session.queue_error_and_close("quota_exceeded", "monthly byte quota exceeded");
+        session.signal_shutdown();
+        return;
+    }
+    let Ok(frame) = Frame::udp_datagram(id, payload) else {
+        return;
+    };
+    // Never block the relay on a slow client: a full outbound queue
+    // drops this datagram (UDP semantics).
+    if session
+        .outbound_tx
+        .try_send(Outbound::Frame(frame))
+        .is_err()
+    {
+        session.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // Only forwarded bytes refresh expiry and grow the reply budget.
+    session
+        .udp
+        .lock()
+        .unwrap()
+        .mappings
+        .note_inbound(id, len, std::time::Instant::now());
+    session.stats.record_bytes_out(TunnelKind::Udp, len);
+    if session.quota.charge(Direction::Out, len).exceeded {
+        session.queue_error_and_close("quota_exceeded", "monthly byte quota exceeded");
+        session.signal_shutdown();
+    }
+}
+
 fn protocol_error(session: &Arc<SessionHandle>, message: &str) -> Dispatch {
     session.queue_error_and_close("protocol_error", message);
     Dispatch::End
+}
+
+/// Idle timeout advertised in `UdpRegisterAck`, in whole seconds,
+/// rounded up. The broker accepts sub-second idle timeouts in
+/// library config (tests use 300 ms) but the ack field is whole
+/// seconds and the client refuses 0 as a protocol error, so a
+/// truncating `as_secs()` would make a legal broker config
+/// unusable by a real client. Rounding up only makes the client
+/// reap its mapping socket slightly after the broker expires the
+/// mapping, which the broker `Close` already covers.
+fn udp_idle_timeout_secs_ceil(idle: Duration) -> u64 {
+    idle.as_millis().div_ceil(1000) as u64
 }
 
 fn dispatch_frame(
@@ -659,8 +1045,50 @@ fn dispatch_frame(
             Dispatch::Continue
         }
         Opcode::Error => Dispatch::End,
-        Opcode::Hello | Opcode::HelloAck | Opcode::Open => {
+        Opcode::Hello | Opcode::HelloAck | Opcode::Open | Opcode::UdpRegisterAck => {
             protocol_error(session, "unexpected opcode from client")
+        }
+        Opcode::UdpRegister => {
+            if frame.parse_json::<UdpRegister>().is_err() {
+                return protocol_error(session, "invalid UdpRegister payload");
+            }
+            if !session.kinds.contains(&TunnelKind::Udp) {
+                return protocol_error(session, "udp tunnel not granted for this session");
+            }
+            let ack = match session.register_udp() {
+                Ok(port) => UdpRegisterAck {
+                    ok: true,
+                    udp_port: Some(port),
+                    idle_timeout_secs: udp_idle_timeout_secs_ceil(session.udp_idle_timeout),
+                    max_datagram: MAX_UDP_DATAGRAM as u32,
+                    max_sessions: MAX_UDP_SESSIONS.min(session.limits.max_streams),
+                    error: None,
+                },
+                Err(reason) => UdpRegisterAck {
+                    ok: false,
+                    udp_port: None,
+                    idle_timeout_secs: udp_idle_timeout_secs_ceil(session.udp_idle_timeout),
+                    max_datagram: MAX_UDP_DATAGRAM as u32,
+                    max_sessions: MAX_UDP_SESSIONS.min(session.limits.max_streams),
+                    error: Some(reason),
+                },
+            };
+            if let Ok(frame) = Frame::json(Opcode::UdpRegisterAck, 0, &ack) {
+                session.queue_frame_try(frame);
+            }
+            Dispatch::Continue
+        }
+        Opcode::UdpDatagram => {
+            match session.forward_client_datagram(frame.stream_id, frame.payload) {
+                UdpReplyOutcome::Queued | UdpReplyOutcome::Dropped => Dispatch::Continue,
+                UdpReplyOutcome::NotRegistered => {
+                    protocol_error(session, "UdpDatagram before UdpRegister")
+                }
+                UdpReplyOutcome::QuotaExceeded => {
+                    session.queue_error_and_close("quota_exceeded", "monthly byte quota exceeded");
+                    Dispatch::End
+                }
+            }
         }
         Opcode::OpenAck => {
             let id = frame.stream_id;
@@ -793,8 +1221,233 @@ fn dispatch_frame(
             }
         }
         Opcode::Close => {
-            session.cleanup_stream(frame.stream_id, false);
+            // A Close names either a stream or a UDP mapping; IDs
+            // share one allocator so it can never be both.
+            if !session.cleanup_stream(frame.stream_id, false)
+                && !session.remove_udp_mapping(frame.stream_id)
+            {
+                session.anomalous_frames.fetch_add(1, Ordering::Relaxed);
+            }
             Dispatch::Continue
         }
+    }
+}
+
+#[cfg(test)]
+mod udp_session_tests {
+    //! In-process proof of the UDP forwarding logic. The sandbox
+    //! that builds this workspace blocks UDP `sendto` outright
+    //! (EPERM, same reason the fake-DNS tests cannot pass there),
+    //! so these tests drive `handle_public_datagram` /
+    //! `forward_client_datagram` directly with synthetic sources
+    //! and assert on the frames/queue outcomes. The real-socket
+    //! round trip lives in `tests/udp_datagram.rs` for machines
+    //! where UDP loopback works.
+    use super::*;
+    use crate::quota::QuotaRegistry;
+    use crate::TokenRecord;
+
+    fn limits() -> Limits {
+        Limits {
+            max_streams: 128,
+            max_tunnels: 3,
+            bandwidth_bps: None,
+            monthly_bytes: None,
+            initial_window: tunnello_proto::INITIAL_WINDOW,
+        }
+    }
+
+    fn make_session(
+        limits: Limits,
+        idle: Duration,
+    ) -> (Arc<SessionHandle>, mpsc::Receiver<Outbound>) {
+        let record = TokenRecord {
+            id: "tok-udp-test".to_string(),
+            scopes: vec![TunnelKind::Udp],
+            limits,
+            ..TokenRecord::default()
+        };
+        let quota = QuotaRegistry::new(None)
+            .acquire_session(&record, limits)
+            .expect("quota admission");
+        let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_QUEUE);
+        let (shutdown_tx, _) = watch::channel(false);
+        let (force_close_tx, _) = watch::channel(false);
+        let stats = Arc::new(StatsInner {
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            metrics: Arc::new(tunnello_obs::Metrics::new(
+                tunnello_obs::Component::Broker,
+                "test",
+            )),
+        });
+        let session = Arc::new(SessionHandle::new(
+            "slugtest".to_string(),
+            "sess-test".to_string(),
+            1,
+            record.id.clone(),
+            record.token_hash.clone(),
+            vec![TunnelKind::Udp],
+            limits,
+            None,
+            quota,
+            "127.0.0.1".parse().unwrap(),
+            idle,
+            outbound_tx,
+            shutdown_tx,
+            force_close_tx,
+            stats,
+        ));
+        (session, outbound_rx)
+    }
+
+    fn source(port: u16) -> SocketAddr {
+        format!("127.0.0.1:{port}").parse().unwrap()
+    }
+
+    fn next_frame(rx: &mut mpsc::Receiver<Outbound>) -> Option<Frame> {
+        match rx.try_recv() {
+            Ok(Outbound::Frame(frame)) => Some(frame),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn ack_idle_timeout_rounds_up_to_whole_seconds() {
+        // Sub-second library config must not advertise 0 (the
+        // client refuses idle_timeout_secs=0 as a protocol error).
+        assert_eq!(udp_idle_timeout_secs_ceil(Duration::from_millis(1)), 1);
+        assert_eq!(udp_idle_timeout_secs_ceil(Duration::from_millis(300)), 1);
+        assert_eq!(udp_idle_timeout_secs_ceil(Duration::from_millis(1000)), 1);
+        assert_eq!(udp_idle_timeout_secs_ceil(Duration::from_millis(1500)), 2);
+        assert_eq!(udp_idle_timeout_secs_ceil(Duration::from_secs(30)), 30);
+        assert_eq!(udp_idle_timeout_secs_ceil(Duration::from_secs(300)), 300);
+    }
+
+    #[tokio::test]
+    async fn public_datagram_becomes_frame_and_reply_is_queued() {
+        let (session, mut rx) = make_session(limits(), Duration::from_secs(30));
+        // Before registration nothing is forwarded either way.
+        handle_public_datagram(&session, source(50000), b"ping".to_vec());
+        assert!(next_frame(&mut rx).is_none());
+        assert!(matches!(
+            session.forward_client_datagram(1, b"pong".to_vec()),
+            UdpReplyOutcome::NotRegistered
+        ));
+
+        let port = session.register_udp().expect("bind udp");
+        assert!(port > 0);
+        assert_eq!(session.register_udp().unwrap(), port, "idempotent");
+
+        handle_public_datagram(&session, source(50000), b"ping".to_vec());
+        let frame = next_frame(&mut rx).expect("datagram frame");
+        assert_eq!(frame.opcode, Opcode::UdpDatagram);
+        assert_eq!(frame.payload, b"ping");
+        assert_eq!(frame.stream_id % 2, 1);
+        let id = frame.stream_id;
+        assert_eq!(session.udp_mapping_count(), 1);
+        assert_eq!(session.quota.snapshot().active_streams, 1);
+        assert_eq!(session.quota.snapshot().month_bytes_out, 4);
+
+        // Reply resolves back to exactly the mapping's source.
+        assert!(matches!(
+            session.forward_client_datagram(id, b"pong".to_vec()),
+            UdpReplyOutcome::Queued
+        ));
+        assert_eq!(session.quota.snapshot().month_bytes_in, 4);
+        // Unknown mapping id: dropped, never sent anywhere.
+        assert!(matches!(
+            session.forward_client_datagram(999, b"x".to_vec()),
+            UdpReplyOutcome::Dropped
+        ));
+        session.request_close();
+    }
+
+    #[tokio::test]
+    async fn mapping_expiry_releases_slot_and_drops_late_reply() {
+        let (session, mut rx) = make_session(limits(), Duration::from_millis(120));
+        session.register_udp().unwrap();
+        handle_public_datagram(&session, source(50001), b"hi".to_vec());
+        let id = next_frame(&mut rx).expect("datagram frame").stream_id;
+        // Relay sweep expires the mapping and notifies with Close.
+        let mut close_id = None;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Some(frame) = next_frame(&mut rx) {
+                if frame.opcode == Opcode::Close {
+                    close_id = Some(frame.stream_id);
+                    break;
+                }
+            }
+        }
+        assert_eq!(close_id, Some(id));
+        assert_eq!(session.udp_mapping_count(), 0);
+        assert_eq!(session.quota.snapshot().active_streams, 0);
+        assert!(matches!(
+            session.forward_client_datagram(id, b"late".to_vec()),
+            UdpReplyOutcome::Dropped
+        ));
+        // Same source returning gets a fresh, never-reused id.
+        handle_public_datagram(&session, source(50001), b"again".to_vec());
+        let frame = next_frame(&mut rx).expect("new datagram frame");
+        assert_ne!(frame.stream_id, id);
+        session.request_close();
+    }
+
+    #[tokio::test]
+    async fn stream_slot_and_monthly_quota_bind_mappings() {
+        // One stream slot: the second source is dropped.
+        let mut one = limits();
+        one.max_streams = 1;
+        let (session, mut rx) = make_session(one, Duration::from_secs(30));
+        session.register_udp().unwrap();
+        handle_public_datagram(&session, source(50002), b"a".to_vec());
+        assert!(next_frame(&mut rx).is_some());
+        handle_public_datagram(&session, source(50003), b"b".to_vec());
+        assert!(next_frame(&mut rx).is_none());
+        session.request_close();
+
+        // Monthly meter: 6 out + 6 in crosses a 10-byte cap.
+        let mut capped = limits();
+        capped.monthly_bytes = Some(10);
+        let (session, mut rx) = make_session(capped, Duration::from_secs(30));
+        session.register_udp().unwrap();
+        handle_public_datagram(&session, source(50004), b"123456".to_vec());
+        let id = next_frame(&mut rx).expect("datagram frame").stream_id;
+        assert!(matches!(
+            session.forward_client_datagram(id, b"123456".to_vec()),
+            UdpReplyOutcome::QuotaExceeded
+        ));
+        assert_eq!(session.quota.snapshot().month_bytes_total, 12);
+        session.request_close();
+    }
+
+    #[tokio::test]
+    async fn bandwidth_bucket_and_reply_budget_drop_datagrams() {
+        let mut capped = limits();
+        capped.bandwidth_bps = Some(8_000); // burst clamps to 4 KiB
+        let (session, mut rx) = make_session(capped, Duration::from_secs(30));
+        session.register_udp().unwrap();
+        handle_public_datagram(&session, source(50005), vec![7u8; 5_000]);
+        assert!(next_frame(&mut rx).is_none(), "over-burst datagram dropped");
+        handle_public_datagram(&session, source(50005), b"small".to_vec());
+        let frame = next_frame(&mut rx).expect("small datagram passes");
+        assert_eq!(frame.payload, b"small");
+        session.request_close();
+
+        // Reply budget: 10 in -> at most 4136 out over the mapping.
+        let (session, mut rx) = make_session(limits(), Duration::from_secs(30));
+        session.register_udp().unwrap();
+        handle_public_datagram(&session, source(50006), b"0123456789".to_vec());
+        let id = next_frame(&mut rx).expect("datagram frame").stream_id;
+        assert!(matches!(
+            session.forward_client_datagram(id, vec![9u8; 5_000]),
+            UdpReplyOutcome::Dropped
+        ));
+        assert!(matches!(
+            session.forward_client_datagram(id, vec![9u8; 4_000]),
+            UdpReplyOutcome::Queued
+        ));
+        session.request_close();
     }
 }

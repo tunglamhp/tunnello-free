@@ -7,8 +7,10 @@ use tunnello_proto::{
     is_reserved_slug, is_valid_slug, parse_token, validate_slug, validate_token_format,
     verify_token_hash, ErrorPayload, Frame, Hello, HelloAck, Limits, Opcode, Open, OpenAck,
     PeerRole, PingPong, ProtoError, RecvWindow, SendWindow, SessionWindow, StreamIdAllocator,
-    TunnelKind, TunnelRequest, WindowUpdate, HEADER_LEN, INITIAL_WINDOW, MAX_FRAME_PAYLOAD,
-    MAX_SESSION_WINDOW, MAX_STREAMS, MAX_WINDOW, PROTOCOL_VERSION, RESERVED_SLUGS, SLUG_LEN,
+    TunnelKind, TunnelRequest, UdpRegister, UdpRegisterAck, WindowUpdate, HEADER_LEN,
+    INITIAL_WINDOW, MAX_FRAME_PAYLOAD, MAX_SESSION_WINDOW, MAX_STREAMS, MAX_UDP_DATAGRAM,
+    MAX_UDP_SESSIONS, MAX_WINDOW, PROTOCOL_VERSION, RESERVED_SLUGS, SLUG_LEN,
+    UDP_IDLE_TIMEOUT_SECS,
 };
 
 fn hello() -> Hello {
@@ -614,7 +616,7 @@ fn invalid_control_json_is_typed_error() {
         frame.parse_json::<Open>(),
         Err(ProtoError::InvalidControlJson(_))
     ));
-    let frame = Frame::new(Opcode::Open, 1, br#"{"kind":"udp"}"#.to_vec()).unwrap();
+    let frame = Frame::new(Opcode::Open, 1, br#"{"kind":"sctp"}"#.to_vec()).unwrap();
     assert!(frame.parse_json::<Open>().is_err());
 }
 
@@ -682,4 +684,107 @@ fn randomized_garbage_never_panics() {
         let _ = Frame::decode(&bytes);
         let _ = Frame::decode_exact(&bytes);
     }
+}
+
+#[test]
+fn udp_datagram_cap_boundary_and_empty() {
+    // Exactly at the cap (65,507 = largest IPv4 UDP payload, <= 64
+    // KiB) round-trips; empty datagrams are legal UDP.
+    for len in [0usize, 1, MAX_UDP_DATAGRAM] {
+        let frame = Frame::udp_datagram(1, vec![0xab; len]).unwrap();
+        let decoded = Frame::decode_exact(&frame.encode().unwrap()).unwrap();
+        assert_eq!(decoded, frame);
+    }
+    // One byte over: refused at encode and at decode.
+    let over = vec![0u8; MAX_UDP_DATAGRAM + 1];
+    assert_eq!(
+        Frame::udp_datagram(1, over.clone()),
+        Err(ProtoError::DatagramTooLarge {
+            len: MAX_UDP_DATAGRAM + 1
+        })
+    );
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"TN");
+    raw.push(PROTOCOL_VERSION as u8);
+    raw.push(Opcode::UdpDatagram as u8);
+    raw.extend_from_slice(&0u16.to_be_bytes());
+    raw.extend_from_slice(&1u32.to_be_bytes());
+    raw.extend_from_slice(&(over.len() as u32).to_be_bytes());
+    raw.extend_from_slice(&over);
+    assert_eq!(
+        Frame::decode_exact(&raw),
+        Err(ProtoError::DatagramTooLarge {
+            len: MAX_UDP_DATAGRAM + 1
+        })
+    );
+    // Datagram frames are per-mapping: stream_id 0 is an error.
+    assert!(matches!(
+        Frame::udp_datagram(0, vec![1]),
+        Err(ProtoError::ZeroStreamId { .. })
+    ));
+    assert_eq!(MAX_UDP_DATAGRAM, 65_507);
+    assert_eq!(MAX_UDP_SESSIONS, 256);
+    assert_eq!(UDP_IDLE_TIMEOUT_SECS, 30);
+}
+
+#[test]
+fn udp_register_schema_has_no_destination() {
+    // Registration carries no destination field; one is a parse
+    // error (anti-SSRF invariant, same as Open).
+    let frame = Frame::json(Opcode::UdpRegister, 0, &UdpRegister {}).unwrap();
+    assert_eq!(frame.payload, b"{}");
+    assert_eq!(frame.parse_json::<UdpRegister>().unwrap(), UdpRegister {});
+    for hostile in [
+        r#"{"host":"192.168.1.1"}"#,
+        r#"{"port":53}"#,
+        r#"{"target":"127.0.0.1:53"}"#,
+    ] {
+        let frame = Frame::new(Opcode::UdpRegister, 0, hostile.as_bytes().to_vec()).unwrap();
+        assert!(
+            frame.parse_json::<UdpRegister>().is_err(),
+            "destination field accepted: {hostile}"
+        );
+    }
+    // Register/ack are session-level; datagram is not.
+    assert!(Opcode::UdpRegister.is_session_level());
+    assert!(Opcode::UdpRegisterAck.is_session_level());
+    assert!(!Opcode::UdpDatagram.is_session_level());
+    assert_eq!(Opcode::from_u8(12).unwrap(), Opcode::UdpRegister);
+    assert_eq!(Opcode::from_u8(13).unwrap(), Opcode::UdpRegisterAck);
+    assert_eq!(Opcode::from_u8(14).unwrap(), Opcode::UdpDatagram);
+    // Ack round-trips with and without a port.
+    for ack in [
+        UdpRegisterAck {
+            ok: true,
+            udp_port: Some(41023),
+            idle_timeout_secs: 30,
+            max_datagram: MAX_UDP_DATAGRAM as u32,
+            max_sessions: MAX_UDP_SESSIONS,
+            error: None,
+        },
+        UdpRegisterAck {
+            ok: false,
+            udp_port: None,
+            idle_timeout_secs: 30,
+            max_datagram: MAX_UDP_DATAGRAM as u32,
+            max_sessions: MAX_UDP_SESSIONS,
+            error: Some("could not allocate a UDP port".into()),
+        },
+    ] {
+        let frame = Frame::json(Opcode::UdpRegisterAck, 0, &ack).unwrap();
+        assert_eq!(frame.parse_json::<UdpRegisterAck>().unwrap(), ack);
+    }
+    // TunnelKind::Udp serialises as "udp" in Hello tunnels.
+    let hello = Hello {
+        tunnels: vec![TunnelRequest {
+            kind: TunnelKind::Udp,
+            name: None,
+        }],
+        ..hello()
+    };
+    let frame = Frame::json(Opcode::Hello, 0, &hello).unwrap();
+    assert!(String::from_utf8(frame.payload.clone())
+        .unwrap()
+        .contains(r#""kind":"udp""#));
+    assert_eq!(frame.parse_json::<Hello>().unwrap(), hello);
 }
