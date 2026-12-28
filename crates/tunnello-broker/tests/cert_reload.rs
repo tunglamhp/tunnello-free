@@ -957,3 +957,92 @@ async fn per_slot_reload_independence_and_cross_tenant_rejection() {
 
     broker.shutdown().await;
 }
+
+/// Lab.15 lane A: cert/key PEM reads are size-capped fail-closed
+/// (cert 256 KiB, key 64 KiB). An oversized candidate — even one
+/// whose PEM prefix is a perfectly valid renewal — is rejected
+/// from the bounded read alone, the previous certificate keeps
+/// serving (generation does not move), and the recorded error is
+/// the fixed size-limit category with no path or file content.
+/// A valid pair padded well under the caps still swaps in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_cert_and_key_rejected_previous_keeps_serving() {
+    // Caps pinned here on purpose: changing them is a deliberate
+    // operator-visible decision, not a silent drift.
+    const CERT_CAP: usize = 256 * 1024;
+    const KEY_CAP: usize = 64 * 1024;
+    let marker = "OVERSIZE-PADDING-MARKER";
+    fn pad_to(pem: &str, marker: &str, target: usize) -> String {
+        let mut out = pem.to_string();
+        while out.len() < target {
+            out.push_str(&format!("# {marker} padding\n"));
+        }
+        out
+    }
+
+    let ca = TestCa::new("oversize");
+    let now = now_unix_secs();
+    let names = [BASE, "*.tunnels.test"];
+    let v1 = ca.leaf(&names, now - 86_400, now + 90 * 86_400);
+    let v2 = ca.leaf(&names, now - 86_400, now + 80 * 86_400);
+    let (broker, addr, tls) = start_https(&ca, &v1).await;
+    let (leaf, _) = visit(&ca, addr).await;
+    assert_eq!(leaf, v1.der, "initial certificate serves");
+
+    let status = |broker: &BrokerHandle| {
+        broker
+            .cert_status()
+            .into_iter()
+            .find(|s| s.label == "https-default")
+            .expect("https-default slot")
+    };
+
+    // 1) Valid v2 cert padded past the cert cap + matching v2 key:
+    // rejected on size alone, v1 keeps serving, no swap.
+    replace_file(&tls.cert_pem, &pad_to(&v2.cert_pem, marker, CERT_CAP + 1));
+    replace_file(&tls.key_pem, &v2.key_pem);
+    wait_reloads(&broker, 0, 1).await;
+    let (leaf, _) = visit(&ca, addr).await;
+    assert_eq!(leaf, v1.der, "oversized cert keeps previous certificate");
+    let st = status(&broker);
+    assert_eq!(st.generation, 1, "no swap on oversized cert: {st:?}");
+    let err = st.last_reload_error.clone().expect("rejection recorded");
+    assert!(err.contains("cert file exceeds size limit"), "{err}");
+    assert!(!err.contains(marker), "file content leaked: {err}");
+    assert!(
+        !err.contains(&*ca.dir.to_string_lossy()),
+        "path leaked: {err}"
+    );
+    assert!(!err.contains(".pem"), "path leaked: {err}");
+
+    // 2) Plain v2 cert + valid v2 key padded past the (tighter)
+    // key cap: rejected on size alone, v1 still serving.
+    replace_file(&tls.cert_pem, &v2.cert_pem);
+    replace_file(&tls.key_pem, &pad_to(&v2.key_pem, marker, KEY_CAP + 1));
+    wait_reloads(&broker, 0, 2).await;
+    let (leaf, _) = visit(&ca, addr).await;
+    assert_eq!(leaf, v1.der, "oversized key keeps previous certificate");
+    let st = status(&broker);
+    assert_eq!(st.generation, 1, "no swap on oversized key: {st:?}");
+    let err = st.last_reload_error.clone().expect("rejection recorded");
+    assert!(err.contains("key file exceeds size limit"), "{err}");
+    assert!(!err.contains(marker), "file content leaked: {err}");
+    assert!(!err.contains(".pem"), "path leaked: {err}");
+
+    // 3) The same v2 pair padded well under both caps (cert
+    // ~100 KiB, key ~10 KiB — far above a real fullchain/key)
+    // loads and swaps normally, clearing the error.
+    replace_file(&tls.cert_pem, &pad_to(&v2.cert_pem, marker, 100 * 1024));
+    replace_file(&tls.key_pem, &pad_to(&v2.key_pem, marker, 10 * 1024));
+    wait_reloads(&broker, 1, 2).await;
+    let (leaf, _) = visit(&ca, addr).await;
+    assert_eq!(leaf, v2.der, "valid pair under the caps swaps in");
+    let st = status(&broker);
+    assert_eq!(st.generation, 2, "exactly one swap: {st:?}");
+    assert_eq!(st.last_reload_error, None);
+    let snapshot = broker.metrics_snapshot();
+    assert_eq!(snapshot.cert_reloads_ok, 1);
+    assert_eq!(snapshot.cert_reloads_failed, 2);
+
+    broker.shutdown().await;
+}
