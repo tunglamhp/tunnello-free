@@ -84,7 +84,19 @@ Born from concrete lab.7 errors, not generic lint:
     must agree on v0.1.0-lab.N and the user-facing install /
     getting-started docs must not still point at an older lab
     release (the lab.10 links that survived to lab.12), nor call
-    an older lab package the still-unsigned current one.
+    an older lab package the still-unsigned current one. Lab.15
+    lane C widens that check after the lab.14 integrator had to
+    hand-fix 16 stale lab.13 references the README bump left
+    behind: the current lab is derived from the README vi/en
+    status version (never hardcoded), and every README/docs
+    Markdown file is scanned for a full 0.1.0-lab.M reference, a
+    still-unsigned claim, or an explicit current/latest claim
+    naming a different lab. Chronology files whose old versions
+    are the record itself (claim register, changelog) are
+    allowlisted with a stated reason, a line explicitly labelled
+    historical/old stays exempt, and bare feature-history
+    narration ("since lab.M", "lab.M added ...") is not a
+    current-state claim and stays readable.
   * the commercial guard (scripts/check-public-snapshot.sh) runs
     with its self-test, and binary size budgets (broker/acme 6 MiB,
     client 3 MiB — same numbers as scripts/ci-arm64.sh) are checked
@@ -358,6 +370,27 @@ HISTORICAL = re.compile(
 FORBIDDEN_SCAN_EXCLUDE = {"docs/deterministic-checks.md",
                           "scripts/check-deterministic.py"}
 
+# Lab.15 lane C: chronology files exempt from the stale-lab scan.
+# Each entry states why old lab references there are the record
+# itself, not a current-state claim. Anything not listed here is
+# scanned; adding a file needs the same kind of reason.
+STALE_LAB_ALLOWLIST = {
+    "docs/claim-register.md":
+        "claim chronology: each row records the lab it describes",
+    "CHANGELOG.md":
+        "changelog: each entry records the release it shipped in",
+    "docs/changelog.md":
+        "changelog: each entry records the release it shipped in",
+}
+# A single line explicitly labelled historical/old may quote an
+# old lab version (the lab.13 exemption, widened with the
+# Vietnamese/English spellings the docs actually use). Tight on
+# purpose: a bare "trước"/"before" does not exempt a line.
+STALE_LAB_HISTORICAL_LINE = re.compile(
+    r"historical|lịch sử|số cũ|lúc đó|trước đây|bản cũ|"
+    r"phiên bản cũ|previous|old lab|old version|earlier release",
+    re.IGNORECASE)
+
 
 class Checker:
     def __init__(self, root):
@@ -467,14 +500,28 @@ class Checker:
 
     # ------------------------------------------- current lab version
     def check_current_lab_version(self):
-        """README vi/en must agree on the current lab release, and
-        user-facing install/getting-started docs must not still
-        point at an older one (lab.13: install/getting-started
-        kept lab.10 download links through lab.11 and lab.12 --
-        no check compared the version across files). A reference
-        explicitly labelled historical/old is exempt. Also catches
-        calling an older lab package the still-unsigned current
-        one. Fixtures without a version state nothing to drift."""
+        """No README/docs file may present a lab other than the
+        current one as the current release (lab.13 + lab.15).
+
+        Source of truth: the first v0.1.0-lab.N in README vi/en
+        (the status line); the two must agree and no lab number is
+        hardcoded here, so a version bump only edits the READMEs
+        and this check then flags every reference left behind.
+        Lab.13 scanned README/install/getting-started for full
+        0.1.0-lab.M references and still-unsigned claims; the
+        lab.14 integrator still hand-fixed 16 stale lab.13
+        references after the README bump, so lab.15 scans every
+        README/docs Markdown file and also catches explicit
+        current/latest claims naming another lab, in either
+        language. A reference ahead of the README (docs bumped
+        first) fails the same way. Exempt, by design: chronology
+        files in STALE_LAB_ALLOWLIST (claim register, changelog --
+        old versions there are the record itself), a line
+        explicitly labelled historical/old, and bare
+        feature-history narration ("từ lab.M", "lab.M thêm ...",
+        "như bản lab.M"), which names when a feature arrived, not
+        what the current release is. Fixtures without a version
+        state nothing to drift."""
         versions = {}
         for rel in ("README.md", "README.en.md"):
             path = self.root / rel
@@ -489,17 +536,22 @@ class Checker:
             self.fail(f"current lab version drift vi/en: {versions}")
             return
         current = next(iter(versions.values()))
-        stale = 0
-        for rel in ("README.md", "README.en.md",
-                    "docs/getting-started.md",
-                    "docs/getting-started.en.md", "docs/install.md"):
-            path = self.root / rel
+        files = [self.root / "README.md", self.root / "README.en.md",
+                 self.root / "CHANGELOG.md"]
+        docs = self.root / "docs"
+        if docs.is_dir():
+            files += sorted(docs.rglob("*.md"))
+        stale = scanned = allowlisted = 0
+        for path in files:
             if not path.is_file():
                 continue
+            rel = str(path.relative_to(self.root))
+            if rel in STALE_LAB_ALLOWLIST:
+                allowlisted += 1
+                continue
+            scanned += 1
             for line in path.read_text().splitlines():
-                if re.search(r"historical|số cũ|lúc đó|trước đây|"
-                             r"bản cũ|previous|old lab", line,
-                             re.IGNORECASE):
+                if STALE_LAB_HISTORICAL_LINE.search(line):
                     continue
                 for m in re.finditer(r"v?0\.1\.0-lab\.(\d+)", line):
                     if int(m.group(1)) != current:
@@ -509,7 +561,7 @@ class Checker:
                             f"0.1.0-lab.{m.group(1)} (current is "
                             f"lab.{current}): {line.strip()[:120]!r}")
                 for m in re.finditer(
-                        r"(?:gói|bản|package|build) lab\.(\d+)"
+                        r"(?:gói|bản|package|build|release) lab\.(\d+)"
                         r"[^.;]{0,60}(?:vẫn chưa ký|still unsigned|"
                         r"chưa ký số|unsigned)|"
                         r"lab\.(\d+) package[^.;]{0,40}still unsigned",
@@ -521,9 +573,35 @@ class Checker:
                             f"{rel}: still-unsigned claim names old "
                             f"lab.{num} package (current is "
                             f"lab.{current}): {line.strip()[:120]!r}")
+                # Explicit current/latest claim naming a lab. The
+                # marker must modify the lab reference itself:
+                # "trạng thái hiện tại (nạp nóng lab.M)" describes
+                # current behaviour of an older feature and must
+                # not fail, so a loose hiện-tại window is not used.
+                for pat in (
+                        r"(?:bản|phiên bản|gói) (?:hiện tại|mới nhất) "
+                        r"(?:là )?lab\.(\d+)",
+                        r"hiện tại là (?:bản |phiên bản |gói )?"
+                        r"lab\.(\d+)",
+                        r"lab\.(\d+) hiện tại\b",
+                        r"lab\.(\d+) là (?:bản|phiên bản|gói) "
+                        r"(?:hiện tại|mới nhất)\b",
+                        r"(?:current|latest) (?:lab |release |build |"
+                        r"version )?(?:is )?lab\.(\d+)",
+                        r"lab\.(\d+) (?:is )?(?:the )?"
+                        r"(?:current|latest)\b"):
+                    for m in re.finditer(pat, line, re.IGNORECASE):
+                        if int(m.group(1)) != current:
+                            stale += 1
+                            self.fail(
+                                f"{rel}: stale current-lab claim "
+                                f"names lab.{m.group(1)} (current "
+                                f"is lab.{current}): "
+                                f"{line.strip()[:120]!r}")
         if not stale:
             self.ok(f"current lab version consistent: lab.{current} "
-                    f"in README/install/getting-started")
+                    f"across {scanned} README/docs files "
+                    f"({allowlisted} allowlisted chronology/changelog)")
 
     # ------------------------------------------------ forbidden claims
     @staticmethod
@@ -1617,6 +1695,87 @@ def self_test():
                  docs={"install.md":
                        "curl https://example.invalid/releases/"
                        "download/v0.1.0-lab.12/install.sh\n"}))
+    # Lab.15 lane C: the lab.14 integrator hand-fixed 16 stale
+    # lab.13 references after the README bump. The scan now covers
+    # every README/docs file (not just install/getting-started),
+    # explicit current/latest claims, and references ahead of the
+    # README; chronology allowlist + historical labels + bare
+    # feature-history narration must keep passing. Current lab is
+    # derived from the fixture READMEs (lab.12), never hardcoded.
+    run_case("stale lab version in faq docs caught (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md":
+                       "Tải bản `v0.1.0-lab.10` ở trang release.\n"}),
+             "stale lab version")
+    run_case("stale still-unsigned in acme docs caught (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"acme.md": "Gói lab.10 vẫn chưa ký.\n"}),
+             "still-unsigned claim names old")
+    run_case("stale current-lab claim vi caught (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md": "Bản hiện tại là lab.10.\n"}),
+             "stale current-lab claim")
+    run_case("stale current-lab claim en caught (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.en.md":
+                       "The current release is lab.10.\n"}),
+             "stale current-lab claim")
+    run_case("lab version ahead of README caught (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"install.md":
+                       "Bản `v0.1.0-lab.13` đã có.\n"}),
+             "stale lab version")
+    run_case("claim-register chronology passes (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"claim-register.md":
+                       "| Lab.10 tích hợp, prerelease "
+                       "`v0.1.0-lab.10`, gói lab.10 vẫn chưa ký, "
+                       "bản hiện tại là lab.10 lúc đó |\n"}))
+    run_case("changelog chronology passes (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"changelog.md":
+                       "## v0.1.0-lab.10\nGói lab.10 vẫn chưa "
+                       "ký.\n"}))
+    run_case("historical labelled stale line passes (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md":
+                       "Bản cũ `v0.1.0-lab.10` (historical): gói "
+                       "lab.10 vẫn chưa ký lúc đó.\n"}))
+    run_case("feature-history narration passes (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"acme.md":
+                       "Từ lab.10 broker nạp nóng cert; lab.11 "
+                       "thêm SIGHUP, như bản lab.11. Trạng thái "
+                       "hiện tại (nạp nóng lab.10) giữ cert cũ "
+                       "khi ứng viên hỏng.\n"}))
+    run_case("current lab across all docs passes (lab.15)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md":
+                       "Bản hiện tại là lab.12 (`v0.1.0-lab.12`); "
+                       "gói lab.12 vẫn chưa ký.\n",
+                       "faq.en.md":
+                       "The current release is lab.12; the lab.12 "
+                       "package itself is still unsigned.\n"}))
     run_case("stale OSV claim caught (lab.9)",
              lambda r: _fixture(
                  r, GOOD_VI.replace("OSV 1 package", "OSV 177 package"),
