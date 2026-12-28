@@ -201,6 +201,7 @@ for f in packaging/systemd/tunnello-broker.service \
          docs/quic-benchmark.md docs/abuse.md docs/arm64.md \
          docs/resource-budget.md docs/portal.md \
          docs/getting-started.md docs/getting-started.en.md docs/faq.md docs/faq.en.md docs/security-plain.md docs/security-plain.en.md \
+         docs/udp.md docs/udp.en.md \
          scripts/check-public-snapshot.sh README.md LICENSE; do
   [ -f "$f" ] || die "missing packaging input: $f"
 done
@@ -249,6 +250,8 @@ install -m 0644 docs/faq.md "$STAGE/docs/"
 install -m 0644 docs/faq.en.md "$STAGE/docs/"
 install -m 0644 docs/security-plain.md "$STAGE/docs/"
 install -m 0644 docs/security-plain.en.md "$STAGE/docs/"
+install -m 0644 docs/udp.md "$STAGE/docs/"
+install -m 0644 docs/udp.en.md "$STAGE/docs/"
 install -m 0644 README.md "$STAGE/"
 install -m 0644 LICENSE "$STAGE/"
 

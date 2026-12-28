@@ -127,6 +127,30 @@ impl TokenBucket {
         let _ = self.reserve(bytes);
     }
 
+    /// Try to charge `bytes` without going into debt (lab.18 UDP):
+    /// datagrams are dropped, never delayed, so a charge that the
+    /// bucket cannot cover right now is refused and **not** charged.
+    /// Returns true when charged. A datagram larger than the whole
+    /// burst can therefore never pass a capped bucket; that is
+    /// fail-closed by design (the operator cap is below one
+    /// datagram) and is documented in docs/protocol.md.
+    pub(crate) fn try_charge_no_debt(&self, bytes: u64) -> bool {
+        self.try_charge_no_debt_at(Instant::now(), bytes)
+    }
+
+    pub(crate) fn try_charge_no_debt_at(&self, now: Instant, bytes: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        self.refill(&mut state, now);
+        let cost_milli = bytes as i128 * 1000;
+        if state.tokens_milli < cost_milli {
+            return false;
+        }
+        state.tokens_milli -= cost_milli;
+        drop(state);
+        self.charged_bytes.fetch_add(bytes, Ordering::Relaxed);
+        true
+    }
+
     /// How long until the bucket is back to >= 0 tokens (debt repaid).
     /// Used before granting more inbound credit.
     pub(crate) fn debt_wait_at(&self, now: Instant) -> Duration {
@@ -186,6 +210,25 @@ mod tests {
         assert_eq!(bucket.reserve_at(later, 4096), Duration::ZERO);
         assert!(bucket.reserve_at(later, 1) > Duration::ZERO);
         assert_eq!(bucket.charged_bytes(), 4096 + 10_000 + 4096 + 1);
+    }
+
+    #[test]
+    fn try_charge_no_debt_drops_instead_of_borrowing() {
+        // 80 kbit/s = 10_000 B/s, burst clamped to 4 KiB.
+        let bucket = TokenBucket::from_bps(80_000);
+        let t0 = Instant::now();
+        // A datagram larger than the whole burst never passes and
+        // is not charged.
+        assert!(!bucket.try_charge_no_debt_at(t0, 4097));
+        assert_eq!(bucket.charged_bytes(), 0);
+        // Exactly the burst passes; the next byte drops.
+        assert!(bucket.try_charge_no_debt_at(t0, 4096));
+        assert!(!bucket.try_charge_no_debt_at(t0, 1));
+        assert_eq!(bucket.charged_bytes(), 4096);
+        // Refill restores allowance without any debt to repay.
+        let later = t0 + Duration::from_millis(500);
+        assert!(bucket.try_charge_no_debt_at(later, 4096));
+        assert_eq!(bucket.debt_wait_at(later), Duration::ZERO);
     }
 
     #[test]

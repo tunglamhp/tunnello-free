@@ -17,7 +17,8 @@ use tunnello_client::{
 };
 use tunnello_echo::{start_echo, EchoConfig, EchoHandle};
 use tunnello_proto::{
-    Frame, Hello, HelloAck, Limits, Opcode, Open, OpenAck, PingPong, TunnelKind, WindowUpdate,
+    Frame, Hello, HelloAck, Limits, Opcode, Open, OpenAck, PingPong, TunnelKind, UdpRegisterAck,
+    WindowUpdate, MAX_UDP_DATAGRAM, MAX_UDP_SESSIONS,
 };
 
 type MockWs = WebSocketStream<TcpStream>;
@@ -406,4 +407,134 @@ async fn silent_broker_triggers_reconnect() {
         .unwrap();
     assert!(result.is_ok(), "{result:?}");
     echo.shutdown();
+}
+
+fn udp_client_config(port: u16, target: std::net::SocketAddr) -> ClientConfig {
+    let mut config = ClientConfig::new(
+        format!("ws://127.0.0.1:{port}"),
+        tunnello_proto::generate_token(),
+    );
+    config.udp_target = Some(target);
+    config.ping_interval = Duration::from_secs(5);
+    config.silence_timeout = Duration::from_secs(15);
+    config
+}
+
+fn udp_ack(ok: bool) -> Frame {
+    Frame::json(
+        Opcode::UdpRegisterAck,
+        0,
+        &UdpRegisterAck {
+            ok,
+            udp_port: ok.then_some(41023),
+            idle_timeout_secs: 30,
+            max_datagram: MAX_UDP_DATAGRAM as u32,
+            max_sessions: MAX_UDP_SESSIONS,
+            error: (!ok).then(|| "token has no udp scope".to_string()),
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn udp_register_refusal_is_fatal() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_shutdown, _events, client) =
+        spawn_client(udp_client_config(port, "127.0.0.1:51820".parse().unwrap()));
+    let mut ws = mock_handshake(&listener).await;
+    // Client registers right after HelloAck, with no destination
+    // anywhere in the frame.
+    let register = recv_frame(&mut ws).await;
+    assert_eq!(register.opcode, Opcode::UdpRegister);
+    assert_eq!(register.stream_id, 0);
+    assert_eq!(register.payload, b"{}");
+    send_frame(&mut ws, udp_ack(false)).await;
+    let err = tokio::time::timeout(Duration::from_secs(10), client)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.is_fatal(), "{err}");
+    assert!(err.to_string().contains("udp scope"), "{err}");
+}
+
+#[tokio::test]
+async fn udp_datagram_without_registration_is_dropped() {
+    // http/tcp-only client: a stray UdpDatagram is an anomaly,
+    // the session stays up and nothing is forwarded anywhere.
+    let echo = start_echo_origin().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown, mut events, client) = spawn_client(client_config(port, &echo));
+    let mut ws = mock_handshake(&listener).await;
+    wait_connected(&mut events).await;
+    send_frame(&mut ws, Frame::udp_datagram(1, b"stray".to_vec()).unwrap()).await;
+    send_frame(&mut ws, udp_ack(true)).await;
+    // Session still answers Ping after the anomalies.
+    send_frame(
+        &mut ws,
+        Frame::json(Opcode::Ping, 0, &PingPong { nonce: 7, ts_ms: 1 }).unwrap(),
+    )
+    .await;
+    let (pong, _) = recv_until(&mut ws, Opcode::Pong, 0).await;
+    let pong: PingPong = pong.parse_json().unwrap();
+    assert_eq!(pong.nonce, 7);
+    shutdown.cancel();
+    let _ = client.await;
+}
+
+#[tokio::test]
+async fn udp_datagram_echo_close_and_new_mapping() {
+    // Some sandboxes forbid UDP sendto entirely (EPERM); the
+    // registry/ack logic is unit-tested there and this socket
+    // round-trip runs wherever UDP loopback works (CI/real host).
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    if probe.send_to(b"x", probe.local_addr().unwrap()).is_err() {
+        eprintln!("SKIP udp_datagram_echo_close_and_new_mapping: UDP sendto not permitted here");
+        return;
+    }
+    drop(probe);
+
+    // Fixed local UDP echo service.
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; MAX_UDP_DATAGRAM + 1];
+        while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+            let _ = echo.send_to(&buf[..n], from).await;
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown, mut events, client) = spawn_client(udp_client_config(port, echo_addr));
+    let mut ws = mock_handshake(&listener).await;
+    let register = recv_frame(&mut ws).await;
+    assert_eq!(register.opcode, Opcode::UdpRegister);
+    send_frame(&mut ws, udp_ack(true)).await;
+    // Connected only after the ack, carrying the public UDP port.
+    let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match event {
+        ClientEvent::Connected(info) => assert_eq!(info.udp_port, Some(41023)),
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    // Round-trip, including an empty datagram.
+    for payload in [b"hello-udp".to_vec(), Vec::new()] {
+        send_frame(&mut ws, Frame::udp_datagram(1, payload.clone()).unwrap()).await;
+        let (frame, _) = recv_until(&mut ws, Opcode::UdpDatagram, 1).await;
+        assert_eq!(frame.payload, payload);
+    }
+    // Broker Close drops the mapping; a new source gets a new ID
+    // and a fresh socket to the same fixed target.
+    send_frame(&mut ws, Frame::new(Opcode::Close, 1, Vec::new()).unwrap()).await;
+    send_frame(&mut ws, Frame::udp_datagram(3, b"second".to_vec()).unwrap()).await;
+    let (frame, _) = recv_until(&mut ws, Opcode::UdpDatagram, 3).await;
+    assert_eq!(frame.payload, b"second");
+    shutdown.cancel();
+    let _ = client.await;
 }

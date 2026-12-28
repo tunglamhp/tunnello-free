@@ -13,7 +13,7 @@
 
 use serde::{de::DeserializeOwned, Serialize};
 
-use crate::{ProtoError, HEADER_LEN, MAGIC, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION};
+use crate::{ProtoError, HEADER_LEN, MAGIC, MAX_FRAME_PAYLOAD, MAX_UDP_DATAGRAM, PROTOCOL_VERSION};
 
 /// Frame opcodes. Values are part of the wire format; never renumber.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,6 +47,21 @@ pub enum Opcode {
     /// Either direction, session-level, JSON [`crate::ErrorPayload`]. The
     /// sender closes the session after sending this.
     Error = 11,
+    /// Client -> broker, session-level, JSON [`crate::UdpRegister`].
+    /// Declares the client has a fixed local UDP target configured.
+    /// Carries no destination. The broker binds no public UDP socket
+    /// and forwards no datagram before this registration succeeds
+    /// (anti-amplification invariant, docs/protocol.md).
+    UdpRegister = 12,
+    /// Broker -> client, session-level, JSON [`crate::UdpRegisterAck`]:
+    /// the public UDP port now bound for this session, or a refusal.
+    UdpRegisterAck = 13,
+    /// Either direction, per-mapping, one raw UDP datagram
+    /// (0..=[`crate::MAX_UDP_DATAGRAM`] bytes; empty datagrams are
+    /// legal UDP and are carried as-is). `stream_id` is the broker's
+    /// source-mapping ID; the payload carries no address in either
+    /// direction.
+    UdpDatagram = 14,
 }
 
 impl Opcode {
@@ -63,6 +78,9 @@ impl Opcode {
             9 => Self::Ping,
             10 => Self::Pong,
             11 => Self::Error,
+            12 => Self::UdpRegister,
+            13 => Self::UdpRegisterAck,
+            14 => Self::UdpDatagram,
             other => return Err(ProtoError::UnknownOpcode(other)),
         })
     }
@@ -72,7 +90,13 @@ impl Opcode {
     pub fn is_session_level(self) -> bool {
         matches!(
             self,
-            Self::Hello | Self::HelloAck | Self::Ping | Self::Pong | Self::Error
+            Self::Hello
+                | Self::HelloAck
+                | Self::Ping
+                | Self::Pong
+                | Self::Error
+                | Self::UdpRegister
+                | Self::UdpRegisterAck
         )
     }
 
@@ -88,6 +112,8 @@ impl Opcode {
                 | Self::Ping
                 | Self::Pong
                 | Self::Error
+                | Self::UdpRegister
+                | Self::UdpRegisterAck
         )
     }
 }
@@ -138,6 +164,13 @@ impl Frame {
         Self::new(Opcode::Data, stream_id, payload)
     }
 
+    /// Build an `UdpDatagram` frame carrying exactly one datagram for
+    /// mapping `stream_id`. Empty payloads are legal (empty UDP
+    /// datagram); payloads over [`crate::MAX_UDP_DATAGRAM`] are refused.
+    pub fn udp_datagram(stream_id: u32, payload: Vec<u8>) -> Result<Self, ProtoError> {
+        Self::new(Opcode::UdpDatagram, stream_id, payload)
+    }
+
     /// Parse this frame's payload as JSON control message `T`.
     pub fn parse_json<T: DeserializeOwned>(&self) -> Result<T, ProtoError> {
         serde_json::from_slice(&self.payload)
@@ -167,6 +200,11 @@ impl Frame {
         }
         match self.opcode {
             Opcode::Data if self.payload.is_empty() => return Err(ProtoError::EmptyData),
+            Opcode::UdpDatagram if self.payload.len() > MAX_UDP_DATAGRAM => {
+                return Err(ProtoError::DatagramTooLarge {
+                    len: self.payload.len(),
+                })
+            }
             Opcode::HalfClose | Opcode::Close if !self.payload.is_empty() => {
                 return Err(ProtoError::UnexpectedPayload {
                     opcode: self.opcode,

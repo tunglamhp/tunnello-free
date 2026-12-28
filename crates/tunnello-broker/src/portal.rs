@@ -1900,6 +1900,7 @@ fn scope_label(record: &TokenRecord) -> String {
         .map(|s| match s {
             TunnelKind::Http => "HTTP",
             TunnelKind::Tcp => "TCP",
+            TunnelKind::Udp => "UDP",
         })
         .collect::<Vec<_>>()
         .join(" + ")

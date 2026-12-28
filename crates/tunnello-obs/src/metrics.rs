@@ -37,16 +37,16 @@ pub const MAX_CERT_CUSTOM_SLOTS: usize = 256;
 pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
 
 /// Hard upper bound on rendered series (samples), independent of tenant
-/// count. Breakdown: sessions 6 + streams 10 + bytes 4 + auth 4 +
-/// active_sessions 1 + active_streams 2 + up 1 + ready 1 +
+/// count. Breakdown: sessions 6 + streams 15 + bytes 6 + auth 4 +
+/// active_sessions 1 + active_streams 3 + up 1 + ready 1 +
 /// cert_expiry 1 + cert_reloads 2 + cert_generation 1 +
 /// cert_slot_generation [`MAX_CERT_SLOT_SERIES`] (259) +
 /// quota_accounts 3 + build_info 1 +
-/// request histogram (13 buckets + sum + count) x 2 protocols 30 +
-/// handshake histogram 15 = 341. Only slots the broker actually
+/// request histogram (13 buckets + sum + count) x 3 protocols 45 +
+/// handshake histogram 15 = 364. Only slots the broker actually
 /// configured ever render; the bound is the worst case at the
 /// custom-certificate configuration cap.
-pub const MAX_SERIES: usize = 82 + MAX_CERT_SLOT_SERIES;
+pub const MAX_SERIES: usize = 105 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -76,14 +76,16 @@ impl Component {
 pub enum Protocol {
     Http,
     Tcp,
+    Udp,
 }
 
 impl Protocol {
-    const ALL: [Protocol; 2] = [Protocol::Http, Protocol::Tcp];
+    const ALL: [Protocol; 3] = [Protocol::Http, Protocol::Tcp, Protocol::Udp];
     fn label(self) -> &'static str {
         match self {
             Protocol::Http => "http",
             Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
         }
     }
     fn idx(self) -> usize {
@@ -359,11 +361,11 @@ pub struct Metrics {
     component: Component,
     version: &'static str,
     sessions_total: [AtomicU64; 6],
-    streams_total: [[AtomicU64; 5]; 2],
-    bytes_total: [[AtomicU64; 2]; 2],
+    streams_total: [[AtomicU64; 5]; 3],
+    bytes_total: [[AtomicU64; 3]; 2],
     auth_failures_total: [AtomicU64; 4],
     active_sessions: AtomicI64,
-    active_streams: [AtomicI64; 2],
+    active_streams: [AtomicI64; 3],
     up: AtomicI64,
     ready: AtomicI64,
     /// Seconds until certificate expiry; `i64::MIN` = not set (absent).
@@ -382,7 +384,7 @@ pub struct Metrics {
     /// cannot be acked by another slot's swap (lab.17 lane B).
     cert_slot_generation: [AtomicI64; MAX_CERT_SLOT_SERIES],
     quota_accounts: [AtomicI64; 3],
-    request_duration: [Histogram; 2],
+    request_duration: [Histogram; 3],
     handshake_duration: Histogram,
 }
 
@@ -396,11 +398,11 @@ impl Metrics {
             component,
             version,
             sessions_total: counters(),
-            streams_total: [counters(), counters()],
+            streams_total: [counters(), counters(), counters()],
             bytes_total: [counters(), counters()],
             auth_failures_total: counters(),
             active_sessions: AtomicI64::new(0),
-            active_streams: [AtomicI64::new(0), AtomicI64::new(0)],
+            active_streams: [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)],
             up: AtomicI64::new(1),
             ready: AtomicI64::new(0),
             cert_expiry_seconds: AtomicI64::new(i64::MIN),
@@ -408,7 +410,7 @@ impl Metrics {
             cert_generation: AtomicI64::new(i64::MIN),
             cert_slot_generation: std::array::from_fn(|_| AtomicI64::new(i64::MIN)),
             quota_accounts: [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)],
-            request_duration: [Histogram::new(), Histogram::new()],
+            request_duration: [Histogram::new(), Histogram::new(), Histogram::new()],
             handshake_duration: Histogram::new(),
         }
     }

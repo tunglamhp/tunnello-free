@@ -54,6 +54,10 @@ Giới hạn cứng (kiểm cả hai chiều encode/decode, vi phạm = đóng s
 - Chunk `Data` khuyến nghị 32 KiB (`RECOMMENDED_CHUNK`).
 - `Data` payload rỗng là lỗi (dùng `HalfClose` cho EOF).
 - `HalfClose`/`Close` payload phải rỗng.
+- `UdpDatagram` payload là đúng 1 datagram, tối đa
+  `MAX_UDP_DATAGRAM = 65.507` byte (payload UDP/IPv4 lớn nhất, ≤ 64 KiB);
+  lớn hơn là lỗi protocol ở cả encode/decode, tunnel không phân mảnh.
+  Datagram rỗng (0 byte) hợp lệ và được chuyển nguyên trạng.
 - Codec: `Frame::encode` / `Frame::encode_into`, `Frame::decode` (trả frame +
   số byte tiêu thụ, cho transport dạng stream), `Frame::decode_exact` (đúng
   một frame, dùng cho WebSocket message; byte thừa là lỗi). Mọi lỗi là
@@ -74,8 +78,12 @@ Giới hạn cứng (kiểm cả hai chiều encode/decode, vi phạm = đóng s
 | 9 | `Ping` | hai chiều | 0 | JSON `PingPong` |
 | 10 | `Pong` | hai chiều | 0 | JSON `PingPong` |
 | 11 | `Error` | hai chiều | 0 | JSON `ErrorPayload` |
+| 12 | `UdpRegister` | client → broker | 0 | JSON `UdpRegister` (rỗng, mục 8b) |
+| 13 | `UdpRegisterAck` | broker → client | 0 | JSON `UdpRegisterAck` |
+| 14 | `UdpDatagram` | hai chiều | ≠ 0 (id mapping) | 1 datagram thô 0..=65.507 byte |
 
-Frame cấp session (`Hello`, `HelloAck`, `Ping`, `Pong`, `Error`) bắt buộc
+Frame cấp session (`Hello`, `HelloAck`, `Ping`, `Pong`, `Error`,
+`UdpRegister`, `UdpRegisterAck`) bắt buộc
 `stream_id = 0`; mọi opcode còn lại bắt buộc `stream_id ≠ 0` (đặc biệt
 `Data` với stream_id 0 là lỗi protocol). Opcode lạ, magic sai, version khác
 2, flags khác 0: đóng session.
@@ -120,6 +128,16 @@ Trường tuỳ chọn vắng mặt = `None`; khi gửi, `None` bị bỏ khỏi
 // Ping / Pong (hai chiều, cấp session)
 { "nonce": 42, "ts_ms": 1700000000000 }  // Pong echo nguyên nonce của Ping
 
+// UdpRegister (client → broker): đăng ký đích UDP cố định phía client.
+// KHÔNG có field đích nào; {} là toàn bộ payload hợp lệ.
+{}
+
+// UdpRegisterAck (broker → client): cổng UDP công khai đã bind, hoặc từ chối
+{ "ok": true, "udp_port": 41023, "idle_timeout_secs": 30,
+  "max_datagram": 65507, "max_sessions": 256 }
+{ "ok": false, "idle_timeout_secs": 30, "max_datagram": 65507,
+  "max_sessions": 256, "error": "could not allocate a UDP port" }
+
 // Error (hai chiều, cấp session): lỗi fatal, gửi xong đóng session
 { "code": "auth_failed", "message": "…" }
 ```
@@ -131,7 +149,7 @@ hay địa chỉ nội bộ.
 
 ## 6. Bất biến chống SSRF (không được phá)
 
-`Open` chỉ chứa `kind` (`http` | `tcp`). **Tuyệt đối không có field
+`Open` chỉ chứa `kind` (`http` | `tcp` | `udp`). **Tuyệt đối không có field
 host/port/đích/URL trong `Open`** — và `deny_unknown_fields` biến mọi field
 như vậy thành lỗi parse (có test khẳng định schema). Client nối stream tới
 đích **cố định trong cấu hình local của chính client** theo `kind`
@@ -193,6 +211,75 @@ Slug hết hạn không tái cấp ngay (chính sách đóng băng thuộc độ
   `HalfClose`/`Close` đến muộn (hệ quả của việc không tái dùng id), nhưng
   đếm số lượng bất thường để phát hiện peer lỗi/DoS.
 
+## 8b. UDP datagram forwarding (lab.18)
+
+Tunnel `udp` chuyển datagram qua cùng WebSocket WSS. Quy tắc
+fail-closed, chống SSRF/amplification:
+
+1. **Đăng ký trước, bind sau.** Client xin tunnel `udp` trong `Hello`
+   (broker kiểm scope token như mọi kind; `max_tunnels` phải đủ) rồi gửi
+   `UdpRegister{}` — không field đích, đích UDP cố định trong cấu hình
+   local của client. Chỉ khi đăng ký thành công broker mới bind cổng
+   UDP công khai và trả `UdpRegisterAck{udp_port,…}`. Chưa đăng ký thì
+   không tồn tại cổng UDP của session và không datagram nào được
+   chuyển; `UdpDatagram` trước đăng ký là lỗi protocol đóng session.
+   Đăng ký khi tunnel `udp` không được cấp cũng là lỗi protocol.
+2. **Mapping theo nguồn.** Datagram công khai đầu tiên từ một địa chỉ
+   nguồn tạo mapping `stream_id` (id lẻ từ cùng allocator với stream,
+   không tái dùng). Payload `UdpDatagram` không chứa địa chỉ ở cả hai
+   chiều: client chỉ thấy id mapping, broker chỉ gửi trả về đúng nguồn
+   đã tạo mapping. Client không thể khởi tạo lưu lượng tới địa chỉ tuỳ
+   ý qua broker.
+3. **Hết hạn ngắn.** Mapping hết hạn sau `idle_timeout_secs` (mặc định
+   30 giây, broker cấu hình 1ms..=300s) tính từ datagram *vào* cuối;
+   datagram trả lời của client không gia hạn. Hết hạn thì broker gửi
+   `Close` cho id mapping và giải phóng slot; datagram đến muộn cho id
+   đã hết hạn bị bỏ lặng (ngữ nghĩa UDP), không gửi đi đâu.
+4. **Trần kích thước.** Một frame = một datagram ≤ 65.507 byte (mục 3).
+   Datagram công khai vượt trần bị bỏ nguyên chiếc, không cắt ngắn.
+5. **Quota tính vào token.** Mỗi mapping chiếm 1 slot stream của token
+   (cùng trần `max_streams` cấp session + quota stream tổng của token;
+   thêm trần cứng `MAX_UDP_SESSIONS = 256` mapping/session). Byte
+   datagram cả hai chiều tính vào bucket băng thông của token — vượt
+   bucket thì **bỏ** datagram (không nợ/delay như `Data`; datagram lớn
+   hơn burst của bucket sẽ không qua được khi có trần băng thông) — và
+   vào meter byte tháng; vượt meter tháng thì `Error{quota_exceeded}`
+   + đóng session như đường `Data`.
+6. **Rate-limit chống amplification.** Cửa sổ cố định 1 giây, hai chiều
+   cộng chung: tối đa 1.000 datagram + 4 MiB mỗi nguồn, 4.000 datagram
+   + 32 MiB mỗi session; vượt thì bỏ. Thêm ngân sách trả lời theo
+   mapping: tổng byte gửi về một nguồn trong đời mapping ≤ 4× byte
+   nguồn đó đã gửi vào + 4.096 byte phụ cấp. Một gói spoof nguồn vì
+   vậy chỉ mua được lượng trả lời bị chặn cứng, hết hạn ngắn, không
+   thành reflector mở.
+7. `Close` cho id mapping xoá mapping ngay (client chủ động đóng);
+   `Data`/`WindowUpdate`/`HalfClose` cho id mapping là frame bất
+   thường bị bỏ + đếm. Hàng đợi datagram trả lời phía broker có trần;
+   đầy thì bỏ, không chặn vòng nhận WebSocket.
+
+8. **Phía client (lane B).** Đích UDP cố định trong cấu hình local
+   (`--udp-target ip:port`, cùng luật chống SSRF như đích http/tcp:
+   loopback trừ khi `--allow-private-target`, link-local/metadata
+   luôn bị từ chối, hostname không được chấp nhận). Client xin
+   tunnel `udp` trong `Hello`, gửi `UdpRegister{}` ngay sau
+   `HelloAck` và chỉ coi session là kết nối khi nhận
+   `UdpRegisterAck` thành công (`udp_port` công khai hiện như
+   `tcp_port`); ack từ chối là lỗi fatal (thiếu scope `udp`/
+   `max_tunnels` không đủ), ack với trần ngoài giới hạn cứng
+   protocol là lỗi protocol — client không tin số broker quảng bá
+   vượt trần cứng. Mỗi mapping là một socket UDP *connected* tới
+   đúng đích cố định (kernel bỏ datagram từ nguồn khác, không
+   inject được reply từ LAN); frame chỉ chọn id mapping, không bao
+   giờ chọn đích. `UdpDatagram` khi chưa đăng ký/không cấu hình
+   đích hoặc id chẵn là frame bất thường bị bỏ + đếm; bảng mapping
+   đầy theo `max_sessions` của ack hoặc datagram vượt
+   `max_datagram` của ack thì bỏ nguyên chiếc; hàng đợi theo
+   mapping có trần, đầy thì bỏ (không chặn vòng nhận WebSocket).
+   Datagram local vượt trần bị bỏ nguyên chiếc, không cắt ngắn.
+   Nhận `Close` thì đóng socket mapping ngay; lỗi socket local
+   (vd ICMP port-unreachable) hoặc hết idle + 5 giây ân hạn thì
+   client gửi `Close` để broker giải phóng slot.
+
 ## 9. Flow-control credit và giới hạn
 
 Mỗi chiều của mỗi stream có cửa sổ credit riêng:
@@ -241,6 +328,6 @@ Mỗi chiều của mỗi stream có cửa sổ credit riêng:
 
 TLS/ACME, lưu trữ token hash + scope + thu hồi đóng phiên ngay, cấp slug
 nguyên tử + đóng băng slug hết hạn, reverse proxy HTTP/WebSocket/SSE, lắng
-nghe cổng TCP công khai, thực thi quota, metrics/`doctor`, reconnect
+nghe cổng TCP/UDP công khai, thực thi quota, metrics/`doctor`, reconnect
 jitter/flap damping, cảnh báo đích private ở client, đóng gói. Mỗi mục cần
 test riêng theo hợp đồng Wave 1 (≥60 test toàn wave, benchmark 1.000 stream).

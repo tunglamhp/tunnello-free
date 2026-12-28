@@ -104,6 +104,7 @@ TUỲ CHỌN:
   --fallback-server <url>   Broker dự phòng HA (lặp được, tối đa 8)
   --http-target <ip:port>   Dịch vụ HTTP local sẽ lộ
   --tcp-target <ip:port>    Dịch vụ TCP local sẽ lộ
+  --udp-target <ip:port>    Dịch vụ UDP local sẽ lộ (token cần scope udp)
   --allow-private-target    Cho phép đích không phải loopback (cảnh báo
                             lớn sẽ hiện ở màn xác nhận của người dùng)
   --ttl-hours <n>           Hạn của mã, giờ (mặc định 24, tối đa 720)
@@ -196,6 +197,8 @@ pub struct ConnectBundle {
     pub http: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private: bool,
     pub token: String,
@@ -241,6 +244,7 @@ impl ConnectBundle {
             fallback_server_urls: self.fallback,
             http_target: parse_target("http", &self.http)?,
             tcp_target: parse_target("tcp", &self.tcp)?,
+            udp_target: parse_target("udp", &self.udp)?,
             allow_private_target: self.allow_private,
             ca_pem: None,
             token: self.token,
@@ -328,6 +332,9 @@ pub struct SavedConfig {
     pub http_target: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_target: Option<SocketAddr>,
+    /// Fixed local UDP target (lab.18); absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_target: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_private_target: bool,
     /// Extra CA bundle path (set by hand / doctor, never by a code).
@@ -344,6 +351,7 @@ impl std::fmt::Debug for SavedConfig {
             .field("fallback_server_urls", &self.fallback_server_urls)
             .field("http_target", &self.http_target)
             .field("tcp_target", &self.tcp_target)
+            .field("udp_target", &self.udp_target)
             .field("allow_private_target", &self.allow_private_target)
             .field("ca_pem", &self.ca_pem)
             .field("token", &"***")
@@ -369,6 +377,7 @@ impl SavedConfig {
         config.fallback_server_urls = self.fallback_server_urls.clone();
         config.http_target = self.http_target;
         config.tcp_target = self.tcp_target;
+        config.udp_target = self.udp_target;
         config.allow_private_target = self.allow_private_target;
         config.ca_pem = self.ca_pem.clone();
         validate_config(&config)?;
@@ -390,6 +399,11 @@ impl SavedConfig {
         if let Some(t) = self.tcp_target {
             out.push_str(&format!(
                 "  Dịch vụ TCP    : {t} (sẽ lộ ra Internet qua broker)\n"
+            ));
+        }
+        if let Some(t) = self.udp_target {
+            out.push_str(&format!(
+                "  Dịch vụ UDP    : {t} (sẽ lộ ra Internet qua broker)\n"
             ));
         }
         if self.allow_private_target {
@@ -682,6 +696,7 @@ mod tests {
             fallback: vec![],
             http: Some("127.0.0.1:8080".into()),
             tcp: None,
+            udp: None,
             allow_private: false,
             token: test_token(),
             exp: Some(2_000_000_000),
@@ -899,6 +914,7 @@ mod tests {
             fallback_server_urls: vec![],
             http_target: Some("127.0.0.1:9".parse().unwrap()),
             tcp_target: None,
+            udp_target: None,
             allow_private_target: false,
             ca_pem: None,
             token: test_token(),

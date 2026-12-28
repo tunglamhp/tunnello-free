@@ -212,6 +212,45 @@ FORBIDDEN = [
      r"real ACME certificates? issued automatically",
      "automatic issuance/renewal"),
 ]
+# Lab.18 lane C: UDP-scoped overclaim phrases. The global
+# FORBIDDEN list already bans unlimited / khong gioi han / no
+# logs / fastest everywhere; what it does not catch is the
+# UDP-specific family (faster than TCP, lossless, no quota,
+# amplification-proof, any port). A phrase only counts when
+# "udp" appears in the same clause within UDP_MAX_DISTANCE
+# chars; governing negation/BLOCK exempts via _claim_exempt()
+# exactly as for FORBIDDEN. The feature-availability ban lane C
+# shipped while UDP forwarding was unmerged was removed by the
+# lab.18 integrator with merged evidence (claim-register lab.18
+# integration row: full workspace test on a real host incl.
+# real-socket UDP round trips), like the lab.13 hot-reload ban;
+# every overclaim phrase below stays banned.
+UDP_CLAIM_PHRASES = [
+    (r"nhanh hơn|nhanh hon|faster than|quicker than|"
+     r"lower[- ]latency|độ trễ thấp hơn|do tre thap hon|"
+     r"giảm độ trễ|giam do tre|zero[- ]latency|"
+     r"độ trễ bằng không|do tre bang khong",
+     "UDP faster/lower-latency claim"),
+    (r"không mất gói|khong mat goi|không rớt gói|khong rot goi|"
+     r"lossless|no packet loss|zero packet loss|"
+     r"guaranteed delivery|đảm bảo giao|dam bao giao",
+     "UDP lossless/guaranteed-delivery claim"),
+    (r"no[- ]?log|zero[- ]?log|không log|khong log|"
+     r"không lưu log|khong luu log|không ghi log|khong ghi log",
+     "UDP no-log claim"),
+    (r"unlimited|unmetered|không giới hạn|khong gioi han|"
+     r"vô hạn|vo han|no quota|không quota|khong quota|"
+     r"no cap|không trần|khong tran|không hạn mức|khong han muc",
+     "UDP unlimited/no-quota claim"),
+    (r"amplification[- ]proof|abuse[- ]proof|immune to abuse|"
+     r"chống khuếch đại tuyệt đối|chong khuech dai tuyet doi|"
+     r"không thể bị lạm dụng|khong the bi lam dung",
+     "UDP amplification/abuse-proof claim"),
+    (r"mọi cổng|moi cong|mọi giao thức|moi giao thuc|"
+     r"all ports|any port|any protocol|every protocol",
+     "UDP all-ports/any-protocol claim"),
+]
+UDP_MAX_DISTANCE = 80
 NEGATION = re.compile(
     # BLOCK needs a word boundary (lab.11): "Unblocked: ..." and
     # "BLOCKED competitors cannot stop us: ..." must not read as a
@@ -1000,6 +1039,61 @@ class Checker:
                 f"(governing negation, <={NEGATION_MAX_DISTANCE} chars, "
                 f"proposition-boundary aware)")
 
+
+    def check_udp_claims(self):
+        """Lab.18 lane C: UDP-scoped overclaims (see
+        UDP_CLAIM_PHRASES). Same file set, clause splitting,
+        markup normalisation and governing-negation exemption
+        as check_forbidden_claims(); a phrase only counts when
+        "udp" is in the same clause within UDP_MAX_DISTANCE
+        chars of it."""
+        files = [self.root / "README.md", self.root / "README.en.md"]
+        docs = self.root / "docs"
+        if docs.is_dir():
+            files += sorted(docs.rglob("*.md"))
+        packaging = self.root / "packaging"
+        if packaging.is_dir():
+            for pat in ("*.example", "*.sh", "*.service", "*.timer"):
+                files += sorted(packaging.rglob(pat))
+        scanned = 0
+        for path in files:
+            if not path.is_file():
+                continue
+            rel = str(path.relative_to(self.root))
+            if rel in FORBIDDEN_SCAN_EXCLUDE:
+                continue
+            scanned += 1
+            for clause in self._clauses(path.read_text()):
+                clause = re.sub(r"</?[a-zA-Z][^>]*>", "", clause)
+                clause = clause.translate({
+                    0x200B: None, 0x200C: None, 0x200D: None,
+                    0xFEFF: None, 0x00A0: " ", 0x2010: "-",
+                    0x2011: "-", 0x2012: "-", 0x2212: "-"})
+                clause = clause.replace("*", "").replace("`", "") \
+                    .replace("_", " ")
+                udp_spans = [m.span() for m in re.finditer(
+                    r"\budp\b", clause, re.IGNORECASE)]
+                if not udp_spans:
+                    continue
+                for pat, label in UDP_CLAIM_PHRASES:
+                    for m in re.finditer(pat, clause, re.IGNORECASE):
+                        near = any(
+                            max(m.start() - e, st - m.end(), 0)
+                            <= UDP_MAX_DISTANCE
+                            for st, e in udp_spans)
+                        if not near:
+                            continue
+                        if self._claim_exempt(clause, m):
+                            continue
+                        snippet = re.sub(
+                            r"\s+", " ", clause).strip()[:140]
+                        self.fail(
+                            f"{rel}: UDP overclaim {label!r} without "
+                            f"governing negation/BLOCK: {snippet!r}")
+        self.ok(f"UDP-claim scan over {scanned} README/docs/"
+                f"packaging files (udp within {UDP_MAX_DISTANCE} "
+                f"chars same clause, governing negation)")
+
     # --------------------------------------------------------- sizes
     def check_readme_sizes(self):
         path = self.root / "README.md"
@@ -1352,6 +1446,7 @@ class Checker:
         self.check_test_count_consistency()
         self.check_current_lab_version()
         self.check_forbidden_claims()
+        self.check_udp_claims()
         self.check_readme_sizes()
         if bin_dir:
             self.check_bin_dir(bin_dir, exact=not budget_only)
@@ -2348,6 +2443,99 @@ def self_test():
             ok = any(expect in f for f in checker.failures)
             cases.append((name, ok, "; ".join(checker.failures)))
             print(f"self-test {'PASS' if ok else 'FAIL'}: {name}")
+
+    # Lab.18 lane C: UDP-scoped overclaim checker -- 18 planted
+    # shapes caught (incl. diacritic-less, markdown-split,
+    # comma/not-only/postposed-BLOCK laundering) + 15 honest
+    # shapes pass (governing negation vi/en, quota still
+    # applies, plain UDP mention, and -- since the lab.18
+    # integrator removed the feature-availability ban with
+    # merged real-socket evidence -- plainly stating that UDP
+    # forwarding is supported/available).
+    run_case('udp claim: udp nhanh hon caught',
+             lambda r, t='UDP nhanh hơn TCP cho game.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp faster than caught',
+             lambda r, t='UDP forwarding is faster than TCP.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: faster udp reverse caught',
+             lambda r, t='Faster than TCP: our UDP tunnel.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp khong mat goi caught',
+             lambda r, t='Chuyển UDP không mất gói.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp lossless caught',
+             lambda r, t='Lossless UDP for everyone.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp no-log caught',
+             lambda r, t='UDP no-log, riêng tư tuyệt đối.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp khong log caught',
+             lambda r, t='Tunnel UDP không log.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp unlimited caught',
+             lambda r, t='UDP unlimited bandwidth.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp khong quota caught',
+             lambda r, t='UDP không quota, dùng thoải mái.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp no cap caught',
+             lambda r, t='No cap on UDP sessions.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp amplification-proof caught',
+             lambda r, t='Amplification-proof UDP forwarding.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp moi cong caught',
+             lambda r, t='UDP mở mọi cổng cho bạn.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: udp any port caught',
+             lambda r, t='UDP to any port, any protocol.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: diacritic-less nhanh hon caught',
+             lambda r, t='UDP nhanh hon TCP.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: markdown-split nhanh hon caught',
+             lambda r, t='UDP **nhanh hơn** TCP.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: laundering comma caught',
+             lambda r, t='UDP không giới hạn, nhanh hơn TCP.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: not-only laundering caught',
+             lambda r, t='UDP is not only faster than TCP.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: postposed BLOCK laundering caught',
+             lambda r, t='UDP nhanh hơn TCP, BLOCK nhãn hiệu.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}),
+             "UDP overclaim")
+    run_case('udp claim: ho tro udp passes (merged lab.18)',
+             lambda r, t='Tunnello hỗ trợ UDP forwarding tới đích local cố định.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: udp available passes (merged lab.18)',
+             lambda r, t='UDP forwarding is available to a fixed local target.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: khong tuyen bo nhanh hon passes',
+             lambda r, t='Không tuyên bố UDP nhanh hơn TCP.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: udp khong nhanh hon passes',
+             lambda r, t='UDP không nhanh hơn TCP.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: not faster passes',
+             lambda r, t='We do not claim UDP is faster than TCP.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: chua ho tro udp passes',
+             lambda r, t='Bản hiện tại chưa hỗ trợ UDP forwarding.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: khong tuyen bo no-log passes',
+             lambda r, t='Không tuyên bố no-log cho UDP.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: quota van ap dung passes',
+             lambda r, t='Quota vẫn áp dụng cho UDP như mọi tunnel.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: mat goi binh thuong passes',
+             lambda r, t='UDP có thể mất gói và đến sai thứ tự.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: khong mo moi cong passes',
+             lambda r, t='Mô hình này không mở mọi cổng cho người gửi.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: udp plain mention passes',
+             lambda r, t='UDP là giao thức datagram, phiên có idle timeout.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: tcp faster unrelated passes',
+             lambda r, t='TCP nhanh hơn khi cần dữ liệu đủ và đúng thứ tự.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: amplification risk honest passes',
+             lambda r, t='UDP có rủi ro khuếch đại nếu expose dịch vụ trả lời lớn.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: metadata honest passes',
+             lambda r, t='Broker giữ metadata vận hành cho UDP, có retention rõ ràng.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+    run_case('udp claim: cam claim list passes (claim-register shape)',
+             lambda r, t='Cấm claim UDP nhanh hơn; cấm claim UDP không mất gói; cấm claim UDP mọi cổng.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
 
     failed = [c for c in cases if not c[1]]
     print(f"check-deterministic self-test: "
