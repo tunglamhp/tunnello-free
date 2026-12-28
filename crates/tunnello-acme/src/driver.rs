@@ -160,11 +160,13 @@ impl instant_acme::HttpClient for AcmeHttpClient {
         Box::pin(async move {
             use http_body_util::BodyExt as _;
             let (parts, body) = req.into_parts();
-            let bytes = body
-                .collect()
-                .await
-                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?
-                .to_bytes();
+            // Full<Bytes> body collection is infallible; match the
+            // empty error type instead of mapping it (clippy
+            // unreachable-code on newer toolchains).
+            let bytes = match body.collect().await {
+                Ok(collected) => collected.to_bytes(),
+                Err(e) => match e {},
+            };
             let req = http::Request::from_parts(parts, http_body_util::Full::new(bytes));
             let response = client
                 .request(req)

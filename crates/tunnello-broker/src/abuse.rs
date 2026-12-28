@@ -401,10 +401,7 @@ pub fn is_blocked_slug_with_allowlist(slug: &str, extra: &[String], allowed: &[S
         return true;
     }
     let joined: String = segments.concat();
-    if BLOCKED_SUBSTRINGS.iter().any(|w| contains_leet(&joined, w)) {
-        return true;
-    }
-    false
+    BLOCKED_SUBSTRINGS.iter().any(|w| contains_leet(&joined, w))
 }
 
 /// Parse an operator blocklist file: one slug/word per line, `#`

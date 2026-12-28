@@ -96,7 +96,11 @@ Born from concrete lab.7 errors, not generic lint:
     allowlisted with a stated reason, a line explicitly labelled
     historical/old stays exempt, and bare feature-history
     narration ("since lab.M", "lab.M added ...") is not a
-    current-state claim and stays readable.
+    current-state claim and stays readable. Lab.16 normalises
+    Markdown markup (** __ ` ~~ and link text) before that scan
+    after lab.15 QC planted "Bản **hiện tại** là lab.14" and
+    "Bản hiện tại là `lab.14`" past it; the claim patterns
+    themselves are not widened.
   * the commercial guard (scripts/check-public-snapshot.sh) runs
     with its self-test, and binary size budgets (broker/acme 6 MiB,
     client 3 MiB — same numbers as scripts/ci-arm64.sh) are checked
@@ -392,6 +396,28 @@ STALE_LAB_HISTORICAL_LINE = re.compile(
     re.IGNORECASE)
 
 
+def strip_markdown_markup(line):
+    """Plain text of a Markdown line for the stale-lab scan (lab.16).
+
+    Lab.15 QC planted current-lab claims hidden by markup past the
+    scan ("Bản **hiện tại** là lab.14", "Bản hiện tại là
+    `lab.14`"). Emphasis/code/strikethrough markers and link
+    syntax are presentation, not wording, so they are removed
+    before the (unchanged) claim patterns run: ** __ * _ ` ~~
+    vanish, [text](url) / ![alt](url) / [text][ref] keep only
+    their text. A bare URL or autolink keeps its text, so a
+    full-version download link still fails as before. This does
+    not widen any pattern: a claim shape that passed in plain
+    text still passes, markup or not."""
+    line = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
+    line = re.sub(r"!?\[([^\]]*)\]\[[^\]]*\]", r"\1", line)
+    line = line.replace("**", "").replace("__", "")
+    line = line.replace("~~", "").replace("`", "")
+    line = line.replace("*", "")
+    line = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"\1", line)
+    return line
+
+
 class Checker:
     def __init__(self, root):
         self.root = pathlib.Path(root)
@@ -550,7 +576,11 @@ class Checker:
                 allowlisted += 1
                 continue
             scanned += 1
-            for line in path.read_text().splitlines():
+            for raw_line in path.read_text().splitlines():
+                # Lab.16: markup must not hide a stale/current claim
+                # (see strip_markdown_markup); messages quote the
+                # original line so the author sees what they wrote.
+                line = strip_markdown_markup(raw_line)
                 if STALE_LAB_HISTORICAL_LINE.search(line):
                     continue
                 for m in re.finditer(r"v?0\.1\.0-lab\.(\d+)", line):
@@ -559,7 +589,7 @@ class Checker:
                         self.fail(
                             f"{rel}: stale lab version "
                             f"0.1.0-lab.{m.group(1)} (current is "
-                            f"lab.{current}): {line.strip()[:120]!r}")
+                            f"lab.{current}): {raw_line.strip()[:120]!r}")
                 for m in re.finditer(
                         r"(?:gói|bản|package|build|release) lab\.(\d+)"
                         r"[^.;]{0,60}(?:vẫn chưa ký|still unsigned|"
@@ -572,7 +602,7 @@ class Checker:
                         self.fail(
                             f"{rel}: still-unsigned claim names old "
                             f"lab.{num} package (current is "
-                            f"lab.{current}): {line.strip()[:120]!r}")
+                            f"lab.{current}): {raw_line.strip()[:120]!r}")
                 # Explicit current/latest claim naming a lab. The
                 # marker must modify the lab reference itself:
                 # "trạng thái hiện tại (nạp nóng lab.M)" describes
@@ -597,7 +627,7 @@ class Checker:
                                 f"{rel}: stale current-lab claim "
                                 f"names lab.{m.group(1)} (current "
                                 f"is lab.{current}): "
-                                f"{line.strip()[:120]!r}")
+                                f"{raw_line.strip()[:120]!r}")
         if not stale:
             self.ok(f"current lab version consistent: lab.{current} "
                     f"across {scanned} README/docs files "
@@ -1776,6 +1806,66 @@ def self_test():
                        "faq.en.md":
                        "The current release is lab.12; the lab.12 "
                        "package itself is still unsigned.\n"}))
+    # Lab.16: Markdown markup must not hide a stale/current claim
+    # (lab.15 QC pentest residual: the first two shapes below
+    # passed the lab.15 scan). Patterns are unchanged; only the
+    # presentation layer is normalised away before they run, and
+    # the same markup around the current lab must keep passing.
+    run_case("stale current-lab claim bold marker caught (lab.16)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md": "Bản **hiện tại** là lab.10.\n"}),
+             "stale current-lab claim")
+    run_case("stale current-lab claim code lab caught (lab.16)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md": "Bản hiện tại là `lab.10`.\n"}),
+             "stale current-lab claim")
+    run_case("stale current-lab claim underscore/strike caught (lab.16)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md": "Bản __hiện tại__ là ~~lab.10~~.\n"}),
+             "stale current-lab claim")
+    run_case("stale current-lab claim link text caught (lab.16)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md":
+                       "Bản [hiện tại](https://example.invalid) là "
+                       "[lab.10](https://example.invalid/lab10).\n"}),
+             "stale current-lab claim")
+    run_case("stale current-lab claim bold lab en caught (lab.16)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.en.md":
+                       "The **current** release is **lab.10**.\n"}),
+             "stale current-lab claim")
+    run_case("stale still-unsigned markup caught (lab.16)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"acme.md": "Gói **lab.10** vẫn chưa ký.\n"}),
+             "still-unsigned claim names old")
+    run_case("stale full-version link text caught (lab.16)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"install.md":
+                       "Tải [bản v0.1.0-lab.10]"
+                       "(https://example.invalid/lab10) tại đây.\n"}),
+             "stale lab version")
+    run_case("current lab markup passes (lab.16)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md":
+                       "Bản **hiện tại** là `lab.12` "
+                       "([v0.1.0-lab.12](https://example.invalid)); "
+                       "gói **lab.12** vẫn chưa ký.\n"}))
     run_case("stale OSV claim caught (lab.9)",
              lambda r: _fixture(
                  r, GOOD_VI.replace("OSV 1 package", "OSV 177 package"),
