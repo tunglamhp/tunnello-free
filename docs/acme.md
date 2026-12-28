@@ -9,10 +9,16 @@ crypto). Đây là **tiến trình tách quyền riêng**: chỉ nó giữ DNS
 token; broker không bao giờ thấy token, chỉ đọc cặp cert/key đã
 export. **Từ lab.13 broker nạp nóng cert** bằng cách poll file
 (mặc định 30 giây, ứng viên ổn định qua hai lần poll, kiểm
-parse/khớp key/còn hạn/SAN, fail-closed giữ cert cũ — mục 5):
-gia hạn là export cặp mới, broker tự nhận trong tối đa hai chu kỳ
-poll, không restart, kết nối đang mở không bị cắt. Chưa có
-SIGHUP/control socket và chưa có ack cho hook. Tài liệu này là điều kiện vận hành
+parse/khớp key/còn hạn/SAN, fail-closed giữ cert cũ — mục 5);
+**lab.14 lane A thêm SIGHUP + ack**: hook export xong gửi SIGHUP
+(hoặc `systemctl reload`, unit mẫu có `ExecReload`) thì broker nạp
+ngay không chờ poll và ack bằng dòng log
+`SIGHUP cert reload ack: <slot>=reloaded|unchanged|rejected generation=<n>`
+cùng gauge `tunnello_cert_generation` + counter
+`tunnello_cert_reloads_total`. Gia hạn là export cặp mới rồi SIGHUP
+(không SIGHUP thì broker tự nhận trong tối đa hai chu kỳ poll),
+không restart, kết nối đang mở không bị cắt. Chưa có control
+socket. Tài liệu này là điều kiện vận hành
 cho BLOCK **B3** (Wave 0 `03-security-legal.md` mục 4 + mục 10):
 DNS token toàn quyền zone nằm trên broker = mất domain.
 
@@ -26,8 +32,9 @@ systemd timer (user riêng `tunnello-acme`, hoặc root)
        ├─ state dir 0700: acme-account.json (0600), generations/<id>/ (0600),
        │                  current -> generations/<id> (symlink swap nguyên tử)
        └─ reload hook (chương trình cố định, không shell)
-            └─ export cặp cert/key cho broker;
-               broker poll file và nạp nóng (lab.13)
+            └─ export cặp cert/key cho broker rồi SIGHUP;
+               broker nạp nóng ngay + ack generation (lab.14),
+               không SIGHUP thì poll file (lab.13)
 broker (user riêng): chỉ đọc cặp cert/key đã export; thay file =
                      nạp nóng fail-closed, cặp lệch lúc khởi động
                      thì từ chối khởi động
@@ -55,10 +62,12 @@ Bất biến do code thực thi (có test):
 - Reload hook chạy **sau** khi swap; hook lỗi thì marker `reload-pending`
   còn lại và lần `ensure` sau chỉ retry hook (không cấp lại cert, không tốn
   rate limit CA). Ở trạng thái hiện tại hook là export cặp cert/key
-  (`packaging/acme-export-cert.sh`): broker poll file export
-  (mặc định 30 giây) và nạp nóng cặp mới sau khi ứng viên ổn định
-  qua hai lần poll + qua kiểm parse/khớp key/còn hạn/SAN; ứng viên
-  hỏng thì giữ cert cũ phục vụ và báo lỗi log/doctor/metrics.
+  (`packaging/acme-export-cert.sh`): hook export xong gửi SIGHUP
+  cho broker (lab.14) để nạp nóng ngay + nhận ack generation trong
+  log/metrics; không SIGHUP thì broker poll file export (mặc định
+  30 giây, ứng viên ổn định qua hai lần poll) như lab.13. Cả hai
+  đường đều qua kiểm parse/khớp key/còn hạn/SAN; ứng viên hỏng thì
+  giữ cert cũ phục vụ và báo lỗi log/doctor/metrics.
 - Gia hạn: mặc định khi còn < 30 ngày, cảnh báo khi còn < 45 ngày
   (`expiry_warning` + `doctor`). Cảnh báo chỉ là dòng `warning:`
   trên stderr/log — chưa email/webhook, và `ensure` trong cửa sổ
@@ -179,11 +188,15 @@ sudo -u tunnello-acme tunnello-acme ensure \
 ```
 
 Hook export ở trên chỉ chép cặp cert/key sang thư mục broker đọc
-được; từ lab.13 broker poll thư mục đó và nạp nóng (mặc định 30
-giây, tối đa hai chu kỳ poll sau export, fail-closed giữ cert cũ
-nếu ứng viên hỏng) nên không cần restart sau gia hạn. Đừng trỏ
-hook vào `systemctl reload`: unit broker mẫu không có
-`ExecReload`, và broker chưa có SIGHUP/ack cho hook.
+được; export xong gửi SIGHUP cho broker (lab.14, hoặc
+`systemctl reload tunnello-broker` — unit mẫu có
+`ExecReload=/bin/kill -HUP $MAINPID`) để nạp nóng ngay và đọc ack
+`SIGHUP cert reload ack: ... generation=<n>` trong log, hoặc theo
+dõi gauge `tunnello_cert_generation` tăng (ứng viên hỏng thì
+counter `tunnello_cert_reloads_total{result="failed"}` tăng, cert
+cũ vẫn phục vụ). Không SIGHUP thì broker vẫn poll thư mục đó
+(mặc định 30 giây, tối đa hai chu kỳ poll sau export) như lab.13.
+Không cần restart sau gia hạn ở cả hai đường.
 
 - Chạy `ensure` bằng systemd timer mỗi 12 giờ (unit mẫu ở
   `packaging/systemd/`, xem [install.md](install.md)). Exit code:
@@ -228,15 +241,30 @@ Chạy ACME và broker **cùng một uid** làm yếu tách quyền (broker bị
 đọc được cả token/account file `0600` cùng uid) — chỉ chấp nhận nếu ghi nhận
 rủi ro; mặc định yêu cầu uid khác nhau.
 
-### Hợp đồng reload cho broker (thiết kế tương lai — chưa triển khai)
+### Hợp đồng reload cho broker (SIGHUP đã triển khai lab.14 lane A)
 
-- Broker nhận tín hiệu reload (SIGHUP hoặc control socket) từ hook, đọc
-  `current/fullchain.pem` + `current/privkey.pem`, kiểm tra cặp cert/key và
-  hạn, rồi swap nguyên tử trong bộ nhớ (ví dụ `ArcSwap<CertifiedKey>`).
-- Reload lỗi → giữ cert cũ phục vụ, log lỗi không chứa key/token, exit/ack
-  lỗi để hook biết (marker `reload-pending` sẽ retry).
+- Broker nhận SIGHUP từ hook (sau khi hook export xong cả hai
+  rename), đọc lại mọi cặp cert/key đã cấu hình, kiểm tra
+  parse/khớp key/còn hạn/SAN, rồi swap trong bộ nhớ cho bắt tay
+  mới. SIGHUP bỏ qua chờ ổn định hai poll (tín hiệu nghĩa là hook
+  đã ghi xong); mọi kiểm tra còn lại giống hệt đường poll.
+- Ack quan sát được, mỗi tín hiệu đúng một kết cục cho mỗi slot:
+  dòng log `SIGHUP cert reload ack: <slot>=reloaded|unchanged|rejected generation=<n>`
+  (slot là nhãn cố định `ws`/`https-default`/`https-custom`/`admin`,
+  không hostname), generation mỗi slot bắt đầu 1 và +1 mỗi lần swap
+  thành công, gauge `tunnello_cert_generation` (tổng generation),
+  counter `tunnello_cert_reloads_total{result}`, doctor/dashboard
+  nêu lỗi nạp gần nhất. Hook ghi generation trước khi gửi, chờ
+  generation tăng = cặp mới đang phục vụ; counter `failed` tăng =
+  ứng viên bị từ chối (marker `reload-pending` phía ACME vẫn là cơ
+  chế retry của hook).
+- Reload lỗi → giữ cert cũ phục vụ, log lỗi không chứa key/token.
+  Gửi SIGHUP lại trên cùng file hỏng được đếm lại (mỗi tín hiệu một
+  ack); đường poll vẫn không đếm lặp cùng file hỏng giữa các tín
+  hiệu. SIGHUP không bao giờ tắt broker.
 - Kết nối đang mở không bị cắt khi swap; handshake mới dùng cert mới.
-- Hook nhận `TUNNELLO_CERT_PATH`/`TUNNELLO_KEY_PATH` qua environment; không
+- Chưa có control socket; hook nhận
+  `TUNNELLO_CERT_PATH`/`TUNNELLO_KEY_PATH` qua environment, không
   có secret nào trong hook/argv/env của hook.
 
 Trạng thái lab.13: listener HTTPS khách truy cập
@@ -249,9 +277,10 @@ hai rename), kiểm parse/khớp key/còn hạn/SAN rồi swap trong bộ nhớ
 cho bắt tay mới, kết nối đang mở không bị cắt; ứng viên
 hỏng/hết hạn/lệch key/sai SAN bị từ chối và cert cũ vẫn phục vụ, lỗi
 hiện ở log/doctor/metrics/dashboard, cảnh báo hết hạn 45/14/3 ngày.
-Chưa có SIGHUP/control socket và chưa có ack cho hook (marker
-`reload-pending` vẫn là cơ chế retry phía ACME; broker tự nhận file
-mới trong tối đa hai chu kỳ poll sau export).
+Lab.14 lane A thêm SIGHUP + ack generation như hợp đồng trên
+(test tiến trình broker thật + `kill -HUP` loopback, CA test);
+chưa có control socket, marker `reload-pending` vẫn là cơ chế
+retry phía ACME.
 
 ## 6. `doctor` kiểm tra gì
 
@@ -293,8 +322,9 @@ tồn tại/SAN/cặp key/hạn (hết hạn = FAIL), key `0600`, reload-pending
   staging và `systemd-analyze verify` tư vấn.
 - Reload cert khi broker đang chạy **đã có** phía broker từ lab.13
   (poll file + swap trong bộ nhớ, mục 5): gia hạn không cần restart,
-  kết nối đang mở không bị cắt, ứng viên hỏng giữ cert cũ. Chưa có
-  SIGHUP/ack cho hook và chưa chứng minh với ACME thật trên máy
+  kết nối đang mở không bị cắt, ứng viên hỏng giữ cert cũ; SIGHUP
+  + ack generation đã có ở lab.14 lane A (test tiến trình thật
+  loopback). Chưa chứng minh với ACME thật trên máy
   production — bằng chứng hiện là test loopback với CA test.
 - Giới hạn export (SL-4): hook ghi atomic **từng file** (temp-file + rename
   trong cùng thư mục), không atomic theo cặp cert+key. Nếu tiến trình/máy

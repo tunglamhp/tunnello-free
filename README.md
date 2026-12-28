@@ -152,8 +152,8 @@ Phát hành chính thức + ký số vẫn BLOCK; ACME thật + SNI
 production vẫn BLOCK (cơ chế TLS SNI bằng file người vận hành cấp
 đã có từ lab.12, nhưng chưa chứng chỉ LE staging/production, chưa
 cấp/gia hạn tự động cho tên miền riêng; nạp nóng cert + cảnh báo
-hết hạn 45/14/3 đã có từ lab.13 nhưng chưa SIGHUP/ack cho hook
-export, chưa chứng chỉ thật);
+hết hạn 45/14/3 đã có từ lab.13, SIGHUP + ack generation cho
+hook export đã có ở lab.14 lane A, chưa chứng chỉ thật);
 dashboard TLS thật + nghiệm thu UI thiết bị thật; HA hai máy thật +
 WSS Internet; IdP thật; billing + mở cổng khách cho khách thật
 (SMTP thật/điều khoản/pháp lý); DNSSEC xác thực cục bộ/DoH/DoT

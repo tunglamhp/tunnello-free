@@ -20,7 +20,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use tunnello_broker::{
-    now_unix_secs, start_broker, BrokerConfig, BrokerHandle, PublicTlsConfig, TlsConfig,
+    now_unix_secs, start_broker, BrokerConfig, BrokerHandle, CertReloadOutcome, PublicTlsConfig,
+    TlsConfig,
 };
 
 const BASE: &str = "tunnels.test";
@@ -99,6 +100,14 @@ fn install_pair(tls: &TlsConfig, leaf: &Leaf) {
 }
 
 async fn start_https(ca: &TestCa, initial: &Leaf) -> (BrokerHandle, SocketAddr, TlsConfig) {
+    start_https_interval(ca, initial, Duration::from_millis(50)).await
+}
+
+async fn start_https_interval(
+    ca: &TestCa,
+    initial: &Leaf,
+    cert_reload_interval: Duration,
+) -> (BrokerHandle, SocketAddr, TlsConfig) {
     let tls = TlsConfig {
         cert_pem: ca.dir.join("fullchain.pem"),
         key_pem: ca.dir.join("privkey.pem"),
@@ -111,7 +120,7 @@ async fn start_https(ca: &TestCa, initial: &Leaf) -> (BrokerHandle, SocketAddr, 
             default_cert: tls.clone(),
             custom_certs: Vec::new(),
         }),
-        cert_reload_interval: Duration::from_millis(50),
+        cert_reload_interval,
         ..BrokerConfig::default()
     };
     let broker = start_broker(config).await.expect("broker starts");
@@ -319,4 +328,258 @@ async fn expiry_tiers_surface_in_doctor_metrics_health() {
     );
     assert_eq!(broker.health_body().checks.get("cert"), Some(&"pass"));
     broker.shutdown().await;
+}
+
+/// Lab.14 lane A: explicit reload (the SIGHUP path) with the poll
+/// watcher disabled, so only the explicit trigger can swap. Ack =
+/// report outcome + generation + metrics; rejection keeps the old
+/// certificate and the held connection; an unchanged signal is a
+/// terminal no-op, not a counted attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_reload_now_acks_generation_and_fails_closed() {
+    let ca = TestCa::new("sighup");
+    let now = now_unix_secs();
+    let names = [BASE, "*.tunnels.test"];
+    let v1 = ca.leaf(&names, now - 86_400, now + 90 * 86_400);
+    let v2 = ca.leaf(&names, now - 86_400, now + 80 * 86_400);
+    let v3 = ca.leaf(&names, now - 86_400, now + 70 * 86_400);
+    let (broker, addr, tls) = start_https_interval(&ca, &v1, Duration::ZERO).await;
+
+    let status = broker.cert_status().remove(0);
+    assert_eq!(status.generation, 1, "startup generation");
+    assert_eq!(status.last_reload_attempt_unix, None);
+    assert_eq!(broker.metrics_snapshot().cert_generation, Some(1));
+
+    // Held connection across the explicit reload.
+    let connector = tokio_rustls::TlsConnector::from(ca.client_config());
+    let server_name =
+        rustls::pki_types::ServerName::try_from(SLUG_HOST.to_string()).expect("server name");
+    let tcp = TcpStream::connect(addr).await.expect("tcp connect");
+    let mut held = connector
+        .connect(server_name, tcp)
+        .await
+        .expect("held handshake");
+
+    // New files alone change nothing: poll is off.
+    install_pair(&tls, &v2);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (leaf, _) = visit(&ca, addr).await;
+    assert_eq!(leaf, v1.der, "no poll, no swap before the signal");
+
+    let report = broker.reload_certs_now();
+    assert_eq!(report.slots.len(), 1);
+    assert_eq!(report.slots[0].label, "https-default");
+    assert_eq!(report.slots[0].outcome, CertReloadOutcome::Reloaded);
+    assert_eq!(report.slots[0].generation, 2);
+    assert_eq!(report.slots[0].error, None);
+    let (leaf, _) = visit(&ca, addr).await;
+    assert_eq!(leaf, v2.der, "explicit reload swaps immediately");
+    held.write_all(
+        format!("GET / HTTP/1.1\r\nHost: {SLUG_HOST}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .expect("held connection still writable");
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(5), held.read_to_end(&mut response))
+        .await
+        .expect("held connection answers")
+        .expect("held connection read");
+    assert!(String::from_utf8_lossy(&response).contains("404"));
+
+    // Signal again with unchanged files: terminal ack, no counting.
+    let report = broker.reload_certs_now();
+    assert_eq!(report.slots[0].outcome, CertReloadOutcome::Unchanged);
+    assert_eq!(report.slots[0].generation, 2);
+    let snapshot = broker.metrics_snapshot();
+    assert_eq!(snapshot.cert_generation, Some(2));
+    assert_eq!(snapshot.cert_reloads_ok, 1);
+    assert_eq!(snapshot.cert_reloads_failed, 0);
+
+    // Broken candidate: rejected ack, old cert keeps serving, and a
+    // repeat signal on the same bad files is counted again (each
+    // explicit signal gets its own terminal ack).
+    replace_file(
+        &tls.cert_pem,
+        "-----BEGIN CERTIFICATE-----\nnot-base64!!\n-----END CERTIFICATE-----\n",
+    );
+    for expected_failed in [1, 2] {
+        let report = broker.reload_certs_now();
+        assert_eq!(report.slots[0].outcome, CertReloadOutcome::Rejected);
+        assert_eq!(report.slots[0].generation, 2, "generation must not move");
+        assert!(report.slots[0].error.is_some(), "ack carries the reason");
+        assert_eq!(
+            broker.metrics_snapshot().cert_reloads_failed,
+            expected_failed
+        );
+        let (leaf, _) = visit(&ca, addr).await;
+        assert_eq!(leaf, v2.der, "rejection keeps previous certificate");
+    }
+    let status = broker.cert_status().remove(0);
+    assert!(status.last_reload_attempt_unix.is_some());
+    assert!(status.last_reload_error.is_some());
+    let cert = broker.doctor_report().check("cert").unwrap().clone();
+    assert!(cert.detail.contains("reload failed"), "{}", cert.detail);
+
+    // Rolling the files back to exactly the serving pair clears the
+    // error with an unchanged ack; a good renewal then swaps.
+    install_pair(&tls, &v2);
+    let report = broker.reload_certs_now();
+    assert_eq!(report.slots[0].outcome, CertReloadOutcome::Unchanged);
+    assert_eq!(broker.cert_status().remove(0).last_reload_error, None);
+    install_pair(&tls, &v3);
+    let report = broker.reload_certs_now();
+    assert_eq!(report.slots[0].outcome, CertReloadOutcome::Reloaded);
+    assert_eq!(report.slots[0].generation, 3);
+    let (leaf, _) = visit(&ca, addr).await;
+    assert_eq!(leaf, v3.der);
+    assert_eq!(broker.metrics_snapshot().cert_generation, Some(3));
+
+    broker.shutdown().await;
+}
+
+/// Lab.14 lane A, real process: SIGHUP to a running `tunnello-broker
+/// serve` (default 30 s poll) reloads immediately and acks in the
+/// log with the new generation; a broken candidate acks `rejected`
+/// and the previous certificate keeps serving. Loopback, test CA,
+/// throwaway token, no real secret.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sighup_reloads_real_broker_process_and_acks_in_log() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let ca = TestCa::new("sighup-proc");
+    let now = now_unix_secs();
+    let names = [BASE, "*.tunnels.test"];
+    let v1 = ca.leaf(&names, now - 86_400, now + 90 * 86_400);
+    let v2 = ca.leaf(&names, now - 86_400, now + 80 * 86_400);
+    let tls = TlsConfig {
+        cert_pem: ca.dir.join("fullchain.pem"),
+        key_pem: ca.dir.join("privkey.pem"),
+    };
+    install_pair(&tls, &v1);
+    let db = ca.dir.join("store.db");
+    let bin = env!("CARGO_BIN_EXE_tunnello-broker");
+    let created = Command::new(bin)
+        .args([
+            "token",
+            "create",
+            "--db",
+            db.to_str().unwrap(),
+            "--slug",
+            "shop-a",
+        ])
+        .output()
+        .expect("token create runs");
+    assert!(
+        created.status.success(),
+        "token create: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    #[allow(clippy::zombie_processes)] // killed + waited below
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--db",
+            db.to_str().unwrap(),
+            "--ws-bind",
+            "127.0.0.1:0",
+            "--http-bind",
+            "127.0.0.1:0",
+            "--base-domain",
+            BASE,
+            "--https-bind",
+            "127.0.0.1:0",
+            "--https-tls-cert",
+            tls.cert_pem.to_str().unwrap(),
+            "--https-tls-key",
+            tls.key_pem.to_str().unwrap(),
+            "--slug-freeze-days",
+            "1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn broker");
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let wait_line = |rx: &std::sync::mpsc::Receiver<String>, needle: &str| -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for {needle:?}");
+            match rx.recv_timeout(remaining) {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(_) => continue,
+                Err(e) => panic!("broker log closed waiting for {needle:?}: {e}"),
+            }
+        }
+    };
+    let bind_line = wait_line(&rx, "https=");
+    let https_addr: SocketAddr = bind_line
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("https="))
+        .expect("https addr in bind line")
+        .parse()
+        .expect("https addr parses");
+    let (leaf, _) = visit(&ca, https_addr).await;
+    assert_eq!(leaf, v1.der, "v1 serves at startup");
+
+    let sighup = |child: &std::process::Child| {
+        let status = Command::new("kill")
+            .args(["-HUP", &child.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(status.success(), "kill -HUP failed");
+    };
+
+    // Export v2 and signal at once: the ack must land far inside the
+    // default 30 s poll window (15 s log deadline proves the point,
+    // the swap itself is checked by handshake).
+    install_pair(&tls, &v2);
+    sighup(&child);
+    let ack = wait_line(&rx, "SIGHUP cert reload ack");
+    assert!(
+        ack.contains("https-default=reloaded generation=2"),
+        "ack: {ack}"
+    );
+    let (leaf, _) = visit(&ca, https_addr).await;
+    assert_eq!(leaf, v2.der, "SIGHUP swapped the serving certificate");
+
+    // Broken candidate: rejected ack, same generation, old cert up,
+    // process alive (SIGHUP must never terminate the broker).
+    replace_file(
+        &tls.cert_pem,
+        "-----BEGIN CERTIFICATE-----\nnot-base64!!\n-----END CERTIFICATE-----\n",
+    );
+    sighup(&child);
+    let ack = wait_line(&rx, "SIGHUP cert reload ack");
+    assert!(
+        ack.contains("https-default=rejected generation=2"),
+        "ack: {ack}"
+    );
+    assert!(child.try_wait().unwrap().is_none(), "broker still running");
+    let (leaf, _) = visit(&ca, https_addr).await;
+    assert_eq!(leaf, v2.der, "rejected SIGHUP keeps previous certificate");
+
+    // Unchanged signal acks as unchanged.
+    install_pair(&tls, &v2);
+    sighup(&child);
+    let ack = wait_line(&rx, "SIGHUP cert reload ack");
+    assert!(
+        ack.contains("https-default=unchanged generation=2"),
+        "ack: {ack}"
+    );
+
+    child.kill().unwrap();
+    child.wait().unwrap();
 }

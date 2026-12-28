@@ -98,6 +98,7 @@ fn usage() -> &'static str {
      \x20     [--admin-oidc-issuer <url> --admin-oidc-client-id <id>\n\
      \x20      --admin-oidc-redirect-uri <url> --admin-oidc-allowed-subject <sub>\n\
      \x20      [--admin-oidc-client-secret-file <file>] [--admin-oidc-ca-file <pem>]]\n\
+     \x20     (SIGHUP reloads TLS certificates immediately, ack in log/metrics)\n\
      \n\
      --db is the SQLite token/quota/audit store (schema-migrated with a\n\
      pre-migration backup); --store is the legacy JSON token file, kept\n\
@@ -1860,6 +1861,17 @@ fn admin_totp_enroll(args: &Args) -> Result<(), String> {
 }
 
 async fn serve(args: &Args) -> Result<(), String> {
+    // SIGHUP = reload TLS certificates now (lab.14): the export hook
+    // signals after both renames instead of waiting for the 30 s file
+    // poll. The ack is one log line per signal (per-slot outcome +
+    // serving generation) plus the cert generation/reload metrics;
+    // a rejected candidate keeps the previous certificate serving.
+    // Registered first so a signal during startup queues for the
+    // serve loop instead of hitting the default terminate
+    // disposition.
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|e| format!("cannot register SIGHUP handler: {e}"))?;
     let backend = args.backend()?;
     let (tokens, store, freeze_base) = match &backend {
         Backend::Db(store) => (
@@ -2143,7 +2155,7 @@ async fn serve(args: &Args) -> Result<(), String> {
         }
     }
 
-    let broker = start_broker(config).await.map_err(|e| e.to_string())?;
+    let broker = std::sync::Arc::new(start_broker(config).await.map_err(|e| e.to_string())?);
     eprintln!(
         "tunnello-broker: ws={} http={} https={} admin={} (Ctrl-C to stop)",
         broker.ws_addr(),
@@ -2175,6 +2187,49 @@ async fn serve(args: &Args) -> Result<(), String> {
             r = tokio::signal::ctrl_c() => {
                 r.map_err(|e| format!("signal error: {e}"))?;
                 break;
+            }
+            _ = async {
+                #[cfg(unix)]
+                {
+                    sighup.recv().await;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let broker_reload = broker.clone();
+                let report = tokio::task::spawn_blocking(move || {
+                    broker_reload.reload_certs_now()
+                })
+                .await;
+                match report {
+                    Ok(report) if report.slots.is_empty() => eprintln!(
+                        "tunnello-broker: SIGHUP cert reload ack: no TLS certificates configured"
+                    ),
+                    Ok(report) => {
+                        let slots: Vec<String> = report
+                            .slots
+                            .iter()
+                            .map(|slot| {
+                                format!(
+                                    "{}={} generation={}",
+                                    slot.label,
+                                    slot.outcome.as_str(),
+                                    slot.generation
+                                )
+                            })
+                            .collect();
+                        eprintln!(
+                            "tunnello-broker: SIGHUP cert reload ack: {}",
+                            slots.join(" ")
+                        );
+                    }
+                    Err(e) => eprintln!(
+                        "tunnello-broker: WARNING SIGHUP cert reload task failed, \
+                         previous certificates still serving: {e}"
+                    ),
+                }
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                 let loaded = match &backend {

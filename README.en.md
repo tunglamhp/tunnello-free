@@ -170,8 +170,9 @@ production SNI still BLOCKED (the SNI TLS mechanism with
 operator-supplied files exists since lab.12, but there is no LE
 staging/production certificate yet, and no automatic
 issuance/renewal for custom domains; certificate hot reload +
-45/14/3-day expiry warnings exist since lab.13 but there is no
-SIGHUP/ack for the export hook and no real certificate yet); real dashboard
+45/14/3-day expiry warnings exist since lab.13 and SIGHUP with a
+generation ack for the export hook exists in lab.14 lane A, but
+there is no real certificate yet); real dashboard
 TLS + UI acceptance on real devices; HA across
 two real machines + WSS over the Internet; a real IdP;
 billing + opening the portal to real customers (real SMTP/terms/legal); local DNSSEC validation/DoH/DoT (lab.6 only rehearsed classification over DoH to real resolvers; the binary against a real zone is still BLOCKED); trademark + legal/accounting review (lab.7 public search found a same-name prior Tunnello VPN by Tunnello SAS, France, since 2016 and an active Tunnelo.app one letter away — registries not yet fully searched, no legal conclusion, hosted sale/brand investment BLOCKED until lawyer clearance; see claim register);

@@ -149,12 +149,17 @@ fn cardinality_is_bounded_regardless_of_event_volume() {
         m.observe_request_duration(Protocol::Tcp, 0.01);
     }
     m.set_cert_expiry_seconds(86_400);
+    m.set_cert_generation(7);
     let after = m.series_count();
     assert!(
         after <= MAX_SERIES,
         "{after} series exceeds bound {MAX_SERIES}"
     );
-    assert_eq!(after, before + 1, "only the cert gauge appears once set");
+    assert_eq!(
+        after,
+        before + 2,
+        "only the cert expiry + generation gauges appear once set"
+    );
     assert_eq!(after, MAX_SERIES);
 }
 
