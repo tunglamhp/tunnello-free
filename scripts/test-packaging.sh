@@ -722,8 +722,9 @@ check13() {
 
   # SL-1 (behavioural): an https origin redirecting down to http must
   # be refused by curl's protocol pin, before anything is written.
-  # Throwaway CA in the sandbox; SSL_CERT_FILE trusts it for this one
-  # install subprocess only. The http side would serve dummy bytes, so
+  # Throwaway CA in the sandbox; SSL_CERT_FILE (OpenSSL) and
+  # CURL_CA_BUNDLE (curl builds that ignore SSL_CERT_FILE) trust it
+  # for this one install subprocess only. The http side would serve dummy bytes, so
   # a pass here can only come from the redirect being blocked (the log
   # must say so), not from a later checksum failure.
   local tlsdir="$WORK/check13-tls" https_port http_port
@@ -757,13 +758,18 @@ PY
     PIDS+=($!)
     local i
     for i in $(seq 1 50); do port_open "$https_port" && break; sleep 0.2; done
-    if SSL_CERT_FILE="$tlsdir/cert.pem" bash scripts/install.sh \
+    if SSL_CERT_FILE="$tlsdir/cert.pem" CURL_CA_BUNDLE="$tlsdir/cert.pem" \
+         bash scripts/install.sh \
          --url "https://127.0.0.1:$https_port/$(basename "$TARBALL")" \
          --prefix "$WORK/prefix-downgrade" >"$WORK/check13-downgrade.log" 2>&1; then
       fail="$fail SL-1: https->http redirect install unexpectedly succeeded;"
     elif [ -e "$WORK/prefix-downgrade" ]; then
       fail="$fail SL-1: downgrade refused but prefix was created;"
-    elif ! grep -q 'disabled (in redirect)' "$WORK/check13-downgrade.log"; then
+    elif ! grep -qE 'disabled \(in redirect\)|Protocol "http" not supported or disabled' \
+         "$WORK/check13-downgrade.log"; then
+      # curl wording varies by version: older "disabled (in
+      # redirect)", 8.5 'Protocol "http" not supported or
+      # disabled in libcurl' -- both are the proto-redir pin.
       fail="$fail SL-1: downgrade refused but not by proto-redir pin (see check13-downgrade.log);"
     fi
     kill_procs

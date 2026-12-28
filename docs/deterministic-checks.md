@@ -3,7 +3,10 @@
 Lab.8 Lane B, mở rộng lab.9, siết tiếp lab.10, lab.11 đóng residual
 rửa claim của QC lab.10, lab.13 lane C đóng residual tiếp theo +
 thêm kiểm tra nhất quán phiên bản lab hiện tại, lab.14 lane C thêm
-khớp tuyệt đối size README với binary đóng gói. Mục đích: lỗi báo cáo lặp lại phải bị máy chặn, không
+khớp tuyệt đối size README với binary đóng gói, lab.15 lane C mở
+rộng quét tham chiếu phiên bản stale ra mọi README/docs, lab.16
+hợp nhất lane C đó + chuẩn hoá markup markdown trước khi xét
+claim phiên bản hiện tại (residual QC lab.15 trồng qua). Mục đích: lỗi báo cáo lặp lại phải bị máy chặn, không
 phụ thuộc trí nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
 
@@ -22,7 +25,7 @@ ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
 | Guard thương mại từng là lệnh chạy tay, dễ quên | Guard + self-test của nó chạy trong check tổng và CI |
 | Ngân sách size binary (broker/acme 6 MiB, client 3 MiB) chỉ kiểm ở CI ARM64 | Check tổng kiểm size ghi trong README và binary thật khi có `--bin-dir`; CI ARM64 gọi check này trên artifact vừa build |
 | Size đóng gói ghi trong README lệch khỏi binary thật mỗi vòng, chỉ integrator đo lại bằng tay mới phát hiện; check ngân sách cũ cho qua mọi số cũ nhỏ hơn trần (số stale vẫn "trong ngân sách") | Lab.14: khi có `--bin-dir`, size hiện tại ghi trong README vi/en phải khớp từng byte binary đóng gói stripped (`scripts/package.sh`); lệch 1 B là FAIL kèm delta. Binary build trực tiếp bằng cargo lệch đúng phần remap đường dẫn nên cũng FAIL — chủ đích, vì số README mô tả gói đóng gói. Self-test trồng lệch 1 B ở cả README vi lẫn en |
-| Link cài đặt lab.10 sống sót qua lab.11+lab.12 trong install/getting-started trong khi README đã lab.12; README còn gọi gói lab.10 là gói chưa ký hiện tại | Lab.13: README vi/en phải khớp `v0.1.0-lab.N` hiện tại, README/install/getting-started không được trỏ `0.1.0-lab.M` cũ (trừ dòng ghi rõ lịch sử/bản cũ), và claim "gói lab.M vẫn chưa ký" phải nêu đúng lab hiện tại |
+| Link cài đặt lab.10 sống sót qua lab.11+lab.12 trong install/getting-started trong khi README đã lab.12; README còn gọi gói lab.10 là gói chưa ký hiện tại | Lab.13: README vi/en phải khớp `v0.1.0-lab.N` hiện tại, README/install/getting-started không được trỏ `0.1.0-lab.M` cũ (trừ dòng ghi rõ lịch sử/bản cũ), và claim "gói lab.M vẫn chưa ký" phải nêu đúng lab hiện tại. Lab.15 lane C (integrator lab.14 phải sửa tay 16 tham chiếu stale còn sót sau khi README lên bản mới): nguồn sự thật là phiên bản trạng thái `v0.1.0-lab.N` đầu tiên trong README vi/en (không hardcode số lab trong checker); quét mọi file Markdown README + `docs/**` (và `CHANGELOG.md` nếu có) cho tham chiếu đầy đủ `0.1.0-lab.M`, claim gói vẫn chưa ký và claim hiện tại/mới nhất/current/latest nêu lab khác, kể cả docs đi trước README. Allowlist có lý do ghi trong checker: `docs/claim-register.md` + changelog là niên biểu, số cũ ở đó là chính bản ghi; dòng ghi rõ lịch sử/bản cũ được miễn; kể lịch sử tính năng trần ("từ lab.M", "lab.M thêm …", "như bản lab.M") không phải claim hiện tại nên vẫn qua. Lab.16 (QC độc lập lab.15 trồng 35 ca, bắt 14/35; residual mạnh nhất chưa khai là markup): chuẩn hoá markup markdown (** __ * _ ` ~~ và link text, gồm ảnh/link tham chiếu) thành văn bản trần trước khi xét cả ba dạng claim trên, không nới pattern nào — "Bản **hiện tại** là lab.M", "Bản hiện tại là `lab.M`", __/~~/link-text và gói **lab.M** vẫn chưa ký đều bị bắt, hiện hành kèm markup vẫn qua (+8 ca self-test, 174/174) |
 | Claim cấm trong claim-register nhưng chưa vào danh sách máy kiểm (miễn phí vĩnh viễn), cùng các claim sai ngoài danh sách: zero-downtime/không downtime, official release, E2EE/mã hóa đầu-cuối, unmetered, ready for production, available for purchase/for sale, buy/subscribe/mua ngay, 100% secure/bảo mật tuyệt đối, bank/military/enterprise-grade, guaranteed uptime/SLA 99.x, fastest/nhanh nhất, GDPR/SOC2 compliant, completely anonymous/no tracking, tốt nhất/best tunnel, bán hosted/now selling, đăng ký ngay, certified secure, và claim tính năng chưa có gia hạn/cấp tự động (reload nóng/hot reload từng bị cấm ở lane C khi lane A chưa có bằng chứng; integrator gỡ pattern đó khi lane A landing kèm test cert_reload, giữ cấm gia hạn/cấp tự động) | Lab.13 đưa tất cả vào danh sách claim cấm (phủ định quản trị cùng mệnh đề vẫn qua: "not an official release", "không tuyên bố miễn phí vĩnh viễn", "no hosted plan for sale"); quét thêm `packaging/**` (config/unit/hook mẫu là văn bản công khai) |
 | Rửa claim bằng chính tả/markup: bỏ dấu tiếng Việt (san sang production, dang ban, goi da ky so), chèn markdown/HTML/zero-width/gạch unicode vào giữa claim (production-**ready**, signed <b>packages</b>), phủ định đôi khẳng định claim (not not production-ready, không phải không sẵn sàng production), danh sách hai chấm phạm vi cho người khác (not yet available to anyone else:, chưa có ở đâu khác:), chủ thể đối thủ ngoài danh sách cũ (no other tunnel, không giải pháp nào khác), BLOCK trần sau dấu phẩy rửa claim của chính Tunnello (production-ready, BLOCK on trademark only) | Lab.13: pattern không dấu + phủ định chua/khong, chuẩn hoá markup/zero-width/gạch unicode/NBSP trước khi quét, phủ định đôi trực tiếp trước claim không còn miễn trừ, đầu danh sách hai chấm chứa anyone else/ở đâu khác/đối thủ không còn quản trị, mở rộng danh sách chủ thể đối thủ, BLOCK sau dấu phẩy chỉ miễn trừ khi có bên thứ ba được nêu trước claim (dạng tiền lệ đối thủ trung thực vẫn qua) |
 
@@ -47,7 +50,8 @@ scratch ngoài repo như các đợt lab trước):
   không so trực tiếp với số mới.
 - Licence (lab.9): biểu thức thật mỗi crate khai trong manifest,
   trích từ `cargo metadata` vào `scripts/sbom-licences.json`
-  (333/333 mục tại lock lab.13 hiện tại, gồm 7 crate workspace MIT);
+  (333/333 mục tại lock đang dùng, hợp nhất ở lab.13, gồm 7 crate
+  workspace MIT);
   cú pháp gạch chéo cũ của Cargo (`MIT/Apache-2.0`) chuẩn hoá thành
   `MIT OR Apache-2.0`; mã licence lạ bị từ chối cho tới khi người
   kiểm chứng thêm vào danh sách đã biết. Manifest lệch lock là lỗi
@@ -73,7 +77,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.15 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.16 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
@@ -88,8 +92,11 @@ python3 scripts/check-deterministic.py --bin-dir <thư-mục-bin-đóng-gói>
 python3 scripts/check-deterministic.py --bin-dir dist/arm64 --budget-only
 ```
 
-`--self-test` (156/156 tại lab.15 tích hợp, không đổi so lab.14
-tích hợp; 155/155 tại lane C lab.14;
+`--self-test` (174/174 tại lab.16, gồm +8 ca markup che claim
+stale/hiện tại/chưa ký + hiện hành kèm markup vẫn qua; 166/166
+tại branch lab.15 lane C `lab15-c` trước khi hợp nhất lab.16,
+gồm +10 ca stale-lab mọi docs; 156/156 tại lab.15 tích
+hợp trên main, không đổi so lab.14 tích hợp; 155/155 tại lane C lab.14;
 152/152 tại lab.13 tích hợp; 82/82 tại
 lab.11) trồng từng lỗi (số package sai, size README lệch 1 B so
 binary đóng gói ở cả vi/en, claim cấm gồm "băng thông
@@ -97,7 +104,12 @@ vô hạn"/"miễn phí vĩnh viễn"/zero-downtime/official release/E2EE
 và các claim lab.13 ở bảng trên, "rửa claim" bằng phủ định đoạn
 dài/xa/ô bảng khác/chưa-trần hai chấm/chủ thể đối thủ/BLOCK không
 phải nhãn/idiom chưa-từng-dễ/phủ định đôi/markup chèn giữa claim/
-bỏ dấu tiếng Việt/BLOCK trần sau dấu phẩy, link phiên bản lab cũ,
+bỏ dấu tiếng Việt/BLOCK trần sau dấu phẩy, link phiên bản lab cũ
+ở mọi docs (lab.15: stale ở faq/acme, claim hiện tại vi/en, docs
+đi trước README; allowlist niên biểu/changelog, nhãn lịch sử, kể
+lịch sử tính năng và phiên bản hiện hành ở mọi docs vẫn qua;
+lab.16: claim che bằng **hiện tại**/`lab.M`/__ ~~ link text bị
+bắt, hiện hành kèm markup vẫn qua),
 số OSV cũ, lệch số test vi/en, binary quá ngân sách, SBOM bị cắt
 component/mất DESCRIBES/licence bị đổi thành NOASSERTION,
 requirements validator thiếu hash) và chứng minh check bắt được,
@@ -123,8 +135,23 @@ README/docs/packaging/scripts/Cargo.lock) + bước size trong
   danh sách kèm self-test khi phát hiện), phủ định đôi cách xa
   claim hơn vài từ vẫn qua, và phủ định cú pháp quản trị claim
   nhưng ý nghĩa khác vẫn qua oan được — QC người vẫn phải đọc
-  diff claim mới. Kiểm tra phiên bản chỉ phủ README/install/
-  getting-started; số test vẫn từ lượt QC thật, size chỉ khớp
+  diff claim mới. Kiểm tra phiên bản stale (lab.15, chuẩn hoá
+  markup markdown lab.16) phủ mọi README/docs nhưng vẫn là danh
+  sách dạng đóng xét từng dòng: tham chiếu trần không kèm marker
+  hiện tại/chưa ký (heading trạng thái của lab cũ, khoảng
+  lab.A–lab.M kết thúc ở lab cũ, số gắn với lab cũ) vẫn qua;
+  đồng nghĩa ngoài danh sách marker (hiện nay/cập nhật nhất/đang
+  dùng/newest/currently, không dấu) vẫn qua; claim hiện tại bị
+  ngắt dòng giữa marker và số lab, marker cách xa số, hoặc che
+  bằng HTML/entity/zero-width chèn giữa marker và số (chuẩn hoá
+  lab.16 chỉ gỡ markup markdown ** __ * _ ` ~~ + link text)
+  vẫn qua; nhãn lịch sử lạm dụng cùng dòng với claim hiện tại
+  sai vẫn được miễn; claim vẫn-chưa-ký biến thể marker cách xa
+  hoặc đảo thứ tự vẫn qua; cả hai README cùng stale thì nguồn
+  sự thật cũng stale nên máy không bắt được; file niên biểu
+  trong allowlist có thể giấu claim hiện tại sai; file ngoài
+  phạm vi quét (không phải Markdown README/docs) không được
+  xét — QC người vẫn đọc diff. Số test vẫn từ lượt QC thật, size chỉ khớp
   tuyệt đối khi chạy kèm `--bin-dir` binary đóng gói (không có
   `--bin-dir` thì chỉ kiểm trần ngân sách).
 - Validator chứng minh SBOM hợp lệ về cấu trúc/ngữ nghĩa theo
