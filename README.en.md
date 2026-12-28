@@ -18,10 +18,15 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.14`, not an official release.**
-> Internal verification: 520 workspace tests passed independent QC
-> in lab.14 (520/0/0, 45 suites; deterministic self-test 156/156;
-> lab.13 was 515/0/0, 45 suites, self-test 152/152), SIGHUP
+> **Status: lab/preview `v0.1.0-lab.15`, not an official release.**
+> Internal verification: 523 workspace tests passed independent QC
+> in lab.15 (523/0/0, 45 suites; deterministic self-test 156/156;
+> lab.14 was 520/0/0, 45 suites, self-test 156/156), fail-closed
+> cert/key file size caps (cert chain 256 KiB, key 64 KiB,
+> enforced while reading at startup/poll/SIGHUP on every slot),
+> an opt-in export-hook reload ack read from the loopback
+> generation gauge (timeout/baseline failure exits nonzero, no
+> false success), SIGHUP
 > immediate certificate reload with a generation ack, independent
 > per-slot hot reload (ws / default HTTPS / each custom domain /
 > admin), path-free reload errors, parent-domain wildcard for a
@@ -74,7 +79,9 @@ is configured). No inbound router ports, no static IP client-side.
   bad/expired/mismatched/wrong-SAN candidate keeps the old
   certificate) + 45/14/3-day expiry warnings; lab.14 adds SIGHUP
   immediate reload with a generation ack, independent per-slot
-  reload and path-free reload errors — ACME for custom
+  reload and path-free reload errors; lab.15 adds the 256/64 KiB
+  cert/key size caps plus the opt-in export-hook reload-ack
+  verification (loopback only) — ACME for custom
   domains is still mock/lab, with no automatic issuance/renewal
   and no real certificate yet;
   lab.5 adds stub-resolver DNSSEC
@@ -107,7 +114,7 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.14)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.15)**:
   package counts in the README are recomputed from `Cargo.lock`,
   forbidden claims (lab.11: the negation must govern the claim
   within its clause, within 100 characters — an unrelated negation
@@ -125,7 +132,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.14 package itself is still unsigned
+  rejected; the lab.15 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -148,11 +155,11 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.14 integrated binaries (packaged with
+reconnect 0.58 s. Stripped lab.15 integrated binaries (packaged with
 `scripts/package.sh`, checker `--bin-dir` matches these numbers
-byte for byte): broker 5,347,152 B (6 MiB budget; lab.13
-integrated 5,336,144 B, +11,008 B net = lane A SIGHUP/generation
-ack, partly offset by lane B path-free reload errors), client
+byte for byte): broker 5,343,312 B (6 MiB budget; lab.14
+integrated 5,347,152 B, -3,840 B net = capped cert/key reads
+replacing unbounded `fs::read`), client
 2,213,336 B (3 MiB budget, unchanged), acme 2,855,944 B
 (unchanged). Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
@@ -181,8 +188,9 @@ operator-supplied files exists since lab.12, but there is no LE
 staging/production certificate yet, and no automatic
 issuance/renewal for custom domains; certificate hot reload +
 45/14/3-day expiry warnings exist since lab.13 and SIGHUP with a
-generation ack for the export hook exists in lab.14, but
-there is no real certificate yet); real dashboard
+generation ack for the export hook exists in lab.14 and lab.15
+adds cert/key size caps plus the opt-in hook ack verification,
+but there is no real certificate yet); real dashboard
 TLS + UI acceptance on real devices; HA across
 two real machines + WSS over the Internet; a real IdP;
 billing + opening the portal to real customers (real SMTP/terms/legal); local DNSSEC validation/DoH/DoT (lab.6 only rehearsed classification over DoH to real resolvers; the binary against a real zone is still BLOCKED); trademark + legal/accounting review (lab.7 public search found a same-name prior Tunnello VPN by Tunnello SAS, France, since 2016 and an active Tunnelo.app one letter away — registries not yet fully searched, no legal conclusion, hosted sale/brand investment BLOCKED until lawyer clearance; see claim register);

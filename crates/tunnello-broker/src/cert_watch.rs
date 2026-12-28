@@ -18,6 +18,13 @@
 //!   wildcard for the HTTPS default, the domain for a custom slot;
 //!   slots without a known name skip this check).
 //!
+//! Both PEM files are read under a hard size cap (cert chain
+//! 256 KiB, private key 64 KiB — see `MAX_CERT_PEM_BYTES` /
+//! `MAX_KEY_PEM_BYTES`): the read itself is bounded, so an oversized
+//! file is rejected fail-closed without ever being loaded whole
+//! into memory, at startup and on every reload/hash poll, for every
+//! slot (lab.15 lane A, closing the lab.14 residual).
+//!
 //! Any failure keeps the previous certificate serving, records the
 //! error for doctor/dashboard, bumps the reload-failed metric and logs
 //! a warning with the fixed slot label only (no hostname, path or key
@@ -73,6 +80,8 @@
 //! they can never race a swap.
 
 use std::fs;
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use sha2::{Digest, Sha256};
@@ -256,6 +265,72 @@ fn hash_pair(cert_pem: &[u8], key_pem: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Hard cap on the cert-chain PEM file, enforced while reading.
+///
+/// Sizing (measured with openssl on the build host, 2026-12-28):
+/// a self-signed RSA-4096 leaf PEM is 1,826 B, so a 3-certificate
+/// RSA-4096 chain (leaf + intermediate + root, larger than a
+/// typical public-CA fullchain) is 5,478 B. 256 KiB is ~47x that
+/// chain — room for ~140 RSA-4096 certificates, far beyond any
+/// real chain — while bounding one slot's read to a quarter
+/// megabyte no matter what the operator (or a broken export hook)
+/// leaves on disk.
+pub(crate) const MAX_CERT_PEM_BYTES: u64 = 256 * 1024;
+
+/// Hard cap on the private-key PEM file, enforced while reading.
+/// Measured RSA-4096 key PEM is 3,268 B (EC P-256: 241 B), so
+/// 64 KiB is ~20x the largest key type in normal use.
+pub(crate) const MAX_KEY_PEM_BYTES: u64 = 64 * 1024;
+
+/// Why a capped PEM read failed. Carries no path or file content,
+/// so callers can put it straight into the fixed-category error
+/// strings that reach the log / `cert_status()` / dashboard.
+enum CappedReadError {
+    Io(std::io::ErrorKind),
+    TooLarge,
+}
+
+/// Read at most `cap + 1` bytes of `path`; anything larger is
+/// `TooLarge` without reading (or allocating) the rest. The bound
+/// holds even if the file grows mid-read: the loop never requests
+/// past `cap + 1` bytes total, in fixed 8 KiB chunks.
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, CappedReadError> {
+    let mut file = fs::File::open(path).map_err(|e| CappedReadError::Io(e.kind()))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        // One byte past the cap is enough to prove oversize.
+        let want = ((cap + 1) - buf.len() as u64).min(chunk.len() as u64) as usize;
+        if want == 0 {
+            return Err(CappedReadError::TooLarge);
+        }
+        let n = file
+            .read(&mut chunk[..want])
+            .map_err(|e| CappedReadError::Io(e.kind()))?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() as u64 > cap {
+            return Err(CappedReadError::TooLarge);
+        }
+    }
+}
+
+/// Fixed-category message for a capped-read failure of one file
+/// kind (`cert` / `key`), optionally prefixed with the slot label.
+/// Never contains the path or any file content.
+fn capped_read_error(label: Option<&str>, kind: &str, cap: u64, err: &CappedReadError) -> String {
+    let detail = match err {
+        CappedReadError::Io(kind_err) => format!("cannot read {kind} file ({kind_err:?})"),
+        CappedReadError::TooLarge => format!("{kind} file exceeds size limit ({cap} bytes)"),
+    };
+    match label {
+        Some(label) => format!("{label}: {detail}"),
+        None => detail,
+    }
+}
+
 /// Read + parse + key-match a cert/key pair from disk. Validity and
 /// SAN rules are the caller's (startup forgiving, reload strict).
 ///
@@ -267,11 +342,17 @@ fn hash_pair(cert_pem: &[u8], key_pem: &[u8]) -> [u8; 32] {
 /// can still tell a missing file from an unreadable one.
 fn load_pair(label: &str, tls: &TlsConfig) -> Result<LoadedPair, BrokerError> {
     use rustls::pki_types::pem::PemObject as _;
-    let cert_pem = fs::read(&tls.cert_pem).map_err(|e| {
-        BrokerError::Tls(format!("{label}: cannot read cert file ({:?})", e.kind()))
+    let cert_pem = read_capped(&tls.cert_pem, MAX_CERT_PEM_BYTES).map_err(|e| {
+        BrokerError::Tls(capped_read_error(
+            Some(label),
+            "cert",
+            MAX_CERT_PEM_BYTES,
+            &e,
+        ))
     })?;
-    let key_pem = fs::read(&tls.key_pem)
-        .map_err(|e| BrokerError::Tls(format!("{label}: cannot read key file ({:?})", e.kind())))?;
+    let key_pem = read_capped(&tls.key_pem, MAX_KEY_PEM_BYTES).map_err(|e| {
+        BrokerError::Tls(capped_read_error(Some(label), "key", MAX_KEY_PEM_BYTES, &e))
+    })?;
     let source_hash = hash_pair(&cert_pem, &key_pem);
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(&cert_pem)
@@ -461,11 +542,16 @@ impl CertSlot {
         // (files briefly missing mid-rotation) is a rejected
         // candidate, counted/logged once per distinct error on the
         // poll path and once per explicit signal.
-        let raw = match (fs::read(&self.tls.cert_pem), fs::read(&self.tls.key_pem)) {
-            (Ok(cert), Ok(key)) => Ok(hash_pair(&cert, &key)),
-            // Kind only, never the path (see `load_pair`).
-            (Err(e), _) => Err(format!("cannot read cert file ({:?})", e.kind())),
-            (_, Err(e)) => Err(format!("cannot read key file ({:?})", e.kind())),
+        // Capped reads here too: this hash check runs every poll, so
+        // an oversized file must be rejected from the bounded read
+        // alone, never hashed whole. Kind/limit only, never the
+        // path or content (see `load_pair`).
+        let raw = match read_capped(&self.tls.cert_pem, MAX_CERT_PEM_BYTES) {
+            Err(e) => Err(capped_read_error(None, "cert", MAX_CERT_PEM_BYTES, &e)),
+            Ok(cert) => match read_capped(&self.tls.key_pem, MAX_KEY_PEM_BYTES) {
+                Err(e) => Err(capped_read_error(None, "key", MAX_KEY_PEM_BYTES, &e)),
+                Ok(key) => Ok(hash_pair(&cert, &key)),
+            },
         };
         let candidate_hash = match raw {
             Ok(hash) => hash,
@@ -838,5 +924,98 @@ mod tests {
             vec!["tunnels.test"],
             "wildcard alone does not cover the apex"
         );
+    }
+
+    /// Lab.15 lane A: the capped reader accepts exactly the cap,
+    /// rejects cap+1, and reports a missing file by kind only.
+    #[test]
+    fn read_capped_boundary_and_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-cert-cap-{}-{}",
+            std::process::id(),
+            MAX_CERT_PEM_BYTES
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fullchain.pem");
+
+        std::fs::write(&path, vec![b'a'; MAX_CERT_PEM_BYTES as usize]).unwrap();
+        let buf = match read_capped(&path, MAX_CERT_PEM_BYTES) {
+            Ok(buf) => buf,
+            Err(_) => panic!("exactly-at-cap file must read"),
+        };
+        assert_eq!(buf.len() as u64, MAX_CERT_PEM_BYTES);
+
+        std::fs::write(&path, vec![b'a'; MAX_CERT_PEM_BYTES as usize + 1]).unwrap();
+        assert!(matches!(
+            read_capped(&path, MAX_CERT_PEM_BYTES),
+            Err(CappedReadError::TooLarge)
+        ));
+
+        // Far over the cap: still TooLarge (bounded read, the rest
+        // is never consumed into memory).
+        std::fs::write(&path, vec![b'a'; MAX_CERT_PEM_BYTES as usize * 8]).unwrap();
+        assert!(matches!(
+            read_capped(&path, MAX_CERT_PEM_BYTES),
+            Err(CappedReadError::TooLarge)
+        ));
+
+        assert!(matches!(
+            read_capped(&dir.join("absent.pem"), MAX_KEY_PEM_BYTES),
+            Err(CappedReadError::Io(std::io::ErrorKind::NotFound))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lab.15 lane A: oversized cert and oversized key are each
+    /// rejected by `load_pair` (startup + reload share it, every
+    /// slot) with a fixed-category error — marker planted in the
+    /// directory name and file content must not surface.
+    #[test]
+    fn load_pair_rejects_oversized_cert_and_key_cleanly() {
+        let marker = "OVERSIZE-SECRET-MARKER";
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-cert-oversize-{marker}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tls = TlsConfig {
+            cert_pem: dir.join("fullchain.pem"),
+            key_pem: dir.join("privkey.pem"),
+        };
+
+        // Oversized cert (marker repeated past the cap), small key.
+        let big_cert = marker.repeat(MAX_CERT_PEM_BYTES as usize / marker.len() + 1);
+        assert!(big_cert.len() as u64 > MAX_CERT_PEM_BYTES);
+        std::fs::write(&tls.cert_pem, &big_cert).unwrap();
+        std::fs::write(&tls.key_pem, "not a key").unwrap();
+        let err = match load_pair("ws", &tls) {
+            Ok(_) => panic!("oversized cert must refuse"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("ws: cert file exceeds size limit (262144 bytes)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+        assert!(!err.contains("fullchain"), "path leaked: {err}");
+
+        // Small cert, oversized key: key cap is its own, tighter.
+        std::fs::write(&tls.cert_pem, "not a cert").unwrap();
+        let big_key = marker.repeat(MAX_KEY_PEM_BYTES as usize / marker.len() + 1);
+        assert!(big_key.len() as u64 > MAX_KEY_PEM_BYTES);
+        std::fs::write(&tls.key_pem, &big_key).unwrap();
+        let err = match load_pair("admin", &tls) {
+            Ok(_) => panic!("oversized key must refuse"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("admin: key file exceeds size limit (65536 bytes)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+        assert!(!err.contains("privkey"), "path leaked: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
