@@ -110,7 +110,17 @@ pub fn load_secret_file(path: &Path) -> Result<SecretString> {
             });
         }
     }
-    let contents = std::fs::read_to_string(path).map_err(|e| AcmeError::io(path, e))?;
+    // Size-capped while reading (lab.17 lane A); the error is a
+    // fixed category with no path or content.
+    let contents =
+        crate::capped_file::read_capped_string(path, crate::capped_file::MAX_SECRET_FILE_BYTES)
+            .map_err(|e| {
+                AcmeError::Secret(crate::capped_file::capped_error_message(
+                    "secret",
+                    crate::capped_file::MAX_SECRET_FILE_BYTES,
+                    &e,
+                ))
+            })?;
     SecretString::new(contents)
 }
 
@@ -186,5 +196,40 @@ mod tests {
         assert!(reject_secret_argv(["--token", "x"]).is_err());
         assert!(reject_secret_argv(["--api-key=x"]).is_err());
         assert!(reject_secret_argv(["--dns-token-file", "/run/secrets/t"]).is_ok());
+    }
+    /// Lab.17 lane A: an oversized secret file is rejected
+    /// from the bounded read, cleanly; a normal one still loads.
+    #[test]
+    fn oversized_secret_file_rejected_cleanly() {
+        let marker = "OVERSIZE-OPERATOR-MARKER";
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-acme-secret-caps-{marker}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dns-token");
+        std::fs::write(&path, marker.repeat(64 * 1024 / marker.len() + 1)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err = load_secret_file(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("secret file exceeds size limit (65536 bytes)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+        assert!(!err.contains("dns-token"), "path leaked: {err}");
+
+        std::fs::write(&path, "dns-token-value\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(load_secret_file(&path).unwrap().expose(), "dns-token-value");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -72,9 +72,32 @@ impl CertStore {
         if !paths.cert.exists() || !paths.key.exists() {
             return Ok(None);
         }
-        let cert =
-            std::fs::read_to_string(&paths.cert).map_err(|e| AcmeError::io(&paths.cert, e))?;
-        let key = std::fs::read_to_string(&paths.key).map_err(|e| AcmeError::io(&paths.key, e))?;
+        // Same caps the broker applies to this pair (lab.15 /
+        // lab.17 lane A): acme never accepts a pair the broker
+        // would refuse, and neither file is loaded whole when
+        // oversized. Errors carry no path or content.
+        let cert = crate::capped_file::read_capped_string(
+            &paths.cert,
+            crate::capped_file::MAX_CERT_PEM_BYTES,
+        )
+        .map_err(|e| {
+            AcmeError::Certificate(crate::capped_file::capped_error_message(
+                "cert",
+                crate::capped_file::MAX_CERT_PEM_BYTES,
+                &e,
+            ))
+        })?;
+        let key = crate::capped_file::read_capped_string(
+            &paths.key,
+            crate::capped_file::MAX_KEY_PEM_BYTES,
+        )
+        .map_err(|e| {
+            AcmeError::Certificate(crate::capped_file::capped_error_message(
+                "key",
+                crate::capped_file::MAX_KEY_PEM_BYTES,
+                &e,
+            ))
+        })?;
         Ok(Some((cert, key)))
     }
 
@@ -133,7 +156,17 @@ impl CertStore {
         }
         // Fail closed if the credentials file became group/world readable.
         check_mode_0600(&path)?;
-        let contents = std::fs::read_to_string(&path).map_err(|e| AcmeError::io(&path, e))?;
+        let contents = crate::capped_file::read_capped_string(
+            &path,
+            crate::capped_file::MAX_ACCOUNT_CREDENTIALS_BYTES,
+        )
+        .map_err(|e| {
+            AcmeError::Secret(crate::capped_file::capped_error_message(
+                "account credentials",
+                crate::capped_file::MAX_ACCOUNT_CREDENTIALS_BYTES,
+                &e,
+            ))
+        })?;
         Ok(Some(contents))
     }
 
@@ -365,6 +398,47 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["secret.txt"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    /// Lab.17 lane A: installed cert/key and account
+    /// credentials are size-capped while reading, cleanly.
+    #[test]
+    fn oversized_installed_pair_and_account_rejected_cleanly() {
+        let marker = "OVERSIZE-OPERATOR-MARKER";
+        let dir = temp_dir("caps");
+        let store = CertStore::new(dir.clone());
+        let paths = store.install("CERT-1", "KEY-1").unwrap();
+        assert!(store.load_current().unwrap().is_some());
+
+        std::fs::write(&paths.cert, marker.repeat(256 * 1024 / marker.len() + 1)).unwrap();
+        let err = store.load_current().unwrap_err().to_string();
+        assert!(
+            err.contains("cert file exceeds size limit (262144 bytes)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+        assert!(!err.contains("fullchain"), "path leaked: {err}");
+
+        std::fs::write(&paths.cert, "CERT-1").unwrap();
+        std::fs::write(&paths.key, marker.repeat(64 * 1024 / marker.len() + 1)).unwrap();
+        let err = store.load_current().unwrap_err().to_string();
+        assert!(
+            err.contains("key file exceeds size limit (65536 bytes)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+        assert!(!err.contains("privkey"), "path leaked: {err}");
+
+        store
+            .save_account_credentials(&marker.repeat(256 * 1024 / marker.len() + 1))
+            .unwrap();
+        let err = store.load_account_credentials().unwrap_err().to_string();
+        assert!(
+            err.contains("account credentials file exceeds size limit (262144 bytes)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+
         std::fs::remove_dir_all(dir).ok();
     }
 }

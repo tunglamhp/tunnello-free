@@ -32,6 +32,8 @@
 
 #![forbid(unsafe_code)]
 
+mod capped_file;
+pub use capped_file::MAX_TOKEN_FILE_BYTES;
 pub mod connect;
 pub mod doctor;
 
@@ -507,17 +509,39 @@ pub fn token_from_file(path: &std::path::Path) -> Result<Token> {
             }
         }
     }
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        ClientError::Config(format!("cannot read token file {}: {e}", path.display()))
-    })?;
+    // Size-capped while reading (lab.17 lane A); the error
+    // carries no path or content.
+    let raw =
+        capped_file::read_capped_string(path, capped_file::MAX_TOKEN_FILE_BYTES).map_err(|e| {
+            ClientError::Config(capped_file::capped_error_message(
+                "token",
+                capped_file::MAX_TOKEN_FILE_BYTES,
+                &e,
+            ))
+        })?;
     parse_token_str(&raw)
 }
 
-pub fn token_from_reader<R: Read>(mut reader: R) -> Result<Token> {
-    let mut raw = String::new();
-    reader
-        .read_to_string(&mut raw)
-        .map_err(|e| ClientError::Config(format!("cannot read token from stdin: {e}")))?;
+pub fn token_from_reader<R: Read>(reader: R) -> Result<Token> {
+    // Bounded like the token file (lab.17 lane A): never read
+    // more than the cap + 1 byte from stdin.
+    let bytes = capped_file::read_capped_reader(reader, capped_file::MAX_TOKEN_FILE_BYTES)
+        .map_err(|e| {
+            ClientError::Config(match e {
+                capped_file::CappedReadError::TooLarge => format!(
+                    "token từ stdin vượt giới hạn kích thước ({} byte) — từ chối",
+                    capped_file::MAX_TOKEN_FILE_BYTES
+                ),
+                capped_file::CappedReadError::Io(kind) => {
+                    format!("không đọc được token từ stdin ({kind:?})")
+                }
+                capped_file::CappedReadError::InvalidUtf8 => {
+                    "token từ stdin không phải UTF-8 hợp lệ".to_string()
+                }
+            })
+        })?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|_| ClientError::Config("token từ stdin không phải UTF-8 hợp lệ".into()))?;
     parse_token_str(&raw)
 }
 
@@ -818,25 +842,29 @@ fn build_tls_connector(config: &ClientConfig, server: &ParsedServer) -> Result<O
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(ca_path) = &config.ca_pem {
-            let pem = std::fs::read(ca_path).map_err(|e| {
-                ClientError::Config(format!("cannot read CA file {}: {e}", ca_path.display()))
-            })?;
+            let pem =
+                capped_file::read_capped(ca_path, capped_file::MAX_CA_PEM_BYTES).map_err(|e| {
+                    ClientError::Config(capped_file::capped_error_message(
+                        "CA",
+                        capped_file::MAX_CA_PEM_BYTES,
+                        &e,
+                    ))
+                })?;
             use rustls::pki_types::pem::PemObject as _;
             let mut added = 0usize;
             for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&pem) {
-                let cert = cert.map_err(|e| {
-                    ClientError::Config(format!("bad CA PEM in {}: {e}", ca_path.display()))
+                let cert = cert.map_err(|_| {
+                    ClientError::Config("file CA không phải PEM chứng chỉ hợp lệ".into())
                 })?;
-                roots.add(cert).map_err(|e| {
-                    ClientError::Config(format!("bad CA certificate in {}: {e}", ca_path.display()))
+                roots.add(cert).map_err(|_| {
+                    ClientError::Config("chứng chỉ CA trong file không dùng được".into())
                 })?;
                 added += 1;
             }
             if added == 0 {
-                return Err(ClientError::Config(format!(
-                    "no certificates found in CA file {}",
-                    ca_path.display()
-                )));
+                return Err(ClientError::Config(
+                    "file CA không chứa chứng chỉ nào".into(),
+                ));
             }
         }
         builder.with_root_certificates(roots).with_no_client_auth()
@@ -2141,5 +2169,50 @@ mod tests {
         config.ping_interval = Duration::from_secs(20);
         config.silence_timeout = Duration::from_secs(20);
         assert!(validate_config(&config).is_err());
+    }
+    /// Lab.17 lane A: token file, token stdin reader and CA
+    /// file are size-capped while reading, with clean errors.
+    #[test]
+    fn oversized_token_and_ca_rejected_cleanly() {
+        let marker = "OVERSIZE-OPERATOR-MARKER";
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-client-caps-{marker}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let token_path = dir.join("token.txt");
+        std::fs::write(&token_path, marker.repeat(64 * 1024 / marker.len() + 1)).unwrap();
+        let err = token_from_file(&token_path).unwrap_err().to_string();
+        assert!(
+            err.contains("file token vượt giới hạn kích thước (65536 byte)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+        assert!(!err.contains("token.txt"), "path leaked: {err}");
+
+        // Unbounded stdin-shaped reader stops at the cap.
+        let err = token_from_reader(std::io::repeat(b'x'))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("vượt giới hạn kích thước"), "{err}");
+
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, marker.repeat(1024 * 1024 / marker.len() + 1)).unwrap();
+        let mut config = test_config();
+        config.ca_pem = Some(ca_path);
+        let server = parse_server_url(&config.server_url).unwrap();
+        let err = match build_tls_connector(&config, &server) {
+            Ok(_) => panic!("oversized CA must refuse"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("file CA vượt giới hạn kích thước (1048576 byte)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+        assert!(!err.contains("ca.pem"), "path leaked: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

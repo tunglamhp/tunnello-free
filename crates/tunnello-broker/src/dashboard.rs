@@ -107,6 +107,16 @@ pub struct DashboardConfig {
     /// TLS material for the admin listener. Required for any
     /// non-loopback bind; also forces the `Secure` cookie flag.
     pub tls: Option<TlsConfig>,
+    /// Expected DNS names for the admin certificate (lab.17 lane
+    /// B): the concrete host(s) operators dial. When non-empty, a
+    /// hot-reload candidate whose leaf SANs do not cover every
+    /// name (exact, or a single-label wildcard covering it) is
+    /// rejected fail-closed and the previous certificate keeps
+    /// serving; startup only warns. Empty (default) = no SAN
+    /// expectation, as before. Setting names without `tls`
+    /// refuses startup. CLI: `--admin-tls-expected-name`
+    /// (repeatable).
+    pub tls_expected_names: Vec<String>,
     /// Set the `Secure` cookie flag even on a plain listener, for a
     /// deployment where a TLS-terminating proxy fronts the dashboard.
     pub secure_cookie: bool,
@@ -162,6 +172,7 @@ impl DashboardConfig {
             password_hash,
             password_file: None,
             tls: None,
+            tls_expected_names: Vec::new(),
             secure_cookie: false,
             session_ttl: Duration::from_secs(8 * 60 * 60),
             demo_label: false,

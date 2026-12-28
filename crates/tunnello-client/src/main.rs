@@ -12,8 +12,24 @@ use tunnello_client::connect::{
 use tunnello_client::doctor::{run_doctor_cli, Check, DoctorOptions, Fix, Status, DOCTOR_HELP};
 use tunnello_client::{
     connect_once, load_token, parse_args, run_client, run_client_with_events, CancellationToken,
-    CliAction, ClientError, ClientEvent, HELP,
+    CliAction, ClientError, ClientEvent, HELP, MAX_TOKEN_FILE_BYTES,
 };
+
+/// Token from stdin, bounded like the token file (lab.17
+/// lane A): at most `MAX_TOKEN_FILE_BYTES + 1` bytes are read;
+/// oversize/empty/unreadable all return `None` for the caller
+/// to report with its fixed message (no content echoed).
+fn read_token_stdin() -> Option<String> {
+    let mut raw = String::new();
+    std::io::stdin()
+        .take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_TOKEN_FILE_BYTES || raw.trim().is_empty() {
+        return None;
+    }
+    Some(raw)
+}
 
 #[tokio::main]
 async fn main() {
@@ -162,7 +178,17 @@ async fn cmd_connect(args: &[String]) -> i32 {
         eprint!("Dán mã kết nối (tnlc1.…) hoặc link người vận hành gửi, rồi Enter: ");
         let _ = std::io::stderr().flush();
         let mut line = String::new();
-        if input.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+        // Bounded paste read (lab.17 lane A): a connect code is
+        // a few hundred bytes; never buffer an unbounded line.
+        if input
+            .by_ref()
+            .take(MAX_TOKEN_FILE_BYTES + 1)
+            .read_line(&mut line)
+            .unwrap_or(0)
+            == 0
+            || line.trim().is_empty()
+            || line.len() as u64 > MAX_TOKEN_FILE_BYTES
+        {
             eprintln!(
                 "tunnello-client connect: chưa có mã và chưa có cấu hình đã lưu. \
                  Xin mã từ người vận hành (lệnh `tunnello-client code` phía họ)."
@@ -351,11 +377,10 @@ async fn cmd_doctor(args: &[String]) -> i32 {
         }
     }
     if token_stdin {
-        let mut raw = String::new();
-        if std::io::stdin().read_to_string(&mut raw).is_err() || raw.trim().is_empty() {
+        let Some(raw) = read_token_stdin() else {
             eprintln!("tunnello-client doctor: không đọc được token từ stdin");
             return 2;
-        }
+        };
         opts.new_token = Some(raw.trim().to_string());
     }
 
@@ -543,11 +568,10 @@ fn cmd_code(args: &[String]) -> i32 {
         );
         return 2;
     }
-    let mut raw_token = String::new();
-    if std::io::stdin().read_to_string(&mut raw_token).is_err() {
+    let Some(raw_token) = read_token_stdin() else {
         eprintln!("tunnello-client code: không đọc được token từ stdin");
         return 2;
-    }
+    };
     let bundle = ConnectBundle {
         v: 1,
         server,

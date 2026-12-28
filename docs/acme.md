@@ -14,8 +14,10 @@ parse/khớp key/còn hạn/SAN, fail-closed giữ cert cũ — mục 5);
 (hoặc `systemctl reload`, unit mẫu có `ExecReload`) thì broker nạp
 ngay không chờ poll và ack bằng dòng log
 `SIGHUP cert reload ack: <slot>=reloaded|unchanged|rejected generation=<n>`
-cùng gauge `tunnello_cert_generation` + counter
-`tunnello_cert_reloads_total`. Gia hạn là export cặp mới rồi SIGHUP
+cùng gauge tổng `tunnello_cert_generation`, gauge theo từng slot
+`tunnello_cert_slot_generation{slot}` (lab.17 lane B; slot tên miền
+riêng đánh số theo thứ tự cấu hình, không bao giờ theo tên miền,
+trần cardinality cứng) + counter `tunnello_cert_reloads_total`. Gia hạn là export cặp mới rồi SIGHUP
 (không SIGHUP thì broker tự nhận trong tối đa hai chu kỳ poll),
 không restart, kết nối đang mở không bị cắt. Chưa có control
 socket. Tài liệu này là điều kiện vận hành
@@ -214,10 +216,13 @@ reload (gia hạn không kẹt vì metrics sập) nhưng báo `UNVERIFIED`.
 Giới hạn nói thẳng: `/metrics` chỉ miễn session cho peer loopback
 và không có token auth, nên URL ack bắt buộc host loopback
 (`127.0.0.1`/`[::1]`/`localhost`, cần `--admin-bind` loopback và
-`curl` trong PATH của user ACME); gauge là **tổng mọi slot** nên
-reload đồng thời của slot khác có thể làm generation tăng thay
-slot export (counter `failed` tăng kèm sẽ được cảnh báo, vẫn cần
-đọc ack log để chắc per-slot); export lại đúng cặp đang phục vụ
+`curl` trong PATH của user ACME); hook vẫn scrape gauge **tổng mọi
+slot** nên reload đồng thời của slot khác có thể làm generation
+tăng thay slot export (counter `failed` tăng kèm sẽ được cảnh báo;
+từ lab.17 lane B operator/Prometheus đọc được gauge per-slot
+`tunnello_cert_slot_generation{slot}` để chắc chắn đúng slot, và
+ack log cũng phân biệt `https-custom-<chỉ số>`, nhưng hook chưa
+chuyển sang scrape per-slot); export lại đúng cặp đang phục vụ
 (unchanged) không làm generation tăng nên ack sẽ timeout — đó là
 fail-closed có chủ đích, kiểm ack log thấy `unchanged` thì cặp đã
 phục vụ sẵn; broker restart giữa cửa sổ ack có thể báo
@@ -277,9 +282,10 @@ rủi ro; mặc định yêu cầu uid khác nhau.
   đã ghi xong); mọi kiểm tra còn lại giống hệt đường poll.
 - Ack quan sát được, mỗi tín hiệu đúng một kết cục cho mỗi slot:
   dòng log `SIGHUP cert reload ack: <slot>=reloaded|unchanged|rejected generation=<n>`
-  (slot là nhãn cố định `ws`/`https-default`/`https-custom`/`admin`,
-  không hostname), generation mỗi slot bắt đầu 1 và +1 mỗi lần swap
-  thành công, gauge `tunnello_cert_generation` (tổng generation),
+  (slot là `ws`/`https-default`/`https-custom-<chỉ số cấu hình>`/
+  `admin`, không hostname), generation mỗi slot bắt đầu 1 và +1 mỗi
+  lần swap thành công, gauge `tunnello_cert_generation` (tổng) +
+  `tunnello_cert_slot_generation{slot}` (từng slot, lab.17 lane B),
   counter `tunnello_cert_reloads_total{result}`, doctor/dashboard
   nêu lỗi nạp gần nhất. Từ lab.15 hook tự thực hiện hợp đồng này
   khi opt-in `TUNNELLO_BROKER_RELOAD_ACK_URL` (loopback `/metrics`):
@@ -294,6 +300,12 @@ rủi ro; mặc định yêu cầu uid khác nhau.
   ack); đường poll vẫn không đếm lặp cùng file hỏng giữa các tín
   hiệu. SIGHUP không bao giờ tắt broker.
 - Kết nối đang mở không bị cắt khi swap; handshake mới dùng cert mới.
+- Slot ws/admin không có kỳ vọng SAN mặc định; operator lặp
+  `--tls-expected-name <host>` / `--admin-tls-expected-name <host>`
+  với tên máy khách/operator thật sự gọi tới thì ứng viên gia hạn
+  mà SAN không phủ tên đó (khớp đúng hoặc wildcard một nhãn) bị từ
+  chối fail-closed giữ cert cũ (lab.17 lane B); cấu hình tên kỳ
+  vọng mà thiếu cặp TLS tương ứng thì broker từ chối khởi động.
 - Chưa có control socket; hook nhận
   `TUNNELLO_CERT_PATH`/`TUNNELLO_KEY_PATH` qua environment, không
   có secret nào trong hook/argv/env của hook; ack lab.15 đọc

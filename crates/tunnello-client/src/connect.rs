@@ -42,7 +42,7 @@
 //!   previous config is kept as a timestamped backup so a bad code can
 //!   be rolled back by copying one file back.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read as _, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -532,25 +532,27 @@ pub fn save_config(path: &Path, saved: &SavedConfig) -> Result<SaveOutcome> {
 }
 
 pub fn load_config(path: &Path) -> Result<SavedConfig> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        ClientError::Config(format!(
-            "không đọc được cấu hình {}: {e} (chạy `tunnello-client connect` và dán mã, \
+    // Trần 64 KiB áp trong lúc đọc (lab.17 lane A; trước đây
+    // kiểm tra sau khi đã nạp toàn bộ file). Lỗi không chứa
+    // đường dẫn/nội dung — doctor an toàn để dán hỗ trợ.
+    let raw = crate::capped_file::read_capped_string(path, crate::capped_file::MAX_CONFIG_BYTES)
+        .map_err(|e| {
+            ClientError::Config(format!(
+                "{} (chạy `tunnello-client connect` và dán mã, \
              hoặc `tunnello-client doctor`)",
-            path.display()
-        ))
-    })?;
-    if raw.len() > 64 * 1024 {
-        return Err(ClientError::Config(format!(
-            "file cấu hình {} lớn bất thường — từ chối",
-            path.display()
-        )));
-    }
+                crate::capped_file::capped_error_message(
+                    "cấu hình",
+                    crate::capped_file::MAX_CONFIG_BYTES,
+                    &e,
+                )
+            ))
+        })?;
     serde_json::from_str(&raw).map_err(|_| {
-        ClientError::Config(format!(
-            "file cấu hình {} hỏng (không phải JSON cấu hình v1); \
-             chạy `tunnello-client doctor --fix` hoặc dán mã mới bằng `connect`",
-            path.display()
-        ))
+        ClientError::Config(
+            "file cấu hình hỏng (không phải JSON cấu hình v1); \
+             chạy `tunnello-client doctor --fix` hoặc dán mã mới bằng `connect`"
+                .into(),
+        )
     })
 }
 
@@ -570,13 +572,11 @@ pub fn lock_path(config_path: &Path) -> PathBuf {
     config_path.with_extension("lock")
 }
 
-/// PID recorded in the lock file, if it parses.
+/// PID recorded in the lock file, if it parses. The read is
+/// size-capped (lab.17 lane A): an oversized lock file parses
+/// as no PID, i.e. stale/corrupt, never trusted.
 pub fn lock_pid(config_path: &Path) -> Option<u32> {
-    std::fs::read_to_string(lock_path(config_path))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    lock_pid_from(&lock_path(config_path))
 }
 
 pub fn pid_alive(pid: u32) -> bool {
@@ -639,7 +639,11 @@ impl Drop for InstanceLock {
 }
 
 fn lock_pid_from(path: &Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    crate::capped_file::read_capped_string(path, crate::capped_file::MAX_LOCK_FILE_BYTES)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 // ------------------------------------------------------------ confirmation
@@ -654,7 +658,9 @@ pub fn ask_confirm<R: BufRead + ?Sized, W: Write + ?Sized>(
     let _ = write!(writer, "{prompt} [y/N] ");
     let _ = writer.flush();
     let mut line = String::new();
-    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+    // Bounded answer read (lab.17 lane A): a confirmation is
+    // `y`/`yes`; anything past 4 KiB is simply not a yes.
+    if (&mut *reader).take(4097).read_line(&mut line).unwrap_or(0) == 0 {
         return false;
     }
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
@@ -856,5 +862,46 @@ mod tests {
         };
         assert!(err.to_string().contains("doctor"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Lab.17 lane A: config and lock reads are size-capped
+    /// while reading; errors carry no path or content, and a
+    /// legitimate config still loads.
+    #[test]
+    fn oversized_config_and_lock_rejected_cleanly() {
+        let marker = "OVERSIZE-OPERATOR-MARKER";
+        let dir = tmpdir("caps");
+        let cfg = dir.join("client.json");
+        save_config(&cfg, &saved_config_for_caps()).unwrap();
+        assert!(load_config(&cfg).is_ok());
+
+        std::fs::write(&cfg, marker.repeat(64 * 1024 / marker.len() + 1)).unwrap();
+        let err = load_config(&cfg).unwrap_err().to_string();
+        assert!(
+            err.contains("file cấu hình vượt giới hạn kích thước (65536 byte)"),
+            "{err}"
+        );
+        assert!(!err.contains(marker), "content leaked: {err}");
+        assert!(!err.contains("client.json"), "path leaked: {err}");
+
+        // Oversized lock file: no PID is trusted from it.
+        std::fs::write(lock_path(&cfg), marker.repeat(4 * 1024 / marker.len() + 1)).unwrap();
+        assert_eq!(lock_pid(&cfg), None);
+        std::fs::write(lock_path(&cfg), "4242\n").unwrap();
+        assert_eq!(lock_pid(&cfg), Some(4242));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn saved_config_for_caps() -> SavedConfig {
+        SavedConfig {
+            version: 1,
+            server_url: "wss://broker.example.com".into(),
+            fallback_server_urls: vec![],
+            http_target: Some("127.0.0.1:9".parse().unwrap()),
+            tcp_target: None,
+            allow_private_target: false,
+            ca_pem: None,
+            token: test_token(),
+        }
     }
 }

@@ -18,10 +18,25 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.16`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 523 test workspace đạt QC độc lập
-> lab.16 (523/0/0, 45 suite; deterministic self-test 174/174;
-> lab.15 tích hợp là 523/0/0, 45 suite, self-test 156/156), trần kích
+> **Trạng thái: lab/preview `v0.1.0-lab.17`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 542 test workspace (QC độc lập
+> lab.17: 538/542 trong sandbox integrator — 4 ca DNS fake-server
+> qua UDP bị sandbox cấm, đã ghi từ lab.16; lane B trên máy thật
+> 528/0/0 trước hợp nhất; deterministic self-test 200/200;
+> lab.16 tích hợp là 523/0/0, 45 suite, self-test 174/174), trần kích
+> thước file operator ngoài slot cert fail-closed áp lúc đọc
+> (token store 16 MiB, slug-freeze/slug list 4 MiB, secret/key
+> 64 KiB, CA bundle 1 MiB, config/token client 64 KiB, account
+> ACME 256 KiB — file quá trần bị từ chối, lỗi không lộ đường
+> dẫn/nội dung), gauge generation theo từng slot cert
+> (`tunnello_cert_slot_generation{slot}`, slot tên miền riêng
+> phân biệt bằng chỉ số thứ tự cấu hình, cardinality chặn cứng
+> 259 series, không đưa tên miền khách vào label), slot ws/admin
+> kiểm SAN khi operator cấu hình tên kỳ vọng (ứng viên SAN
+> không phủ bị từ chối fail-closed giữ cert cũ), checker
+> stale-lab siết đồng nghĩa hiện nay/đang dùng/newest/currently
+> + không dấu, HTML/entity/zero-width và claim ngắt dòng
+> (lab.17), trần kích
 > thước file cert/key fail-closed (cert-chain 256 KiB, key
 > 64 KiB, áp ngay khi đọc ở khởi động/poll/SIGHUP mọi slot),
 > hook export opt-in tự đọc ack reload qua gauge generation
@@ -106,15 +121,17 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.16)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.17)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
   (lab.11: phủ định phải quản trị claim trong cùng mệnh đề,
   cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
   còn "rửa" được claim; gồm claim cấm "băng thông vô hạn"),
   guard thương mại, ngân sách size binary, (lab.15) quét tham
   chiếu phiên bản stale mọi README/docs với (lab.16) chuẩn hoá
-  markup markdown (** __ ` ~~ link text) trước khi xét claim
-  hiện tại/chưa ký, và (lab.14, khi có
+  markup markdown (** __ ` ~~ link text) và (lab.17) đồng nghĩa
+  hiện nay/cập nhật nhất/đang dùng/newest/currently + gập dấu,
+  HTML/entity/zero-width/fullwidth và nối dòng wrap trước khi
+  xét claim hiện tại/chưa ký, và (lab.14, khi có
   `--bin-dir`) size README khớp từng byte binary đóng gói bị máy
   chặn;
   SBOM CycloneDX/SPDX licence thật từ metadata crate qua validator
@@ -124,7 +141,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.16 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.17 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -145,12 +162,13 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.16 tích hợp (đóng gói bằng `scripts/package.sh`,
+stripped lab.17 tích hợp (đóng gói bằng `scripts/package.sh`,
 checker `--bin-dir` khớp từng byte với số này):
-broker 5.357.544 B (trần 6 MiB; lab.15 tích hợp 5.343.312 B,
-+14.232 B ròng trên gói đóng lab.16 — mã Rust chỉ sửa 2 lint
-clippy, phần chênh là số đo gói thật vòng này), client
-2.218.000 B (trần 3 MiB), acme 2.857.600 B. Build cần Rust ≥ 1.89.
+broker 5.364.840 B (trần 6 MiB; lab.16 tích hợp 5.357.544 B,
++7.296 B ròng trên gói đóng lab.17 — trần file operator +
+gauge per-slot/SAN ws/admin + 1 sửa lint clippy integrator),
+client 2.222.544 B (trần 3 MiB; lab.16 2.218.000 B, +4.544 B),
+acme 2.855.488 B (lab.16 2.857.600 B, −2.112 B). Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng

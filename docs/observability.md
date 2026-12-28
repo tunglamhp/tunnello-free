@@ -28,9 +28,17 @@ crate `tunnello-obs` và cách broker/dashboard đã gắn nó: `/metrics`,
 Định dạng text exposition của Prometheus (0.0.4), render bằng
 `Metrics::render_prometheus()`. Mọi giá trị label lấy từ enum đóng
 trong code — không có API nhận label tự do — nên số series bị chặn cứng
-ở `MAX_SERIES = 79` bất kể số tenant/phiên. Label duy nhất không phải
+ở `MAX_SERIES = 341` bất kể số tenant/phiên. Label duy nhất không phải
 enum là `version` trên `tunnello_build_info`, lấy từ hằng số biên dịch
-và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn.
+và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. Label
+`slot` của gauge generation theo slot (lab.17 lane B) cũng là enum đóng:
+`ws`/`https-default`/`admin` cố định, slot tên miền riêng là
+`https-custom-<chỉ số>` theo thứ tự cấu hình của operator (không bao
+giờ là tên miền khách), chỉ số bị chặn cứng 256 ngay trong module
+metrics — setter từ chối chỉ số từ 256 trở lên và không tạo series —
+nên trần 341 = 82 series cũ + tối đa 259 series slot (3 cố định + 256
+tên miền riêng, khớp trần cấu hình cert tên miền riêng của broker); chỉ
+slot đã cấu hình mới render.
 
 | Metric | Loại | Label (giá trị cố định) | Ý nghĩa |
 |---|---|---|---|
@@ -45,7 +53,8 @@ và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn.
 | `tunnello_active_streams` | gauge | `protocol` | Stream đang mở |
 | `tunnello_cert_expiry_seconds` | gauge | — | Giây tới khi cert phục vụ hết hạn sớm nhất trong các listener TLS (âm khi đã hết); vắng mặt tới lần set đầu để cảnh báo `absent()` hoạt động |
 | `tunnello_cert_reloads_total` | counter | `result`: ok/failed | Lượt nạp nóng chứng chỉ: `ok` = cặp mới đã phục vụ, `failed` = ứng viên bị từ chối, cert cũ vẫn phục vụ |
-| `tunnello_cert_generation` | gauge | — | Tổng generation cert đang phục vụ mọi slot (mỗi slot bắt đầu 1, +1 mỗi lần swap); ack cho hook sau SIGHUP — generation tăng = cặp mới đang phục vụ, vắng mặt tới lần set đầu |
+| `tunnello_cert_generation` | gauge | — | Tổng generation cert đang phục vụ mọi slot (mỗi slot bắt đầu 1, +1 mỗi lần swap); ack tổng cho hook export sau SIGHUP — generation tăng = một cặp mới đang phục vụ, vắng mặt tới lần set đầu |
+| `tunnello_cert_slot_generation` | gauge | `slot`: ws/https-default/admin/https-custom-<chỉ số cấu hình 0..255> | Generation cert đang phục vụ của từng slot (lab.17 lane B); ack không mơ hồ cho đúng một slot — slot khác swap không làm series này tăng; slot tên miền riêng phân biệt bằng chỉ số thứ tự `--custom-domain-tls`, không bao giờ bằng tên miền; chỉ slot đã cấu hình mới có series, trần cardinality 259 series |
 | `tunnello_quota_accounts` | gauge | `state`: ok/warning/exhausted | Số tài khoản theo trạng thái quota tổng hợp |
 | `tunnello_request_duration_seconds` | histogram | `protocol` | Thời lượng stream/request, bucket cố định 1ms…10s + `+Inf` |
 | `tunnello_handshake_duration_seconds` | histogram | — | Thời lượng bắt tay control-channel |
@@ -164,9 +173,19 @@ Broker (không sửa trong Track C vì Track A đang làm song song):
    30 giây) hoặc ngay khi nhận SIGHUP (lab.14; kiểm parse/khớp
    key/còn hạn/SAN trước khi swap, lỗi thì giữ cert cũ), tự set
    `set_cert_expiry_seconds` theo cert hết hạn sớm nhất,
-   `set_cert_generation` theo tổng generation các slot và đếm
-   `inc_cert_reload(ok)`; ack SIGHUP là dòng log per-slot
-   outcome+generation; không set hostname/SAN vào metrics/log.
+   `set_cert_generation` theo tổng generation các slot,
+   `set_cert_slot_generation` theo từng slot (lab.17 lane B; slot
+   tên miền riêng theo chỉ số cấu hình, trần 256 trong module
+   metrics) và đếm `inc_cert_reload(ok)`; ack SIGHUP là dòng log
+   per-slot outcome+generation với cùng nhãn slot phân biệt được
+   (`https-custom-<chỉ số>`); không set hostname/SAN vào
+   metrics/log. Slot ws/admin chỉ kiểm SAN khi operator cấu hình
+   tên kỳ vọng (`--tls-expected-name`/`--admin-tls-expected-name`,
+   lặp lại được): ứng viên SAN không phủ tên kỳ vọng (khớp đúng
+   hoặc wildcard một nhãn phủ tên đó) bị từ chối fail-closed giữ
+   cert cũ ở cả đường poll lẫn SIGHUP, khởi động chỉ cảnh báo;
+   cấu hình tên kỳ vọng mà không có cặp TLS tương ứng thì từ chối
+   khởi động.
 5. Log: thay log tự do bằng `LogEvent` với tên sự kiện cố định; bỏ
    slug/IP khỏi câu log (redaction sẽ xoá, nhưng đừng dựa vào nó).
 

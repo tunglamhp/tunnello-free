@@ -14,13 +14,14 @@ use std::process::ExitCode;
 use tunnello_broker::{
     create_token_record_with_policy, enroll_totp, expires_at_from_ttl,
     generate_portal_mfa_key_file, hash_admin_password, hash_token, load_slug_freeze_file,
-    load_token_store, load_token_store_or_empty, now_unix_secs, parse_blocklist_file,
-    restore_snapshot, save_slug_freeze_file, save_token_store, slug_freeze_path_for_store,
-    start_broker, upsert_frozen_slug, utc_period, validate_fixed_slug_policy, AccountStatus,
-    BrokerConfig, CustomDomainTlsConfig, DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken,
-    OidcConfig, PortalWebauthnConfig, PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind,
-    Role, TlsConfig, TokenRecord, TokenStore, TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS,
-    DEFAULT_SLUG_FREEZE,
+    load_slug_list_file, load_token_store, load_token_store_or_empty, now_unix_secs,
+    read_secret_file, restore_snapshot, save_slug_freeze_file, save_token_store,
+    slug_freeze_path_for_store, start_broker, token_store_fingerprint, upsert_frozen_slug,
+    utc_period, validate_fixed_slug_policy, AccountStatus, BrokerConfig, CustomDomainTlsConfig,
+    DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig, PortalWebauthnConfig,
+    PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord,
+    TokenStore, TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_SLUG_FREEZE,
+    MAX_SECRET_FILE_BYTES,
 };
 
 fn usage() -> &'static str {
@@ -81,14 +82,16 @@ fn usage() -> &'static str {
      \x20 tunnello-broker admin user-password --db <sqlite> <username>\n\
      \x20 tunnello-broker serve (--db <sqlite> | --store <json>) [--ws-bind <addr>]\n\
      \x20     [--http-bind <addr>] [--tcp-bind-ip <ip>] [--base-domain <domain>]\n\
-     \x20     [--tls-cert <cert.pem> --tls-key <key.pem>] [--allow-plain-dev]\n\
+     \x20     [--tls-cert <cert.pem> --tls-key <key.pem>\n\
+     \x20      [--tls-expected-name <host>]...] [--allow-plain-dev]\n\
      \x20     [--https-bind <addr> --https-tls-cert <cert.pem> --https-tls-key <key.pem>\n\
      \x20      [--custom-domain-tls <domain>=<cert.pem>:<key.pem>]...]\n\
      \x20     [--max-sessions <n>] [--slug-freeze-days <n>]\n\
      \x20     [--audit-retention-days <n>] [--no-domain-reverify]\n\
      \x20     [--domain-reverify-tick-secs <n>]\n\
      \x20     [--admin-bind <addr> --admin-password-file <file>]\n\
-     \x20     [--admin-tls-cert <cert.pem> --admin-tls-key <key.pem>]\n\
+     \x20     [--admin-tls-cert <cert.pem> --admin-tls-key <key.pem>\n\
+     \x20      [--admin-tls-expected-name <host>]...]\n\
      \x20     [--admin-secure-cookie] [--admin-demo-label] [--portal [--portal-mfa-key-file <file>] [--portal-mail-outbox <dir>]\n\
      \x20     [--portal-webauthn-rp-id <domain> --portal-webauthn-origin <https://host>]]\n\
      \x20     [--blocked-slug-file <file>]\n\
@@ -209,6 +212,16 @@ fn usage() -> &'static str {
      broken, expired, mismatched or wrong-SAN candidate is rejected\n\
      and the previous certificate keeps serving). Expiry warnings\n\
      fire at 45/14/3 days in doctor, metrics, health and the log.\n\
+     The ws/admin slots have no built-in SAN expectation; repeat\n\
+     --tls-expected-name / --admin-tls-expected-name with the\n\
+     concrete host clients/operators dial to make a renewal whose\n\
+     SANs do not cover it (exact, or a single-label wildcard\n\
+     covering it) rejected fail-closed, keeping the previous\n\
+     certificate. Expected names without the matching TLS pair\n\
+     refuse startup. The per-slot generation gauge\n\
+     tunnello_cert_slot_generation{slot} acks one slot at a time\n\
+     (custom slots numbered by --custom-domain-tls order, never by\n\
+     domain); tunnello_cert_generation remains the sum over slots.\n\
      \n\
      The raw token is printed once by `token create`/`token rotate`; only\n\
      its SHA-256 hash is stored. Plain WebSocket on a non-loopback bind\n\
@@ -387,12 +400,12 @@ struct CreateParams {
     account: Option<String>,
 }
 
+// Slug-list files are size-capped while reading (lab.17 lane A,
+// `load_slug_list_file`); errors carry no path or content.
 fn load_blocklist(args: &Args) -> Result<Vec<String>, String> {
     match args.get("blocked-slug-file") {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read blocked-slug file {path}: {e}"))?;
-            Ok(parse_blocklist_file(&text))
+            load_slug_list_file(Path::new(path), "blocked-slug").map_err(|e| e.to_string())
         }
         None => Ok(Vec::new()),
     }
@@ -401,9 +414,7 @@ fn load_blocklist(args: &Args) -> Result<Vec<String>, String> {
 fn load_allowlist(args: &Args) -> Result<Vec<String>, String> {
     match args.get("allowed-slug-file") {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read allowed-slug file {path}: {e}"))?;
-            Ok(parse_blocklist_file(&text))
+            load_slug_list_file(Path::new(path), "allowed-slug").map_err(|e| e.to_string())
         }
         None => Ok(Vec::new()),
     }
@@ -1625,14 +1636,10 @@ fn abuse_cmd(sub: &str, args: &Args) -> Result<(), String> {
 /// hash (mode 600). The password itself never touches argv, disk or
 /// logs. One line of stdin is the password.
 fn admin_set_password(args: &Args) -> Result<(), String> {
-    use std::io::Read as _;
     let path = args
         .get("admin-password-file")
         .ok_or_else(|| "--admin-password-file <file> is required".to_string())?;
-    let mut raw = String::new();
-    std::io::stdin()
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("cannot read password from stdin: {e}"))?;
+    let raw = read_password_stdin()?;
     let password = raw.trim_end_matches(['\n', '\r']);
     let hash = hash_admin_password(password).map_err(|e| e.to_string())?;
     let path = PathBuf::from(path);
@@ -1652,12 +1659,21 @@ fn admin_set_password(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Password from stdin, bounded like a secret file (lab.17
+/// lane A): at most `MAX_SECRET_FILE_BYTES + 1` bytes are ever
+/// read, in chunks via `take`; oversize is a clean refusal.
 fn read_password_stdin() -> Result<String, String> {
     use std::io::Read as _;
     let mut raw = String::new();
     std::io::stdin()
+        .take(MAX_SECRET_FILE_BYTES + 1)
         .read_to_string(&mut raw)
-        .map_err(|e| format!("cannot read password from stdin: {e}"))?;
+        .map_err(|e| format!("cannot read password from stdin ({:?})", e.kind()))?;
+    if raw.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(format!(
+            "password from stdin exceeds size limit ({MAX_SECRET_FILE_BYTES} bytes)"
+        ));
+    }
     Ok(raw.trim_end_matches(['\n', '\r']).to_string())
 }
 
@@ -1804,8 +1820,8 @@ fn oidc_config_from_args(args: &Args) -> Result<Option<OidcConfig>, String> {
     }
     let client_secret = match secret_file {
         Some(path) => Some(
-            std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read OIDC client secret file: {e}"))?
+            read_secret_file(Path::new(path), "OIDC client secret")
+                .map_err(|e| e.to_string())?
                 .trim()
                 .to_string(),
         ),
@@ -1927,6 +1943,12 @@ async fn serve(args: &Args) -> Result<(), String> {
         }
         (None, None) => {}
         _ => return Err("--tls-cert and --tls-key must be given together".to_string()),
+    }
+    // Expected SAN names for the ws slot (lab.17 lane B): repeatable,
+    // and refused without the TLS pair instead of silently inert.
+    config.ws_tls_expected_names = args.get_all("tls-expected-name");
+    if !config.ws_tls_expected_names.is_empty() && config.tls.is_none() {
+        return Err("--tls-expected-name needs --tls-cert + --tls-key".to_string());
     }
     config.allow_plain_dev = args.has("allow-plain-dev");
     // Public HTTPS SNI listener (lab.12): bind + default pair are
@@ -2070,8 +2092,8 @@ async fn serve(args: &Args) -> Result<(), String> {
             let bind = bind
                 .parse::<SocketAddr>()
                 .map_err(|e| format!("invalid --admin-bind {bind:?}: {e}"))?;
-            let password_hash = std::fs::read_to_string(password_file)
-                .map_err(|e| format!("cannot read admin password file: {e}"))?
+            let password_hash = read_secret_file(Path::new(password_file), "admin password")
+                .map_err(|e| e.to_string())?
                 .trim()
                 .to_string();
             let mut dashboard = DashboardConfig::new(bind, password_hash);
@@ -2124,6 +2146,13 @@ async fn serve(args: &Args) -> Result<(), String> {
                     )
                 }
             }
+            dashboard.tls_expected_names = args.get_all("admin-tls-expected-name");
+            if !dashboard.tls_expected_names.is_empty() && dashboard.tls.is_none() {
+                return Err(
+                    "--admin-tls-expected-name needs --admin-tls-cert + --admin-tls-key"
+                        .to_string(),
+                );
+            }
             config.dashboard = Some(dashboard);
         }
         (None, None) => {
@@ -2142,6 +2171,11 @@ async fn serve(args: &Args) -> Result<(), String> {
             if args.has("portal") || args.get("portal-mail-outbox").is_some() {
                 return Err("--portal needs the dashboard \
                      (--admin-bind + --admin-password-file) and --db"
+                    .to_string());
+            }
+            if !args.get_all("admin-tls-expected-name").is_empty() {
+                return Err("--admin-tls-expected-name needs the dashboard \
+                     (--admin-bind + --admin-password-file + --admin-tls-cert/--admin-tls-key)"
                     .to_string());
             }
             if args.get("admin-totp-file").is_some() || args.get("admin-oidc-issuer").is_some() {
@@ -2180,7 +2214,7 @@ async fn serve(args: &Args) -> Result<(), String> {
             .list_tokens(false)
             .map(|r| fingerprint(&r))
             .unwrap_or_default(),
-        Backend::Json(path) => std::fs::read_to_string(path).unwrap_or_default(),
+        Backend::Json(path) => token_store_fingerprint(path),
     };
     loop {
         tokio::select! {
@@ -2240,9 +2274,7 @@ async fn serve(args: &Args) -> Result<(), String> {
                     Ok(records) => {
                         let current = match &backend {
                             Backend::Db(_) => fingerprint(&records),
-                            Backend::Json(path) => {
-                                std::fs::read_to_string(path).unwrap_or_default()
-                            }
+                            Backend::Json(path) => token_store_fingerprint(path),
                         };
                         if current != last_fingerprint {
                             last_fingerprint = current;

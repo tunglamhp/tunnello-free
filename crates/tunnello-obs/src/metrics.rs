@@ -5,7 +5,13 @@
 //!   deliberately **no API that accepts a free-form label name or value**,
 //!   so a slug, token, IP address or customer hostname cannot become a
 //!   label, and the number of series is bounded by [`MAX_SERIES`] no
-//!   matter how many tenants/sessions the broker serves.
+//!   matter how many tenants/sessions the broker serves. The one
+//!   indexed label is the certificate slot (`slot`): the three fixed
+//!   slots plus `https-custom-<index>` for a custom-domain slot, where
+//!   the index is the slot's position in operator configuration order
+//!   (never the domain) and is hard-capped by
+//!   [`MAX_CERT_CUSTOM_SLOTS`] in this module, so even a caller bug
+//!   cannot mint series past the cap (lab.17 lane B).
 //! - The only non-enum label is `version` on `tunnello_build_info`, taken
 //!   from a `&'static str` (compile-time constant of the binary) and
 //!   validated to a short `[A-Za-z0-9._+-]` string; anything else renders
@@ -17,14 +23,30 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use serde::Serialize;
 
+/// Hard cap on per-custom-domain certificate slot series
+/// (`https-custom-0` ..= `https-custom-255`). Matches the broker's
+/// operator-configuration cap on custom-domain certificates, and is
+/// enforced again here: [`Metrics::set_cert_slot_generation`] refuses
+/// an index at or past the cap instead of creating a series, so the
+/// cardinality bound does not depend on the caller behaving.
+pub const MAX_CERT_CUSTOM_SLOTS: usize = 256;
+
+/// Hard cap on per-slot certificate generation series: the three
+/// fixed slots (`ws`, `https-default`, `admin`) plus the capped
+/// custom slots.
+pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
+
 /// Hard upper bound on rendered series (samples), independent of tenant
 /// count. Breakdown: sessions 6 + streams 10 + bytes 4 + auth 4 +
 /// active_sessions 1 + active_streams 2 + up 1 + ready 1 +
 /// cert_expiry 1 + cert_reloads 2 + cert_generation 1 +
+/// cert_slot_generation [`MAX_CERT_SLOT_SERIES`] (259) +
 /// quota_accounts 3 + build_info 1 +
 /// request histogram (13 buckets + sum + count) x 2 protocols 30 +
-/// handshake histogram 15 = 82.
-pub const MAX_SERIES: usize = 82;
+/// handshake histogram 15 = 341. Only slots the broker actually
+/// configured ever render; the bound is the worst case at the
+/// custom-certificate configuration cap.
+pub const MAX_SERIES: usize = 82 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -209,6 +231,63 @@ impl QuotaState {
     }
 }
 
+/// One serving-certificate slot, for the per-slot generation gauge
+/// (lab.17 lane B). Closed set: the three fixed listeners, or a
+/// custom-domain slot identified only by its index in operator
+/// configuration order — the domain itself is tenant identity and
+/// never becomes a label. An index at or past
+/// [`MAX_CERT_CUSTOM_SLOTS`] has no series (the setter refuses it),
+/// which is what makes the cardinality cap a property of this
+/// module rather than of the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertSlotLabel {
+    Ws,
+    HttpsDefault,
+    Admin,
+    HttpsCustom(u16),
+}
+
+impl CertSlotLabel {
+    /// Storage/render index, or `None` past the custom-slot cap.
+    /// Order is render order: ws, https-default, custom slots in
+    /// configuration order, admin last (the broker's slot load
+    /// order, so exposition and `cert_status()` line up).
+    fn idx(self) -> Option<usize> {
+        match self {
+            CertSlotLabel::Ws => Some(0),
+            CertSlotLabel::HttpsDefault => Some(1),
+            CertSlotLabel::HttpsCustom(index) => {
+                let index = usize::from(index);
+                (index < MAX_CERT_CUSTOM_SLOTS).then_some(2 + index)
+            }
+            CertSlotLabel::Admin => Some(2 + MAX_CERT_CUSTOM_SLOTS),
+        }
+    }
+
+    fn from_idx(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(CertSlotLabel::Ws),
+            1 => Some(CertSlotLabel::HttpsDefault),
+            i if i == 2 + MAX_CERT_CUSTOM_SLOTS => Some(CertSlotLabel::Admin),
+            i if (2..2 + MAX_CERT_CUSTOM_SLOTS).contains(&i) => {
+                Some(CertSlotLabel::HttpsCustom((i - 2) as u16))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `slot` label value. Fixed strings plus the bounded
+    /// custom index; never a hostname.
+    pub fn label(self) -> String {
+        match self {
+            CertSlotLabel::Ws => "ws".to_string(),
+            CertSlotLabel::HttpsDefault => "https-default".to_string(),
+            CertSlotLabel::Admin => "admin".to_string(),
+            CertSlotLabel::HttpsCustom(index) => format!("https-custom-{index}"),
+        }
+    }
+}
+
 struct Histogram {
     /// Non-cumulative counts per finite bucket, plus overflow in last slot.
     buckets: [AtomicU64; LATENCY_BUCKETS_SECONDS.len() + 1],
@@ -294,8 +373,14 @@ pub struct Metrics {
     cert_reloads_total: [AtomicU64; 2],
     /// Sum of per-slot serving generations; `i64::MIN` = not set
     /// (absent until the broker reports its slots). Moves by one per
-    /// successful swap — the SIGHUP ack gauge.
+    /// successful swap — the aggregate SIGHUP ack gauge, kept for
+    /// the export hook that already scrapes it.
     cert_generation: AtomicI64,
+    /// Per-slot serving generation by [`CertSlotLabel`] index;
+    /// `i64::MIN` = slot not configured/reported (absent). This is
+    /// the unambiguous ack: a hook watching one slot's series
+    /// cannot be acked by another slot's swap (lab.17 lane B).
+    cert_slot_generation: [AtomicI64; MAX_CERT_SLOT_SERIES],
     quota_accounts: [AtomicI64; 3],
     request_duration: [Histogram; 2],
     handshake_duration: Histogram,
@@ -321,6 +406,7 @@ impl Metrics {
             cert_expiry_seconds: AtomicI64::new(i64::MIN),
             cert_reloads_total: counters(),
             cert_generation: AtomicI64::new(i64::MIN),
+            cert_slot_generation: std::array::from_fn(|_| AtomicI64::new(i64::MIN)),
             quota_accounts: [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)],
             request_duration: [Histogram::new(), Histogram::new()],
             handshake_duration: Histogram::new(),
@@ -394,6 +480,19 @@ impl Metrics {
     pub fn set_cert_generation(&self, generation: u64) {
         self.cert_generation
             .store(generation.min(i64::MAX as u64) as i64, Ordering::Relaxed);
+    }
+
+    /// Serving generation of one certificate slot. Returns `false`
+    /// (and creates no series) for a custom index at or past
+    /// [`MAX_CERT_CUSTOM_SLOTS`]: the cardinality cap is enforced
+    /// here, fail-closed, whatever the caller configured.
+    pub fn set_cert_slot_generation(&self, slot: CertSlotLabel, generation: u64) -> bool {
+        let Some(idx) = slot.idx() else {
+            return false;
+        };
+        self.cert_slot_generation[idx]
+            .store(generation.min(i64::MAX as u64) as i64, Ordering::Relaxed);
+        true
     }
 
     /// Aggregate account counts per quota state (dashboard/broker
@@ -539,6 +638,30 @@ impl Metrics {
             out.push_str(&format!("tunnello_cert_generation {generation}\n"));
         }
 
+        // Per-slot generation (lab.17 lane B): only reported slots
+        // render, in slot load order. The custom index is the
+        // operator's configuration order, never the domain.
+        let mut slot_lines = String::new();
+        for (idx, slot_generation) in self.cert_slot_generation.iter().enumerate() {
+            let generation = slot_generation.load(Ordering::Relaxed);
+            if generation != i64::MIN {
+                let slot = CertSlotLabel::from_idx(idx).expect("idx within slot series cap");
+                slot_lines.push_str(&format!(
+                    "tunnello_cert_slot_generation{{slot=\"{}\"}} {generation}\n",
+                    slot.label()
+                ));
+            }
+        }
+        if !slot_lines.is_empty() {
+            out.push_str(
+                "# HELP tunnello_cert_slot_generation Serving certificate generation \
+                 per slot; moves by one per successful hot-reload swap of that slot. \
+                 Custom slots are numbered by configuration order, never by domain.\n",
+            );
+            out.push_str("# TYPE tunnello_cert_slot_generation gauge\n");
+            out.push_str(&slot_lines);
+        }
+
         out.push_str(
             "# HELP tunnello_cert_reloads_total Certificate hot-reload attempts by result.\n",
         );
@@ -641,6 +764,17 @@ impl Metrics {
             active_streams_tcp: self.active_streams[Protocol::Tcp.idx()].load(Ordering::Relaxed),
             cert_expiry_seconds: (cert != i64::MIN).then_some(cert),
             cert_generation: (generation != i64::MIN).then_some(generation as u64),
+            cert_slot_generations: (0..MAX_CERT_SLOT_SERIES)
+                .filter_map(|idx| {
+                    let generation = self.cert_slot_generation[idx].load(Ordering::Relaxed);
+                    (generation != i64::MIN).then(|| CertSlotGeneration {
+                        slot: CertSlotLabel::from_idx(idx)
+                            .expect("idx within slot series cap")
+                            .label(),
+                        generation: generation as u64,
+                    })
+                })
+                .collect(),
             cert_reloads_ok: self.cert_reloads_total[0].load(Ordering::Relaxed),
             cert_reloads_failed: self.cert_reloads_total[1].load(Ordering::Relaxed),
             quota_accounts_ok: self.quota_accounts[QuotaState::Ok.idx()].load(Ordering::Relaxed),
@@ -670,6 +804,13 @@ fn dec_floor_zero(value: &AtomicI64) {
     }
 }
 
+/// One slot's serving generation in a [`MetricsSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CertSlotGeneration {
+    pub slot: String,
+    pub generation: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MetricsSnapshot {
     pub component: &'static str,
@@ -686,6 +827,10 @@ pub struct MetricsSnapshot {
     pub active_streams_tcp: i64,
     pub cert_expiry_seconds: Option<i64>,
     pub cert_generation: Option<u64>,
+    /// Per-slot serving generations for reported slots only, in
+    /// slot load order (custom slots numbered by configuration
+    /// order, never by domain).
+    pub cert_slot_generations: Vec<CertSlotGeneration>,
     pub cert_reloads_ok: u64,
     pub cert_reloads_failed: u64,
     pub quota_accounts_ok: i64,
@@ -715,6 +860,78 @@ mod tests {
         let snap = m.snapshot();
         assert_eq!(snap.active_sessions, 0);
         assert_eq!(snap.active_streams_tcp, 0);
+    }
+
+    #[test]
+    fn cert_slot_generation_distinguishes_custom_slots_without_domain() {
+        let m = Metrics::new(Component::Broker, "0.1.0");
+        assert!(m.set_cert_slot_generation(CertSlotLabel::Ws, 1));
+        assert!(m.set_cert_slot_generation(CertSlotLabel::HttpsCustom(0), 2));
+        assert!(m.set_cert_slot_generation(CertSlotLabel::HttpsCustom(1), 5));
+        assert!(m.set_cert_slot_generation(CertSlotLabel::Admin, 3));
+        let text = m.render_prometheus();
+        assert!(
+            text.contains("tunnello_cert_slot_generation{slot=\"ws\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_cert_slot_generation{slot=\"https-custom-0\"} 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_cert_slot_generation{slot=\"https-custom-1\"} 5\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_cert_slot_generation{slot=\"admin\"} 3\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("https-default"),
+            "unreported slot absent: {text}"
+        );
+        let snap = m.snapshot();
+        let slots: Vec<(&str, u64)> = snap
+            .cert_slot_generations
+            .iter()
+            .map(|s| (s.slot.as_str(), s.generation))
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                ("ws", 1),
+                ("https-custom-0", 2),
+                ("https-custom-1", 5),
+                ("admin", 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn cert_slot_generation_cardinality_is_capped_in_this_module() {
+        let m = Metrics::new(Component::Broker, "0.1.0");
+        // Every slot at the cap renders, and the total stays bounded.
+        assert!(m.set_cert_slot_generation(CertSlotLabel::Ws, 1));
+        assert!(m.set_cert_slot_generation(CertSlotLabel::HttpsDefault, 1));
+        for index in 0..MAX_CERT_CUSTOM_SLOTS {
+            assert!(m.set_cert_slot_generation(CertSlotLabel::HttpsCustom(index as u16), 1));
+        }
+        assert!(m.set_cert_slot_generation(CertSlotLabel::Admin, 1));
+        m.set_cert_expiry_seconds(86_400);
+        m.set_cert_generation(259);
+        assert_eq!(m.series_count(), MAX_SERIES);
+        // Past the cap: refused, no series minted, count unmoved.
+        assert!(!m
+            .set_cert_slot_generation(CertSlotLabel::HttpsCustom(MAX_CERT_CUSTOM_SLOTS as u16), 9));
+        assert!(!m.set_cert_slot_generation(CertSlotLabel::HttpsCustom(u16::MAX), 9));
+        assert_eq!(m.series_count(), MAX_SERIES);
+        let text = m.render_prometheus();
+        assert!(text.contains("slot=\"https-custom-255\""), "{text}");
+        assert!(!text.contains("https-custom-256"), "{text}");
+        assert_eq!(
+            m.snapshot().cert_slot_generations.len(),
+            MAX_CERT_SLOT_SERIES
+        );
     }
 
     #[test]

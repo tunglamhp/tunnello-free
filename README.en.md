@@ -18,11 +18,27 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.16`, not an official release.**
-> Internal verification: 523 workspace tests passed independent QC
-> in lab.16 (523/0/0, 45 suites; deterministic self-test 174/174;
-> lab.15 integrated was 523/0/0, 45 suites, self-test 156/156),
-> fail-closed
+> **Status: lab/preview `v0.1.0-lab.17`, not an official release.**
+> Internal verification: 542 workspace tests (independent QC
+> lab.17: 538/542 in the integrator sandbox — 4 fake-DNS UDP
+> tests the sandbox forbids, recorded since lab.16; lane B on a
+> real host 528/0/0 before integration; deterministic self-test
+> 200/200; lab.16 integrated was 523/0/0, 45 suites, self-test
+> 174/174), fail-closed size caps enforced while reading every
+> operator file outside the cert slots (token store 16 MiB,
+> slug-freeze/slug lists 4 MiB, secrets/keys 64 KiB, CA bundles
+> 1 MiB, client config/token 64 KiB, ACME account 256 KiB —
+> oversize files refused, errors leak no path/content), a
+> per-slot certificate generation gauge
+> (`tunnello_cert_slot_generation{slot}`, custom-domain slots
+> distinguished by configuration-order index, cardinality
+> hard-capped at 259 series, no customer hostname in labels),
+> ws/admin SAN checks when the operator configures expected
+> names (a candidate whose SAN does not cover them is refused
+> fail-closed, old cert keeps serving), a stale-lab checker
+> tightened for synonyms (hiện nay/đang dùng/newest/currently),
+> diacritic folding, HTML/entity/zero-width camouflage and
+> line-wrapped claims (lab.17), fail-closed
 > cert/key file size caps (cert chain 256 KiB, key 64 KiB,
 > enforced while reading at startup/poll/SIGHUP on every slot),
 > an opt-in export-hook reload ack read from the loopback
@@ -117,7 +133,7 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.16)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.17)**:
   package counts in the README are recomputed from `Cargo.lock`,
   forbidden claims (lab.11: the negation must govern the claim
   within its clause, within 100 characters — an unrelated negation
@@ -125,8 +141,11 @@ is configured). No inbound router ports, no static IP client-side.
   "unlimited bandwidth" claim), the commercial guard, binary
   size budgets, (lab.15) stale-version references across every
   README/docs file with (lab.16) Markdown markup (** __ ` ~~
-  link text) normalised before current/unsigned claims are
-  judged, and (lab.14, with `--bin-dir`) README sizes matching
+  link text) and (lab.17) synonyms (hiện nay/cập nhật nhất/
+  đang dùng/newest/currently) with diacritic folding,
+  HTML/entity/zero-width/fullwidth normalisation and line-wrap
+  joining before current/unsigned claims are judged, and
+  (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
   official CycloneDX/SPDX validators, with spdx-tools' transitive
@@ -138,7 +157,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.16 package itself is still unsigned
+  rejected; the lab.17 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -161,13 +180,14 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.16 integrated binaries (packaged with
+reconnect 0.58 s. Stripped lab.17 integrated binaries (packaged with
 `scripts/package.sh`, checker `--bin-dir` matches these numbers
-byte for byte): broker 5,357,544 B (6 MiB budget; lab.15
-integrated 5,343,312 B, +14,232 B net on the lab.16 packaged
-build — Rust changes are two clippy lint fixes only, the delta
-is this round's measured package), client
-2,218,000 B (3 MiB budget), acme 2,857,600 B. Building needs
+byte for byte): broker 5,364,840 B (6 MiB budget; lab.16
+integrated 5,357,544 B, +7,296 B net on the lab.17 packaged
+build — operator file caps + per-slot gauge/ws-admin SAN + one
+integrator clippy lint fix), client
+2,222,544 B (3 MiB budget; lab.16 2,218,000 B, +4,544 B),
+acme 2,855,488 B (lab.16 2,857,600 B, -2,112 B). Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate
