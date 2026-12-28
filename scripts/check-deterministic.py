@@ -712,8 +712,34 @@ class Checker:
                     self.ok(f"README.md: stated {name} size {size} B "
                             f"within budget {budget} B")
 
+    def _stated_readme_sizes(self):
+        """Current packaged sizes stated in README vi/en, per short name.
+
+        Lab.14 lane C: stated sizes drifted from the packaged binaries
+        every round and were only caught by a human integrator
+        re-measuring (the budget check above passes any smaller stale
+        number). The first ``<name> <size> B`` statement per README is
+        the current packaged size (historical sizes are stated with a
+        lab prefix, e.g. ``lab.12 ... 5.258.064 B``, and never match
+        this pattern). Vietnamese groups digits with dots, English
+        with commas.
+        """
+        stated = {}
+        for rel, sep in (("README.md", "."), ("README.en.md", ",")):
+            path = self.root / rel
+            if not path.is_file():
+                continue
+            text = path.read_text()
+            for name in README_SIZE_BUDGETS:
+                m = re.search(rf"\b{name}\s+(\d[\d{sep}]*)\s*B\b", text)
+                if m:
+                    stated.setdefault(name, {})[rel] = int(
+                        m.group(1).replace(sep, ""))
+        return stated
+
     def check_bin_dir(self, bin_dir):
         bin_dir = pathlib.Path(bin_dir)
+        stated = self._stated_readme_sizes()
         for name, budget in BUDGETS.items():
             path = bin_dir / name
             if not path.is_file():
@@ -724,6 +750,21 @@ class Checker:
                 self.fail(f"{name} size {size} B exceeds budget {budget} B")
             else:
                 self.ok(f"{name} size {size} B within budget {budget} B")
+            # Exact-match the packaged size the READMEs claim. The
+            # bin-dir must be the stripped packaged binaries
+            # (scripts/package.sh output); a direct cargo build
+            # differs by the path-remap delta and will fail here,
+            # which is the point: README numbers describe the package.
+            short = name.removeprefix("tunnello-")
+            for rel, claimed in sorted(stated.get(short, {}).items()):
+                if claimed != size:
+                    self.fail(f"{rel}: stated {short} size {claimed} B "
+                              f"drifted from packaged {name} {size} B "
+                              f"(delta {size - claimed:+} B); re-measure "
+                              f"with scripts/package.sh and update README")
+                else:
+                    self.ok(f"{rel}: stated {short} size {claimed} B "
+                            f"matches packaged {name} exactly")
 
     # ---------------------------------------------------------- SBOM
     def _licence_manifest(self, counts):
@@ -1595,6 +1636,35 @@ def self_test():
                  for f in checker.failures)
         cases.append(("oversize binary caught", ok, "; ".join(checker.failures)))
         print(f"self-test {'PASS' if ok else 'FAIL'}: oversize binary caught")
+
+    # Lab.14 lane C: README stated packaged sizes must match the
+    # packaged binaries byte-for-byte (stale-but-under-budget numbers
+    # used to pass). GOOD_VI states broker 5.000.000 B.
+    for name, vi, en, broker_size, expect_drift in (
+        ("stated size exact match passes (lab.14)",
+         GOOD_VI, GOOD_EN, 5_000_000, False),
+        ("stated size drift by 1 B caught (lab.14)",
+         GOOD_VI, GOOD_EN, 4_999_999, True),
+        ("stated size drift in README.en caught (lab.14)",
+         GOOD_VI, GOOD_EN + "broker 4,999,999 B.\n", 5_000_000, True),
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _fixture(root, vi, en)
+            bindir = root / "bin"
+            bindir.mkdir()
+            for bin_name, size in (("tunnello-broker", broker_size),
+                                   ("tunnello-client", 1000),
+                                   ("tunnello-acme", 1000)):
+                with open(bindir / bin_name, "wb") as fh:
+                    fh.truncate(size)
+            checker = Checker(root).run(bin_dir=bindir, skip_guard=True)
+            drift = [f for f in checker.failures if "drifted from packaged" in f]
+            ok = bool(drift) == expect_drift and (
+                expect_drift or not checker.failures)
+            cases.append((name, ok, "; ".join(checker.failures)))
+            print(f"self-test {'PASS' if ok else 'FAIL'}: {name}"
+                  + ("" if ok else f" -- {'; '.join(checker.failures)}"))
 
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)
