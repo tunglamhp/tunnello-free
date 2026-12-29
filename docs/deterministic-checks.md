@@ -89,7 +89,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.21 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.22 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
