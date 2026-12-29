@@ -928,6 +928,16 @@ impl TokenStore {
         self.path.as_deref()
     }
 
+    /// SQLite `PRAGMA data_version`: bumps when another connection
+    /// commits (e.g. a CLI `token create` against the running
+    /// broker), unchanged by this connection's own writes. Cheap
+    /// change marker for reload-on-auth-miss (lab.20 lane C).
+    pub fn data_version(&self) -> Result<i64, BrokerError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+            .map_err(store_err)
+    }
+
     /// Set the operator allowlist of exact ordinary slugs honoured
     /// when validating token records in this store.
     pub fn set_allowed_slugs(&self, allowed: Vec<String>) {

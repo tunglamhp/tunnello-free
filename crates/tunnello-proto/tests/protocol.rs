@@ -8,8 +8,8 @@ use tunnello_proto::{
     verify_token_hash, ErrorPayload, Frame, Hello, HelloAck, Limits, Opcode, Open, OpenAck,
     PeerRole, PingPong, ProtoError, RecvWindow, SendWindow, SessionWindow, StreamIdAllocator,
     TunnelKind, TunnelRequest, UdpRegister, UdpRegisterAck, WindowUpdate, HEADER_LEN,
-    INITIAL_WINDOW, MAX_FRAME_PAYLOAD, MAX_SESSION_WINDOW, MAX_STREAMS, MAX_UDP_DATAGRAM,
-    MAX_UDP_SESSIONS, MAX_WINDOW, PROTOCOL_VERSION, RESERVED_SLUGS, SLUG_LEN,
+    INITIAL_WINDOW, MAX_FRAME_PAYLOAD, MAX_SESSION_WINDOW, MAX_STREAMS, MAX_TUNNELS,
+    MAX_UDP_DATAGRAM, MAX_UDP_SESSIONS, MAX_WINDOW, PROTOCOL_VERSION, RESERVED_SLUGS, SLUG_LEN,
     UDP_IDLE_TIMEOUT_SECS,
 };
 
@@ -787,4 +787,27 @@ fn udp_register_schema_has_no_destination() {
         .unwrap()
         .contains(r#""kind":"udp""#));
     assert_eq!(frame.parse_json::<Hello>().unwrap(), hello);
+}
+
+#[test]
+fn limits_validate_tunnel_ceiling_boundaries() {
+    // lab.20 lane A: max_tunnels has a hard protocol cap, so an
+    // operator ceiling or token cap past it refuses validation
+    // instead of silently widening a session; 0 is never
+    // unlimited. The shipped default stays 2.
+    assert_eq!(Limits::default().max_tunnels, 2);
+    for ok in [1, 2, 3, 5, MAX_TUNNELS] {
+        let limits = Limits {
+            max_tunnels: ok,
+            ..Limits::default()
+        };
+        assert!(limits.validate().is_ok(), "max_tunnels {ok} must pass");
+    }
+    for bad in [0, MAX_TUNNELS + 1, u32::MAX] {
+        let limits = Limits {
+            max_tunnels: bad,
+            ..Limits::default()
+        };
+        assert!(limits.validate().is_err(), "max_tunnels {bad} must refuse");
+    }
 }

@@ -103,7 +103,15 @@ broker (tổng số phiên, tổng kết nối public) là dùng chung để ch�
 | `monthly_bytes` | Tổng payload `Data` hai chiều trong **tháng lịch UTC** | Đóng phiên `quota_exceeded`; phiên mới bị từ chối ngay ở Hello |
 | `max_sessions` | Số phiên đồng thời của token | Phiên mới bị từ chối ở Hello |
 | `max_streams` | Số stream đồng thời gộp mọi phiên của token | Kết nối public mới bị đóng, không mở stream |
-| `max_tunnels` | Số tunnel (http+tcp) mỗi phiên | Hello bị từ chối |
+| `max_tunnels` | Số tunnel (http+tcp+udp) mỗi phiên | Hello bị từ chối |
+
+Trần hiệu dụng của một phiên là giá trị **hẹp hơn** giữa cap của token
+và trần phía broker (`serve --max-tunnels-per-session <n>`, mặc định
+2, chấp nhận 1..=16; 0 không bao giờ là unlimited, cờ trùng/gõ sai —
+kể cả `--max-tunnels` của token đặt nhầm vào `serve` — đều từ chối
+khởi động). Một phiên mở cả HTTP+TCP+UDP cần **cả hai** cùng ≥ 3:
+nâng riêng token lên 5 mà broker vẫn mặc định 2 thì Hello vẫn bị
+`quota_exceeded` (phát hiện demo 2026-12-29, vá lab.20 lane A).
 
 Quy ước fail-closed: `None` = không đặt cap (CLI viết `0` để nói rõ
 "unlimited", lưu thành `None`); cap lưu trữ bằng 0 là **không hợp lệ**
@@ -216,6 +224,15 @@ hoặc dùng `create_token_record` / `TokenStore::create_token`.
   không tính vào quota.
 - Reload kho của `serve` là poll 0,5 giây: revoke/rotate qua CLI đóng
   phiên trong tối đa một chu kỳ poll, không phải tức thì tuyệt đối
-  (qua `BrokerHandle` thì ngay).
+  (qua `BrokerHandle` thì ngay). Riêng xác thực: token vừa tạo/xoay
+  bằng CLI dùng được ngay — khi xác thực trượt, broker nạp lại kho
+  một lần nếu kho đã đổi kể từ lần nạp trước (chặn theo phiên bản
+  kho + một luồng duy nhất, đoán token hàng loạt không ép được
+  broker đọc kho liên tục; kho hỏng thì giữ tập cũ và thử lại có
+  giãn cách). Token tìm thấy sau nạp lại không bị tính là một lần
+  xác thực thất bại của bộ chống brute-force; token sai vẫn 401 và
+  vẫn bị khoá như cũ. Cờ lạ hoặc cờ lặp (trừ các cờ lặp được ghi
+  trong `--help`) bị từ chối ở mọi lệnh broker, trước mọi tác dụng
+  phụ.
 - Chưa có giao diện dashboard trong track này; mục 6 là hợp đồng API
   để track dashboard nối vào.

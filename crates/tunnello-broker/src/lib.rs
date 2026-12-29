@@ -109,7 +109,7 @@ use tunnello_proto::{
     generate_slug, generate_token, is_reserved_slug, is_valid_slug, parse_token, verify_token_hash,
     Frame, Hello, HelloAck, Opcode, ProtoError, HEADER_LEN, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION,
 };
-pub use tunnello_proto::{hash_token, Limits, Token, TunnelKind};
+pub use tunnello_proto::{hash_token, Limits, Token, TunnelKind, MAX_TUNNELS};
 pub use udp::{
     UdpLimits, MAX_UDP_RATE_SESSION_BYTES, MAX_UDP_RATE_SESSION_PACKETS, MAX_UDP_RATE_SOURCE_BYTES,
     MAX_UDP_RATE_SOURCE_PACKETS, MAX_UDP_REPLY_ALLOWANCE_BYTES, MAX_UDP_REPLY_FACTOR,
@@ -359,6 +359,15 @@ pub struct BrokerConfig {
     /// validated renewal immediately, without a restart.
     pub cert_reload_interval: Duration,
     pub tokens: Vec<TokenRecord>,
+    /// Operator ceiling for every session: the effective limit is
+    /// the narrower of this and the token's own limits, so raising
+    /// a token alone never widens a session past the broker.
+    /// Defaults to [`Limits::default`] (`max_tunnels` 2); the CLI
+    /// raises the tunnel ceiling with
+    /// `serve --max-tunnels-per-session <n>` inside the hard cap
+    /// [`MAX_TUNNELS`]. Validated fail-closed at startup by
+    /// [`Limits::validate`] (0 and over-cap refuse, never
+    /// unlimited).
     pub limits: Limits,
     pub max_sessions: usize,
     /// Explicit dev escape hatch: allow plain WS on a non-loopback bind.
@@ -382,8 +391,17 @@ pub struct BrokerConfig {
     /// (in addition to `slug_freeze_file` when both are configured).
     /// Tokens themselves still arrive via `tokens` / `replace_tokens`;
     /// the CLI polls the store and reloads, so CLI revoke/rotate closes
-    /// live sessions within one poll interval.
+    /// live sessions within one poll interval. An authentication miss
+    /// also reloads from the store when it changed since the last
+    /// reload (throttled, single-flight), so a token just created or
+    /// rotated by the CLI authenticates immediately instead of
+    /// failing 401 until the next poll.
     pub store: Option<TokenStore>,
+    /// Legacy JSON token store file (`serve --store`). Same
+    /// reload-on-auth-miss as `store`, for the JSON backend: the CLI
+    /// sets this to the `--store` path. `None` with no `store` means
+    /// the token set only changes via `replace_tokens`.
+    pub token_store_file: Option<PathBuf>,
     /// Brute-force policy for upgrade authentication.
     pub auth_policy: AuthPolicy,
     /// Embedded admin dashboard + `/metrics` `/healthz` `/readyz`
@@ -492,6 +510,7 @@ impl Default for BrokerConfig {
             slug_freeze: DEFAULT_SLUG_FREEZE,
             slug_freeze_file: None,
             store: None,
+            token_store_file: None,
             auth_policy: AuthPolicy::default(),
             dashboard: None,
             audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
@@ -1148,6 +1167,38 @@ pub fn create_token_record_with_policy(
 // Broker state / handle
 // ---------------------------------------------------------------------------
 
+/// Version marker of the external token store, cheap to read on an
+/// authentication miss: SQLite `PRAGMA data_version` (bumps when
+/// another connection commits, e.g. a CLI `token create`) or the
+/// JSON store file's length + mtime (the CLI rewrites it atomically).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenStoreMarker {
+    Db(i64),
+    Json {
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    },
+}
+
+/// Minimum interval between failed reload-on-auth-miss attempts
+/// against an unchanged store version. A changed version always
+/// reloads at once: the load is bounded by operator writes, which a
+/// guessing attacker cannot manufacture, and delaying it would
+/// re-open the just-created-token 401 this reload exists to close.
+const AUTH_RELOAD_FAILURE_THROTTLE: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct AuthReloadState {
+    /// Store version whose records were last loaded successfully.
+    /// `None` at startup, so the first miss always syncs once.
+    loaded_marker: Option<TokenStoreMarker>,
+    /// Last failed attempt (version + when), throttled above so a
+    /// corrupt store cannot be re-parsed on every guessed token.
+    failed: Option<(Option<TokenStoreMarker>, std::time::Instant)>,
+    /// Full store loads performed (operator/test observability).
+    loads: u64,
+}
+
 pub(crate) struct BrokerState {
     pub(crate) base_domain: String,
     tcp_bind_ip: IpAddr,
@@ -1184,6 +1235,11 @@ pub(crate) struct BrokerState {
     auth_guard: Mutex<AuthGuard>,
     quota: Arc<QuotaRegistry>,
     store: Option<TokenStore>,
+    token_store_file: Option<PathBuf>,
+    /// Reload-on-auth-miss state (lab.20 lane C): single-flight lock
+    /// plus the store version last loaded, so guessing floods cannot
+    /// turn every miss into a store read.
+    auth_reload: Mutex<AuthReloadState>,
     /// Wave 6 HA identity + timing (lease owner id in the store).
     broker_id: String,
     ha: HaConfig,
@@ -1496,6 +1552,79 @@ impl BrokerState {
             }
         }
         matched
+    }
+
+    /// Authenticate, reloading the external token store once on a
+    /// miss when it changed (lab.20 lane C). A token created or
+    /// rotated by the CLI against a running broker used to 401 until
+    /// the serve poll (<=0.5s); the client treats 401 as fatal and
+    /// the miss also counted toward the brute-force guard. Now the
+    /// miss reloads first and only a still-missing token is a
+    /// failure. Reloads are single-flight and version-gated (see
+    /// [`AuthReloadState`]), so a guessing flood against an unchanged
+    /// store performs no store reads beyond the first.
+    fn authenticate_with_reload(&self, presented: &Token) -> Option<TokenRecord> {
+        if let Some(record) = self.authenticate(presented) {
+            return Some(record);
+        }
+        self.reload_tokens_on_auth_miss();
+        self.authenticate(presented)
+    }
+
+    fn token_store_marker(&self) -> Option<TokenStoreMarker> {
+        if let Some(store) = &self.store {
+            return store.data_version().ok().map(TokenStoreMarker::Db);
+        }
+        let path = self.token_store_file.as_ref()?;
+        let meta = std::fs::metadata(path).ok()?;
+        Some(TokenStoreMarker::Json {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    fn reload_tokens_on_auth_miss(&self) {
+        if self.store.is_none() && self.token_store_file.is_none() {
+            return;
+        }
+        // Single-flight: concurrent misses serialise here; waiters
+        // then see the loaded version and skip their own load.
+        let mut state = self.auth_reload.lock().unwrap();
+        let marker = self.token_store_marker();
+        if marker.is_some() && marker == state.loaded_marker {
+            return;
+        }
+        if let Some((failed_marker, at)) = state.failed {
+            if failed_marker == marker && at.elapsed() < AUTH_RELOAD_FAILURE_THROTTLE {
+                return;
+            }
+        }
+        state.loads += 1;
+        let loaded = match (&self.store, &self.token_store_file) {
+            (Some(store), _) => store.list_tokens(false),
+            (None, Some(path)) => load_token_store(path),
+            (None, None) => return,
+        };
+        match loaded {
+            Ok(records) => {
+                // Authoritative sync, exactly like the serve poll:
+                // revocations/rotations picked up here close live
+                // sessions via replace_tokens_state.
+                self.replace_tokens_state(records);
+                state.loaded_marker = marker;
+                state.failed = None;
+            }
+            Err(e) => {
+                // Keep the previous set (fail-closed for unknown
+                // tokens, existing sessions untouched), throttle
+                // retries against this same store version.
+                eprintln!(
+                    "tunnello-broker: WARNING cannot reload tokens on auth miss, \
+                     keeping previous set: {e}"
+                );
+                state.failed = Some((marker, std::time::Instant::now()));
+            }
+        }
     }
 
     /// Persist the freeze table if a freeze file is configured. Best
@@ -2209,6 +2338,13 @@ impl BrokerHandle {
         self.state.replace_tokens_state(records);
     }
 
+    /// Full token-store loads triggered by authentication misses
+    /// (lab.20 lane C). Version-gated and single-flight: guessing
+    /// against an unchanged store does not grow this counter.
+    pub fn auth_token_reload_loads(&self) -> u64 {
+        self.state.auth_reload.lock().unwrap().loads
+    }
+
     /// Reload verified custom-domain routing (and mock HTTP-01
     /// challenges) from the store. The CLI serve loop calls this on
     /// its poll tick so `domain add/verify/remove` against a running
@@ -2900,6 +3036,8 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         tls_configured,
         cert_watch,
         store: config.store.clone(),
+        token_store_file: config.token_store_file.clone(),
+        auth_reload: Mutex::new(AuthReloadState::default()),
         broker_id: config
             .broker_id
             .clone()
@@ -3358,7 +3496,7 @@ async fn handle_ws_conn<S>(
                 "unauthorized",
             ));
         };
-        match callback_state.authenticate(&presented) {
+        match callback_state.authenticate_with_reload(&presented) {
             None => {
                 // Reason is for aggregate metrics only; the client
                 // still gets the uniform 401 below.

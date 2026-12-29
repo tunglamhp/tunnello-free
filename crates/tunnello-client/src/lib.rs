@@ -648,11 +648,40 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction> 
     let mut token_source = TokenSource::Env;
 
     let mut iter = args.into_iter();
+    // Allowlist discipline (lab.20 lane C): unknown flags already
+    // refused; repeats of a non-repeatable flag refuse too instead
+    // of last-one-wins silently overriding an earlier restriction
+    // (e.g. --token-file then --token-stdin). --fallback-server is
+    // the one repeatable flag.
+    let mut seen: Vec<String> = Vec::new();
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
             _ => (arg.clone(), None),
         };
+        if flag != "--fallback-server" && flag != "--help" && flag != "-h" {
+            // Token source is one choice: --token-file and
+            // --token-stdin together conflict, not last-one-wins.
+            let token_source_conflict = matches!(flag.as_str(), "--token-file" | "--token-stdin")
+                && seen
+                    .iter()
+                    .any(|f| matches!(f.as_str(), "--token-file" | "--token-stdin"));
+            if seen.contains(&flag) || token_source_conflict {
+                return Err(ClientError::Config(format!(
+                    "flag {flag} given more than once (see --help)"
+                )));
+            }
+            seen.push(flag.clone());
+        }
+        if matches!(
+            flag.as_str(),
+            "--allow-private-target" | "--insecure-dev" | "--token-stdin"
+        ) && inline.is_some()
+        {
+            return Err(ClientError::Config(format!(
+                "flag {flag} takes no value (see --help)"
+            )));
+        }
         // Token on argv is refused before anything else, including --token=…
         if flag == "--token" {
             return Err(ClientError::Config(
@@ -2148,6 +2177,67 @@ mod tests {
             assert!(err.to_string().contains("command line"), "{err}");
         }
         assert!(!HELP.contains("--token <"), "help must not offer --token");
+    }
+
+    #[test]
+    fn duplicate_flags_refused_fallback_repeats() {
+        // Lab.20 lane C: repeats refuse instead of last-one-wins.
+        for args in [
+            vec![
+                "--server",
+                "wss://a",
+                "--server",
+                "wss://b",
+                "--http-target",
+                "127.0.0.1:80",
+            ],
+            vec![
+                "--server",
+                "wss://a",
+                "--http-target",
+                "127.0.0.1:80",
+                "--token-file",
+                "a.txt",
+                "--token-stdin",
+            ],
+            vec![
+                "--server",
+                "wss://a",
+                "--http-target",
+                "127.0.0.1:80",
+                "--allow-private-target",
+                "--allow-private-target",
+            ],
+            vec![
+                "--server",
+                "wss://a",
+                "--http-target",
+                "127.0.0.1:80",
+                "--insecure-dev=true",
+            ],
+        ] {
+            assert!(
+                parse_args(args.into_iter().map(String::from)).is_err(),
+                "duplicate/conflicting flags must refuse"
+            );
+        }
+        // --fallback-server is the one repeatable flag.
+        let ok = parse_args(
+            [
+                "--server",
+                "wss://a",
+                "--fallback-server",
+                "wss://b",
+                "--fallback-server",
+                "wss://c",
+                "--http-target",
+                "127.0.0.1:80",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(matches!(ok, CliAction::Run(_)));
     }
 
     #[test]
