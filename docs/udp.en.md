@@ -4,8 +4,8 @@
 [Abuse control](abuse.md) · [Tokens and quota](token-quota.md)
 
 > **Status, stated plainly (lab.19):** Tunnello supports
-> UDP forwarding to exactly one fixed local target since the
-> lab/preview build `v0.1.0-lab.18`; the current lab/preview
+> UDP forwarding to exactly one fixed local target since
+> lab.18; the current lab/preview
 > build `v0.1.0-lab.19` adds operator-configurable rate-limit
 > and reply-budget caps inside fail-closed hard ceilings (not
 > an official release, package unsigned). Merged evidence is in the claim register:
@@ -204,8 +204,8 @@ redacted audit log like other tunnels, with a stated retention
 period; datagram contents are not in the audit log. We do not
 claim no-log.
 
-**When can I use it?** Since the lab/preview build
-`v0.1.0-lab.18` (current lab/preview build `v0.1.0-lab.19`),
+**When can I use it?** Since lab.18 (current lab/preview
+build `v0.1.0-lab.19`),
 with a `udp`-scope token, `--udp-target` on the
 client, and `--udp-bind-ip` on the broker as at the top of this
 page. It is still an unsigned lab build with no real-Internet

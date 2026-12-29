@@ -86,7 +86,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.18 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.19 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
@@ -101,7 +101,7 @@ python3 scripts/check-deterministic.py --bin-dir <thư-mục-bin-đóng-gói>
 python3 scripts/check-deterministic.py --bin-dir dist/arm64 --budget-only
 ```
 
-`--self-test` (233/233 tại lab.18 tích hợp, gồm +33 ca claim
+`--self-test` (233/233 tại lab.19, gồm +33 ca claim
 UDP ở bảng trên — 18 dạng quá đà bị bắt, 15 dạng trung thực qua
 gồm tuyên bố hỗ trợ UDP sau khi gỡ cấm kèm bằng chứng; 200/200
 tại lab.17

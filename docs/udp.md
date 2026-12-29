@@ -4,8 +4,8 @@
 [Chống lạm dụng](abuse.md) · [Token và quota](token-quota.md)
 
 > **Trạng thái nói thẳng (lab.19):** Tunnello hỗ trợ
-> UDP forwarding tới đúng một đích local cố định từ bản lab/preview
-> `v0.1.0-lab.18`, bản lab/preview hiện tại `v0.1.0-lab.19` thêm
+> UDP forwarding tới đúng một đích local cố định từ lab.18, bản
+> lab/preview hiện tại `v0.1.0-lab.19` thêm
 > cấu hình trần rate-limit/ngân sách trả lời cho operator trong
 > trần cứng fail-closed (chưa phát hành chính thức, gói chưa ký số).
 > Bằng chứng hợp nhất ở claim-register: test workspace trên máy
@@ -186,8 +186,8 @@ thể ở mục 3–5 kèm bằng chứng claim-register.
 đã che danh tính như tunnel khác, với thời gian lưu giữ rõ ràng;
 nội dung datagram không nằm trong audit. Không tuyên bố no-log.
 
-**Khi nào dùng được?** Từ bản lab/preview `v0.1.0-lab.18` (bản
-lab/preview hiện tại `v0.1.0-lab.19`) với
+**Khi nào dùng được?** Từ lab.18 (bản lab/preview hiện tại
+`v0.1.0-lab.19`) với
 token scope `udp` + `--udp-target` phía client + `--udp-bind-ip`
 phía broker như đầu trang. Đây vẫn là bản lab chưa ký số, chưa
 đo Internet thật — đừng đưa production quan trọng qua đây.
