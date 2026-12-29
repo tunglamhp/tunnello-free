@@ -18,17 +18,23 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.20`, not an official release.**
-> Internal verification: 594 workspace tests (independent QC
-> lab.20 on a real host: 594/594, including real UDP
+> **Status: lab/preview `v0.1.0-lab.21`, not an official release.**
+> Internal verification: 599 workspace tests (QC
+> lab.21 on a real host: 599/599, including real UDP
 > socket round trips and client-to-local-target echo;
-> deterministic self-test 233/233; lab.19 integrated was 578
+> deterministic self-test 233/233; lab.20 integrated was 594
 > tests, self-test 233/233), an operator-configurable
 > per-session tunnel ceiling `--max-tunnels-per-session`
 > (default 2, hard cap 16, fail-closed; CLI-created tokens work
 > immediately via broker reload on auth miss; unknown/duplicate
 > flags across the whole CLI are refused —
-> [docs/token-quota.md](docs/token-quota.md)), UDP datagram forwarding over WSS
+> [docs/token-quota.md](docs/token-quota.md)),
+> an operator per-session stream ceiling
+> `--max-streams-per-session` (default 2,048 = protocol hard
+> cap, lowerable only; effective cap is the narrower of broker
+> ceiling and token) and a broker-wide session hard cap
+> `--max-sessions` 1..=65,536 (default 1,024, 0 never
+> unlimited), UDP datagram forwarding over WSS
 > to a fixed local target (separate token `udp` scope,
 > destination-free registration against SSRF, per-source
 > mappings expiring after 30 s idle, default reply budget at
@@ -163,7 +169,7 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.20)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.21)**:
   package counts in the README are recomputed from `Cargo.lock`,
   forbidden claims (lab.11: the negation must govern the claim
   within its clause, within 100 characters — an unrelated negation
@@ -191,7 +197,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.20 package itself is still unsigned
+  rejected; the lab.21 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -214,13 +220,13 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.20 binaries (packaged with
+reconnect 0.58 s. Stripped lab.21 binaries (packaged with
 `scripts/package.sh` on a real host, checker `--bin-dir`
-matches these numbers byte for byte): broker 5,420,496 B
-(6 MiB budget; lab.19 integrated 5,405,776 B, +14,720 B —
-per-session tunnel ceiling + token reload + CLI flag allowlist),
-client 2,272,984 B (3 MiB budget; lab.19 2,269,848 B, +3,136 B),
-acme 2,857,736 B (same as lab.19). Building needs
+matches these numbers byte for byte): broker 5,421,904 B
+(6 MiB budget; lab.20 integrated 5,420,496 B, +1,408 B —
+operator per-session stream ceiling + broker session hard cap),
+client 2,272,984 B (3 MiB budget; same as lab.20),
+acme 2,857,736 B (same as lab.20). Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

@@ -18,16 +18,21 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.20`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 594 test workspace (QC độc lập
-> lab.20 trên máy thật lamqt-ev: 594/594, gồm socket
+> **Trạng thái: lab/preview `v0.1.0-lab.21`, chưa phát hành chính
+> thức.** Kiểm chứng nội bộ: 599 test workspace (QC
+> lab.21 trên máy thật lamqt-ev: 599/599, gồm socket
 > UDP thật round-trip + echo client↔đích local; deterministic
-> self-test 233/233; lab.19 tích hợp là 578 test, self-test
+> self-test 233/233; lab.20 tích hợp là 594 test, self-test
 > 233/233), trần tunnel mỗi phiên operator cấu hình
 > `--max-tunnels-per-session` (mặc định 2, trần cứng 16,
 > fail-closed; token tạo bằng CLI dùng ngay nhờ broker nạp lại
 > khi xác thực hụt; cờ lạ/trùng trên toàn CLI bị từ chối —
-> [docs/token-quota.md](docs/token-quota.md)), chuyển tiếp UDP datagram qua WSS tới đích local cố
+> [docs/token-quota.md](docs/token-quota.md)),
+> trần stream mỗi phiên operator `--max-streams-per-session`
+> (mặc định 2.048 = trần cứng giao thức, chỉ hạ xuống được;
+> hiệu dụng là giá trị hẹp hơn giữa trần broker và token) và
+> trần cứng phiên toàn broker `--max-sessions` 1..=65.536
+> (mặc định 1.024, 0 không bao giờ là không giới hạn), chuyển tiếp UDP datagram qua WSS tới đích local cố
 > định (scope token `udp` riêng, đăng ký không field đích chống
 > SSRF, mapping theo nguồn hết hạn idle 30s, ngân sách trả lời
 > mặc định ≤4× byte vào +4.096 byte chống khuếch đại, rate-limit
@@ -146,7 +151,7 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.20)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.21)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
   (lab.11: phủ định phải quản trị claim trong cùng mệnh đề,
   cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
@@ -169,7 +174,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.20 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.21 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -190,12 +195,12 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.20 (đóng gói bằng `scripts/package.sh`
+stripped lab.21 (đóng gói bằng `scripts/package.sh`
 trên lamqt-ev, checker `--bin-dir` khớp từng byte với số này):
-broker 5.420.496 B (trần 6 MiB; lab.19 tích hợp 5.405.776 B,
-+14.720 B — trần tunnel/phiên + nạp lại token + allowlist cờ CLI),
-client 2.272.984 B (trần 3 MiB; lab.19 2.269.848 B, +3.136 B),
-acme 2.857.736 B (bằng lab.19). Build cần Rust ≥ 1.89.
+broker 5.421.904 B (trần 6 MiB; lab.20 tích hợp 5.420.496 B,
++1.408 B — trần stream/phiên operator + trần cứng phiên broker),
+client 2.272.984 B (trần 3 MiB; bằng lab.20),
+acme 2.857.736 B (bằng lab.20). Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng
