@@ -20,7 +20,9 @@ use tokio_tungstenite::tungstenite::http::Request;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-use tunnello_broker::{start_broker, BrokerConfig, BrokerHandle, Limits, TokenRecord, TunnelKind};
+use tunnello_broker::{
+    start_broker, BrokerConfig, BrokerHandle, Limits, TokenRecord, TunnelKind, UdpLimits,
+};
 use tunnello_proto::{
     generate_token, hash_token, ErrorPayload, Frame, Hello, HelloAck, Opcode, PingPong, Token,
     TunnelRequest, UdpRegister, UdpRegisterAck, MAX_UDP_DATAGRAM,
@@ -446,5 +448,53 @@ async fn oversized_client_datagram_is_protocol_error() {
     assert_eq!(frame.opcode, Opcode::Error);
     let err: ErrorPayload = frame.parse_json().unwrap();
     assert_eq!(err.code, "protocol_error");
+    broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_operator_udp_limits_refuse_startup() {
+    // Library-level fail-closed (lab.19): the CLI validates too,
+    // but a library caller must not be able to start a broker with
+    // zero / over-ceiling / incoherent UDP caps either.
+    let (rec, _token) = record(vec![TunnelKind::Udp], udp_limits());
+    for bad in [
+        UdpLimits {
+            reply_factor: 0,
+            ..UdpLimits::default()
+        },
+        UdpLimits {
+            reply_factor: 17,
+            ..UdpLimits::default()
+        },
+        UdpLimits {
+            rate_source_packets: 2000,
+            rate_session_packets: 1999,
+            ..UdpLimits::default()
+        },
+    ] {
+        let config = BrokerConfig {
+            tokens: vec![rec.clone()],
+            base_domain: "localhost".to_string(),
+            udp_limits: bad,
+            ..BrokerConfig::default()
+        };
+        assert!(
+            start_broker(config).await.is_err(),
+            "invalid udp limits must refuse startup: {bad:?}"
+        );
+    }
+    // A valid loosened configuration inside the ceilings starts.
+    let broker = start(
+        vec![rec],
+        BrokerConfig {
+            udp_limits: UdpLimits {
+                reply_factor: 8,
+                reply_allowance_bytes: 0,
+                ..UdpLimits::default()
+            },
+            ..BrokerConfig::default()
+        },
+    )
+    .await;
     broker.shutdown().await;
 }

@@ -110,6 +110,10 @@ use tunnello_proto::{
     Frame, Hello, HelloAck, Opcode, ProtoError, HEADER_LEN, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION,
 };
 pub use tunnello_proto::{hash_token, Limits, Token, TunnelKind};
+pub use udp::{
+    UdpLimits, MAX_UDP_RATE_SESSION_BYTES, MAX_UDP_RATE_SESSION_PACKETS, MAX_UDP_RATE_SOURCE_BYTES,
+    MAX_UDP_RATE_SOURCE_PACKETS, MAX_UDP_REPLY_ALLOWANCE_BYTES, MAX_UDP_REPLY_FACTOR,
+};
 
 use tunnello_obs::doctor::{DoctorInputs, DoctorThresholds, QuotaUsage, StoreStatus};
 use tunnello_obs::{
@@ -321,6 +325,12 @@ pub struct BrokerConfig {
     /// keep a spoofed-source mapping alive, so both refuse startup
     /// (fail-closed).
     pub udp_idle_timeout: Duration,
+    /// Operator UDP rate-limit + reply-budget caps (lab.19).
+    /// Defaults are the lab.18 constants; validation refuses
+    /// startup on zero, over-ceiling or incoherent values
+    /// (fail-closed, no unlimited value). CLI: `--udp-rate-*` /
+    /// `--udp-reply-*` on `serve`.
+    pub udp_limits: UdpLimits,
     pub base_domain: String,
     pub tls: Option<TlsConfig>,
     /// Expected DNS names for the tunnel-WS certificate (lab.17
@@ -465,6 +475,7 @@ impl Default for BrokerConfig {
             tcp_bind_ip: "127.0.0.1".parse().unwrap(),
             udp_bind_ip: "127.0.0.1".parse().unwrap(),
             udp_idle_timeout: Duration::from_secs(tunnello_proto::UDP_IDLE_TIMEOUT_SECS),
+            udp_limits: UdpLimits::default(),
             base_domain: "localhost".to_string(),
             tls: None,
             ws_tls_expected_names: Vec::new(),
@@ -1142,6 +1153,7 @@ pub(crate) struct BrokerState {
     tcp_bind_ip: IpAddr,
     udp_bind_ip: IpAddr,
     udp_idle_timeout: Duration,
+    udp_limits: UdpLimits,
     limits: Limits,
     ping_interval: Duration,
     pong_deadline: Duration,
@@ -2443,6 +2455,7 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
             "udp_idle_timeout must be within 1ms..=300s".to_string(),
         ));
     }
+    config.udp_limits.validate().map_err(BrokerError::Config)?;
     if config.ping_interval.is_zero()
         || config.pong_deadline.is_zero()
         || config.handshake_timeout.is_zero()
@@ -2861,6 +2874,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         tcp_bind_ip: config.tcp_bind_ip,
         udp_bind_ip: config.udp_bind_ip,
         udp_idle_timeout: config.udp_idle_timeout,
+        udp_limits: config.udp_limits,
         limits: config.limits,
         ping_interval: config.ping_interval,
         pong_deadline: config.pong_deadline,
@@ -3707,6 +3721,7 @@ async fn handle_ws_conn<S>(
         quota_runtime,
         state.udp_bind_ip,
         state.udp_idle_timeout,
+        state.udp_limits,
         outbound_tx.clone(),
         shutdown_tx,
         force_close_tx,

@@ -246,10 +246,16 @@ fail-closed, chống SSRF/amplification:
    vào meter byte tháng; vượt meter tháng thì `Error{quota_exceeded}`
    + đóng session như đường `Data`.
 6. **Rate-limit chống amplification.** Cửa sổ cố định 1 giây, hai chiều
-   cộng chung: tối đa 1.000 datagram + 4 MiB mỗi nguồn, 4.000 datagram
-   + 32 MiB mỗi session; vượt thì bỏ. Thêm ngân sách trả lời theo
-   mapping: tổng byte gửi về một nguồn trong đời mapping ≤ 4× byte
-   nguồn đó đã gửi vào + 4.096 byte phụ cấp. Một gói spoof nguồn vì
+   cộng chung, mặc định: tối đa 1.000 datagram + 4 MiB mỗi nguồn,
+   4.000 datagram + 32 MiB mỗi session; vượt thì bỏ. Thêm ngân sách
+   trả lời theo mapping: tổng byte gửi về một nguồn trong đời
+   mapping ≤ 4× byte nguồn đó đã gửi vào + 4.096 byte phụ cấp. Từ
+   lab.19 operator cấu hình được cả hai nhóm trần phía broker
+   (`--udp-rate-*`, `--udp-reply-*`; không đổi protocol/dây) trong
+   trần cứng — nguồn ≤10.000 gói/64 MiB/s, session ≤40.000
+   gói/256 MiB/s và ≥ nguồn, reply factor 1..=16, phụ cấp
+   0..=65.507 byte; ngoài trần/bằng 0/gõ sai flag đều từ chối khởi
+   động, không có giá trị không giới hạn. Một gói spoof nguồn vì
    vậy chỉ mua được lượng trả lời bị chặn cứng, hết hạn ngắn, không
    thành reflector mở.
 7. `Close` cho id mapping xoá mapping ngay (client chủ động đóng);
