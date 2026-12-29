@@ -109,7 +109,7 @@ use tunnello_proto::{
     generate_slug, generate_token, is_reserved_slug, is_valid_slug, parse_token, verify_token_hash,
     Frame, Hello, HelloAck, Opcode, ProtoError, HEADER_LEN, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION,
 };
-pub use tunnello_proto::{hash_token, Limits, Token, TunnelKind, MAX_TUNNELS};
+pub use tunnello_proto::{hash_token, Limits, Token, TunnelKind, MAX_STREAMS, MAX_TUNNELS};
 pub use udp::{
     UdpLimits, MAX_UDP_RATE_SESSION_BYTES, MAX_UDP_RATE_SESSION_PACKETS, MAX_UDP_RATE_SOURCE_BYTES,
     MAX_UDP_RATE_SOURCE_PACKETS, MAX_UDP_REPLY_ALLOWANCE_BYTES, MAX_UDP_REPLY_FACTOR,
@@ -185,6 +185,13 @@ pub struct PublicTlsConfig {
 /// Hard cap on operator-configured custom-domain certificates, so a
 /// config mistake cannot make startup load unbounded key material.
 pub const MAX_CUSTOM_DOMAIN_CERTS: usize = 256;
+
+/// Hard cap on broker-wide concurrent sessions (lab.21):
+/// `serve --max-sessions` (default 1024) is validated against
+/// this in [`validate_config`], so neither the CLI nor a library
+/// caller can configure an effectively unbounded session table.
+/// 0 is never unlimited.
+pub const MAX_BROKER_SESSIONS: usize = 65_536;
 
 /// One operator-issued token as stored by the broker: hash only, never the
 /// raw token.
@@ -2573,10 +2580,11 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
         .limits
         .validate()
         .map_err(|e| BrokerError::Config(e.to_string()))?;
-    if config.max_sessions == 0 {
-        return Err(BrokerError::Config(
-            "max_sessions must be >= 1 (fail-closed, 0 is not unlimited)".to_string(),
-        ));
+    if config.max_sessions == 0 || config.max_sessions > MAX_BROKER_SESSIONS {
+        return Err(BrokerError::Config(format!(
+            "max_sessions must be within 1..={MAX_BROKER_SESSIONS} \
+             (fail-closed, 0 is not unlimited)"
+        )));
     }
     if config.slug_freeze > MAX_SLUG_FREEZE {
         return Err(BrokerError::Config(format!(
