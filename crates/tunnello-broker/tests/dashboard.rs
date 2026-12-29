@@ -18,7 +18,8 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use tunnello_broker::{
     hash_admin_password, start_broker, BrokerConfig, BrokerHandle, DashboardConfig, Limits,
-    LoginPolicy, NewToken, TokenRecord, TokenStore, TunnelKind,
+    LoginPolicy, NewToken, TokenRecord, TokenStore, TunnelKind, DEFAULT_ADMIN_CONNECTIONS,
+    MAX_ADMIN_CONNECTIONS,
 };
 use tunnello_proto::{
     generate_token, hash_token, Frame, Hello, HelloAck, Opcode, Token, TunnelRequest,
@@ -1044,4 +1045,80 @@ async fn unknown_route_404_with_next_step() {
     assert_eq!(resp.status, 404);
     assert!(resp.body.contains("Về Tổng quan"));
     fx.broker.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Lab.22 lane B: admin/portal connection ceiling
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn admin_connection_ceiling_drops_excess_and_recovers() {
+    // Ceiling of 1: a held slowloris-style connection (partial
+    // head, never completed) occupies the only permit; the next
+    // connection is dropped at accept time instead of spawning
+    // unbounded work, and the listener recovers once the held
+    // connection goes away.
+    let fx = start_with(|d| d.max_connections = 1).await;
+    let mut held = TcpStream::connect(fx.admin).await.expect("connect held");
+    held.write_all(b"GET /login HTTP/1.1\r\nHost: x\r\n")
+        .await
+        .unwrap();
+    // Let the accept loop take the permit before probing excess.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut excess = TcpStream::connect(fx.admin).await.expect("connect excess");
+    excess
+        .write_all(b"GET /login HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let read = timeout(Duration::from_secs(3), excess.read(&mut buf))
+        .await
+        .expect("excess connection must be dropped promptly, not queued");
+    // Dropped at accept with the request still unread, the
+    // kernel may answer FIN or RST; both prove no response was
+    // served. Any response bytes would be the failure.
+    match read {
+        Ok(0) => {}
+        Ok(n) => panic!("excess connection got {n} response byte(s), must be dropped"),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Err(e) => panic!("read excess: {e}"),
+    }
+    drop(excess);
+    drop(held);
+
+    // Recovery: a normal request succeeds again (retry briefly
+    // while the held connection's permit drains).
+    let mut last_status = 0;
+    for _ in 0..20 {
+        let resp = http(fx.admin, "GET", "/login", None, None).await;
+        last_status = resp.status;
+        if last_status == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(last_status, 200, "listener recovers after permit release");
+}
+
+#[tokio::test]
+async fn start_broker_rejects_admin_connection_ceiling_out_of_range() {
+    assert_eq!(DEFAULT_ADMIN_CONNECTIONS, 256);
+    assert_eq!(MAX_ADMIN_CONNECTIONS, 4096);
+    for bad in [0, MAX_ADMIN_CONNECTIONS + 1] {
+        let mut dashboard = DashboardConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            hash_admin_password(ADMIN_PASSWORD).unwrap(),
+        );
+        dashboard.max_connections = bad;
+        let config = BrokerConfig {
+            dashboard: Some(dashboard),
+            ..BrokerConfig::default()
+        };
+        let err = match start_broker(config).await {
+            Ok(_) => panic!("max_connections={bad} must refuse startup"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("max_connections"), "{err}");
+    }
 }

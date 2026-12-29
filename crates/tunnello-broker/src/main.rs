@@ -21,7 +21,8 @@ use tunnello_broker::{
     DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig, PortalWebauthnConfig,
     PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord,
     TokenStore, TotpConfig, TunnelKind, UdpLimits, DEFAULT_AUDIT_RETENTION_DAYS,
-    DEFAULT_SLUG_FREEZE, MAX_BROKER_SESSIONS, MAX_SECRET_FILE_BYTES, MAX_STREAMS, MAX_TUNNELS,
+    DEFAULT_SLUG_FREEZE, MAX_ADMIN_CONNECTIONS, MAX_BROKER_SESSIONS, MAX_SECRET_FILE_BYTES,
+    MAX_STREAMS, MAX_TUNNELS,
 };
 
 fn usage() -> &'static str {
@@ -93,7 +94,8 @@ fn usage() -> &'static str {
      \x20     [--max-sessions <n>] [--slug-freeze-days <n>]\n\
      \x20     [--audit-retention-days <n>] [--no-domain-reverify]\n\
      \x20     [--domain-reverify-tick-secs <n>]\n\
-     \x20     [--admin-bind <addr> --admin-password-file <file>]\n\
+     \x20     [--admin-bind <addr> --admin-password-file <file>\n\
+     \x20      [--admin-max-connections <n>]]\n\
      \x20     [--admin-tls-cert <cert.pem> --admin-tls-key <key.pem>\n\
      \x20      [--admin-tls-expected-name <host>]...]\n\
      \x20     [--admin-secure-cookie] [--admin-demo-label] [--portal [--portal-mfa-key-file <file>] [--portal-mail-outbox <dir>]\n\
@@ -154,6 +156,14 @@ fn usage() -> &'static str {
      refuses startup. --max-sessions caps broker-wide concurrent\n\
      sessions (default 1024, accepted 1..=65536, 0 never\n\
      unlimited).\n\
+     \n\
+     --admin-max-connections caps concurrent connections on the\n\
+     admin/portal listener (default 256, accepted 1..=4096, 0 never\n\
+     unlimited); excess connections are dropped at accept time and\n\
+     one request (head + body) must arrive within a total 10 s\n\
+     deadline, so a slowloris flood cannot hold the listener. The\n\
+     flag needs --admin-bind/--admin-password-file; without the\n\
+     dashboard it refuses startup instead of being silently inert.\n\
      \n\
      `admin set-password` reads the new admin password from stdin (never\n\
      argv) and writes only its Argon2id hash to the password file (mode\n\
@@ -530,6 +540,7 @@ fn command_spec(command: &str, sub: Option<&str>) -> Option<CommandSpec> {
                 "slug-freeze-days",
                 "admin-bind",
                 "admin-password-file",
+                "admin-max-connections",
                 "portal-mfa-key-file",
                 "portal-webauthn-rp-id",
                 "portal-webauthn-origin",
@@ -2326,6 +2337,36 @@ fn apply_max_streams_flag(args: &Args, limits: &mut Limits) -> Result<(), String
     }
 }
 
+/// Parse the operator admin/portal connection-ceiling flag
+/// (lab.22 lane B), mirroring the lab.20/21 ceiling flags:
+/// non-numeric/negative/overflowing values and anything outside
+/// `1..=MAX_ADMIN_CONNECTIONS` refuse startup (0 is never
+/// unlimited); a repeated flag is refused by the serve allowlist
+/// before this runs, and `DashboardConfig::validate` re-checks
+/// the range in `start_broker` for library callers. Parsed
+/// before the token store is opened so a bad value is refused
+/// with its own error, never masked by a store problem. `None`
+/// (no flag) keeps the dashboard default.
+fn parse_admin_max_connections_flag(args: &Args) -> Result<Option<usize>, String> {
+    match args.get("admin-max-connections") {
+        None => Ok(None),
+        Some(v) => {
+            let n: u64 = v
+                .parse()
+                .map_err(|e| format!("invalid --admin-max-connections {v:?}: {e}"))?;
+            let n = usize::try_from(n)
+                .map_err(|_| "--admin-max-connections is too large".to_string())?;
+            if n == 0 || n > MAX_ADMIN_CONNECTIONS {
+                return Err(format!(
+                    "--admin-max-connections must be within 1..={MAX_ADMIN_CONNECTIONS} \
+                     (fail-closed, 0 is not unlimited)"
+                ));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
 async fn serve(args: &Args) -> Result<(), String> {
     // SIGHUP = reload TLS certificates now (lab.14): the export hook
     // signals after both renames instead of waiting for the 30 s file
@@ -2338,6 +2379,16 @@ async fn serve(args: &Args) -> Result<(), String> {
     #[cfg(unix)]
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| format!("cannot register SIGHUP handler: {e}"))?;
+    // Validate the admin connection ceiling (and that it has a
+    // dashboard to apply to) before opening the token store.
+    let admin_max_connections = parse_admin_max_connections_flag(args)?;
+    if admin_max_connections.is_some()
+        && !(args.get("admin-bind").is_some() && args.get("admin-password-file").is_some())
+    {
+        return Err("--admin-max-connections needs the dashboard \
+             (--admin-bind + --admin-password-file)"
+            .to_string());
+    }
     let backend = args.backend()?;
     let (tokens, store, freeze_base) = match &backend {
         Backend::Db(store) => (
@@ -2568,6 +2619,9 @@ async fn serve(args: &Args) -> Result<(), String> {
                 .trim()
                 .to_string();
             let mut dashboard = DashboardConfig::new(bind, password_hash);
+            if let Some(n) = admin_max_connections {
+                dashboard.max_connections = n;
+            }
             dashboard.password_file = Some(PathBuf::from(password_file));
             dashboard.secure_cookie = args.has("admin-secure-cookie");
             dashboard.demo_label = args.has("admin-demo-label");
@@ -3254,5 +3308,67 @@ mod cli_allowlist_tests {
         ] {
             assert!(checked("serve", None, raw).is_err(), "must refuse: {raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod admin_max_connections_flag_tests {
+    use super::*;
+    use tunnello_broker::DEFAULT_ADMIN_CONNECTIONS;
+
+    fn args(raw: &[&str]) -> Args {
+        parse_args(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>()).expect("parse args")
+    }
+
+    #[test]
+    fn admin_max_connections_flag_default_and_apply() {
+        // No flag: None, so the dashboard keeps its default.
+        assert_eq!(parse_admin_max_connections_flag(&args(&[])).unwrap(), None);
+        let dash = DashboardConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            hash_admin_password("correct horse battery staple").unwrap(),
+        );
+        assert_eq!(dash.max_connections, DEFAULT_ADMIN_CONNECTIONS);
+        for ok in ["1", "64", "4096"] {
+            assert_eq!(
+                parse_admin_max_connections_flag(&args(&["--admin-max-connections", ok])).unwrap(),
+                Some(ok.parse::<usize>().unwrap())
+            );
+        }
+        assert_eq!(MAX_ADMIN_CONNECTIONS, 4096);
+    }
+
+    #[test]
+    fn admin_max_connections_flag_refuses_out_of_range() {
+        for raw in [
+            &["--admin-max-connections", "0"][..],    // never unlimited
+            &["--admin-max-connections", "4097"][..], // past hard cap
+            &["--admin-max-connections", "-1"][..],
+            &["--admin-max-connections", "many"][..],
+            &["--admin-max-connections", "99999999999999999999"][..], // > u64
+        ] {
+            assert!(
+                parse_admin_max_connections_flag(&args(raw)).is_err(),
+                "must refuse: {raw:?}"
+            );
+        }
+        // The serve allowlist takes the documented flag and refuses
+        // a mistyped variant instead of ignoring it.
+        let ok = parse_args(
+            &["--db", "a.db", "--admin-max-connections", "64"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        validate_args("serve", None, &ok).unwrap();
+        let typo = parse_args(
+            &["--db", "a.db", "--admin-max-connection", "64"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(validate_args("serve", None, &typo).is_err());
     }
 }

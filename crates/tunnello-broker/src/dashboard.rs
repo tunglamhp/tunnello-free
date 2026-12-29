@@ -92,6 +92,25 @@ impl Default for LoginPolicy {
     }
 }
 
+/// Default concurrent-connection ceiling for the admin/portal
+/// listener (lab.22 lane B). Before this cap the listener spawned
+/// one task per accepted connection with no bound at all — the
+/// only network surface in the broker without a semaphore (the WS
+/// listener has the session cap, public HTTP/HTTPS/TCP share a
+/// 4096 permit pool). That matters once `--portal` puts public
+/// signup/login on this listener: a slowloris flood could hold
+/// unbounded tasks/FDs, each buffering up to the 16 KiB head +
+/// 64 KiB body caps. 256 is generous for an admin surface plus a
+/// staging portal (one request per connection, no keep-alive)
+/// while bounding the worst case; operators on small hosts can
+/// lower it, larger portals can raise it inside the hard cap.
+pub const DEFAULT_ADMIN_CONNECTIONS: usize = 256;
+/// Hard cap on [`DashboardConfig::max_connections`], however
+/// configured — aligned with the public-listener permit pool so
+/// no single surface can be configured effectively unbounded.
+/// 0 is never unlimited.
+pub const MAX_ADMIN_CONNECTIONS: usize = 4096;
+
 /// Embedded dashboard configuration. `None` in `BrokerConfig` means no
 /// admin listener at all (the broker then exposes no dashboard and no
 /// metrics endpoint).
@@ -122,6 +141,12 @@ pub struct DashboardConfig {
     pub secure_cookie: bool,
     /// Absolute session lifetime.
     pub session_ttl: Duration,
+    /// Concurrent connections admitted on the admin/portal
+    /// listener; excess connections are dropped at accept time
+    /// (fail-closed, before any TLS or request work). Must be
+    /// within `1..=MAX_ADMIN_CONNECTIONS`; 0 is never unlimited.
+    /// CLI: `serve --admin-max-connections <n>`.
+    pub max_connections: usize,
     /// Show a visible "DEMO" badge (staging/screenshot data only).
     pub demo_label: bool,
     pub login_policy: LoginPolicy,
@@ -175,6 +200,7 @@ impl DashboardConfig {
             tls_expected_names: Vec::new(),
             secure_cookie: false,
             session_ttl: Duration::from_secs(8 * 60 * 60),
+            max_connections: DEFAULT_ADMIN_CONNECTIONS,
             demo_label: false,
             login_policy: LoginPolicy::default(),
             oidc: None,
@@ -199,6 +225,12 @@ impl DashboardConfig {
             return Err(BrokerError::Config(
                 "admin password hash is not a valid Argon2 PHC string".to_string(),
             ));
+        }
+        if self.max_connections == 0 || self.max_connections > MAX_ADMIN_CONNECTIONS {
+            return Err(BrokerError::Config(format!(
+                "dashboard max_connections must be within 1..={MAX_ADMIN_CONNECTIONS} \
+                 (fail-closed, 0 is not unlimited)"
+            )));
         }
         if self.session_ttl.is_zero() || self.session_ttl > Duration::from_secs(7 * 24 * 3600) {
             return Err(BrokerError::Config(
@@ -468,6 +500,10 @@ pub(crate) struct DashboardState {
     login_guard: Mutex<HashMap<IpAddr, LoginGuardEntry>>,
     /// Bounds concurrent Argon2 memory (see `Argon2Gate`).
     argon2_gate: Argon2Gate,
+    /// Bounds concurrent admin/portal connections (lab.22 lane B):
+    /// one permit per accepted connection, held for its whole
+    /// lifetime (TLS handshake + request + response).
+    conn_semaphore: Arc<Semaphore>,
     oidc: Option<Arc<OidcClient>>,
     totp: Option<Arc<TotpGuard>>,
     /// Customer portal (lab.5): own sessions/guards, shared
@@ -493,6 +529,12 @@ impl DashboardState {
             generation: std::sync::atomic::AtomicU64::new(1),
             login_guard: Mutex::new(HashMap::new()),
             argon2_gate: Argon2Gate::default(),
+            // `validate` refuses out-of-range values at startup;
+            // clamp here too so no construction path can widen
+            // past the hard cap or wedge at zero permits.
+            conn_semaphore: Arc::new(Semaphore::new(
+                config.max_connections.clamp(1, MAX_ADMIN_CONNECTIONS),
+            )),
             oidc: config.oidc.clone().map(|c| Arc::new(OidcClient::new(c))),
             totp: match &config.totp {
                 Some(totp) => Some(Arc::new(TotpGuard::load(totp)?)),
@@ -911,9 +953,15 @@ async fn write_response<S: AsyncWrite + Unpin>(stream: &mut S, resp: &Response) 
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    let _ = stream.write_all(head.as_bytes()).await;
-    let _ = stream.write_all(&resp.body).await;
-    let _ = stream.shutdown().await;
+    // A reader that never drains must not hold its connection
+    // permit forever (lab.22 lane B): the whole response write
+    // shares the same total deadline as the request read.
+    let _ = timeout(IO_TIMEOUT, async {
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(&resp.body).await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -962,6 +1010,31 @@ fn parse_pairs(raw: &str) -> HashMap<String, String> {
 }
 
 async fn read_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    peer: SocketAddr,
+) -> Result<Request, u16> {
+    read_request_deadline(stream, peer, IO_TIMEOUT).await
+}
+
+/// Read one request under a **total** deadline (lab.22 lane B).
+/// The per-read timeouts inside only bound gaps between reads, so
+/// a client trickling one byte just inside each gap could hold a
+/// connection (and its permit) for head-cap x gap — hours. The
+/// public HTTP listener already wraps its head read in one total
+/// timeout; the admin/portal listener now does the same for
+/// head + body together. 10 s is generous for a <=64 KiB form.
+async fn read_request_deadline<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    peer: SocketAddr,
+    deadline: Duration,
+) -> Result<Request, u16> {
+    match timeout(deadline, read_request_inner(stream, peer)).await {
+        Ok(result) => result,
+        Err(_) => Err(400),
+    }
+}
+
+async fn read_request_inner<S: AsyncRead + Unpin>(
     stream: &mut S,
     peer: SocketAddr,
 ) -> Result<Request, u16> {
@@ -1060,10 +1133,22 @@ pub(crate) async fn run_admin_listener(
             }
         };
         let _ = stream.set_nodelay(true);
+        // Fail-closed connection ceiling (lab.22 lane B), checked
+        // before any TLS/request work: no permit, no task. Excess
+        // connections are dropped without a response — on a TLS
+        // listener there is no plain channel to answer on, and a
+        // uniform drop gives a flooder no oracle. Legitimate
+        // clients retry; the ceiling is operator-tunable inside
+        // the hard cap (`--admin-max-connections`).
+        let permit = match dash.conn_semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
         let state = state.clone();
         let dash = dash.clone();
         let tls_acceptor = tls_acceptor.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             match tls_acceptor {
                 Some(acceptor) => {
                     if let Ok(Ok(mut tls_stream)) =
@@ -4505,6 +4590,58 @@ fn account_reactivate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_connection_ceiling_default_and_validate_bounds() {
+        let hash = hash_admin_password("correct horse battery staple").unwrap();
+        let mut config = DashboardConfig::new("127.0.0.1:0".parse().unwrap(), hash);
+        assert_eq!(config.max_connections, DEFAULT_ADMIN_CONNECTIONS);
+        assert_eq!(DEFAULT_ADMIN_CONNECTIONS, 256);
+        assert_eq!(MAX_ADMIN_CONNECTIONS, 4096);
+        config.validate().unwrap();
+        for ok in [1, 256, MAX_ADMIN_CONNECTIONS] {
+            config.max_connections = ok;
+            config.validate().unwrap();
+        }
+        for bad in [0, MAX_ADMIN_CONNECTIONS + 1, usize::MAX] {
+            config.max_connections = bad;
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("max_connections"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_request_total_deadline_cuts_trickling_head() {
+        // A head that never terminates, with the writer held open:
+        // per-read gaps are unbounded here, so only the total
+        // deadline can cut it. Before lab.22 lane B this held the
+        // connection for the full per-read timeout per chunk.
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"GET /login HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let started = Instant::now();
+        let result = read_request_deadline(&mut server, peer, Duration::from_millis(150)).await;
+        assert_eq!(result.err(), Some(400));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "total deadline must cut well before the per-read timeout"
+        );
+        drop(client);
+        // A complete request inside the deadline still parses.
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"GET /login HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let req = read_request_deadline(&mut server, peer, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/login");
+    }
 
     #[test]
     fn metrics_requires_auth_off_loopback() {
