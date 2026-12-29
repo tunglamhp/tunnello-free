@@ -71,6 +71,16 @@ Internet thật để hứa điều gì về tốc độ.
   chủ client cấu hình (như HTTP/TCP hiện tại), không mở mọi cổng
   và không cho người gửi bên ngoài chọn đích tuỳ ý. Broadcast/
   multicast không đi qua tunnel.
+- **Doctor probe UDP rất hẹp.** `tunnello-client doctor` chỉ
+  probe đúng đích UDP đã lưu trong cấu hình (địa chỉ gõ kèm
+  `--udp-target` chỉ là giá trị sửa khi `--fix`, không bị probe
+  trước khi lưu), gửi đúng một datagram rỗng trên socket
+  connected, không thử lại: có trả lời là OK, ICMP port
+  unreachable là FAIL, im lặng là WARN (UDP không bắt tay nên im
+  lặng không chứng minh dịch vụ chết). Đích công cộng,
+  multicast/broadcast, link-local/metadata, unspecified và cổng
+  0 không bao giờ bị probe; đích private/unique-local chỉ probe
+  khi cấu hình đã bật `allow_private_target`.
 - **Scope riêng theo token.** Token chỉ được mở loại tunnel
   trong scope của nó; UDP phải là scope riêng để token HTTP cũ
   không tự nhiên mở được UDP.

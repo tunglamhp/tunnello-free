@@ -79,6 +79,18 @@ anything about speed.
   today): it does not open every port, and outside senders do
   not choose arbitrary destinations. Broadcast/multicast does
   not cross the tunnel.
+- **The doctor UDP probe is deliberately narrow.**
+  `tunnello-client doctor` probes only the UDP destination
+  already saved in the config (an address given with
+  `--udp-target` is only a `--fix` replacement value and is not
+  probed before it is saved), sending exactly one empty datagram
+  on a connected socket with no retry: a reply is OK, ICMP
+  port-unreachable is FAIL, silence is WARN (UDP has no
+  handshake, so silence does not prove the service is dead).
+  Public, multicast/broadcast, link-local/metadata, unspecified
+  and port-0 destinations are never probed; private/unique-local
+  destinations are probed only when the config already sets
+  `allow_private_target`.
 - **Separate token scope.** A token may only open tunnel kinds
   in its scope; UDP must be its own scope so an old HTTP token
   does not silently gain UDP.
