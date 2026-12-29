@@ -77,8 +77,8 @@ Internet thật để hứa điều gì về tốc độ.
 - **Metadata vẫn tồn tại.** Broker cần metadata vận hành (thời
   gian, token id, số byte/gói, sự kiện quota/lạm dụng) để vận
   hành và chống lạm dụng, có thời gian lưu giữ rõ ràng như audit
-  hiện tại. Ai cần ẩn danh tuyệt đối thì đây không phải công cụ
-  đó.
+  hiện tại. Không tuyên bố ẩn danh tuyệt đối: ai cần mức đó thì
+  đây không phải công cụ đó.
 
 ## 4. Khuếch đại (amplification) và lạm dụng — vì sao UDP nhạy cảm
 
