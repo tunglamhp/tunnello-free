@@ -21,8 +21,8 @@ use tunnello_broker::{
     DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig, PortalWebauthnConfig,
     PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord,
     TokenStore, TotpConfig, TunnelKind, UdpLimits, DEFAULT_AUDIT_RETENTION_DAYS,
-    DEFAULT_SLUG_FREEZE, MAX_ADMIN_CONNECTIONS, MAX_BROKER_SESSIONS, MAX_SECRET_FILE_BYTES,
-    MAX_STREAMS, MAX_TUNNELS,
+    DEFAULT_SLUG_FREEZE, MAX_ADMIN_CONNECTIONS, MAX_BROKER_SESSIONS, MAX_CONCURRENT_HANDSHAKES,
+    MAX_SECRET_FILE_BYTES, MAX_STREAMS, MAX_TUNNELS,
 };
 
 fn usage() -> &'static str {
@@ -91,7 +91,8 @@ fn usage() -> &'static str {
      \x20      [--tls-expected-name <host>]...] [--allow-plain-dev]\n\
      \x20     [--https-bind <addr> --https-tls-cert <cert.pem> --https-tls-key <key.pem>\n\
      \x20      [--custom-domain-tls <domain>=<cert.pem>:<key.pem>]...]\n\
-     \x20     [--max-sessions <n>] [--slug-freeze-days <n>]\n\
+     \x20     [--max-sessions <n>] [--ws-max-handshakes <n>]\n\
+     \x20     [--slug-freeze-days <n>]\n\
      \x20     [--audit-retention-days <n>] [--no-domain-reverify]\n\
      \x20     [--domain-reverify-tick-secs <n>]\n\
      \x20     [--admin-bind <addr> --admin-password-file <file>\n\
@@ -156,6 +157,15 @@ fn usage() -> &'static str {
      refuses startup. --max-sessions caps broker-wide concurrent\n\
      sessions (default 1024, accepted 1..=65536, 0 never\n\
      unlimited).\n\
+     \n\
+     --ws-max-handshakes caps concurrent WebSocket handshakes on\n\
+     the tunnel listener (default 256, accepted 1..=4096, 0 never\n\
+     unlimited): one permit per accepted connection, held from\n\
+     accept until the Hello is acked, so an unauthenticated or\n\
+     slowloris flood cannot consume every session permit or\n\
+     connection task; excess connections get a uniform 503 at\n\
+     accept time. TLS, the WS upgrade and the Hello share one\n\
+     overall 10 s handshake deadline measured from accept.\n\
      \n\
      --admin-max-connections caps concurrent connections on the\n\
      admin/portal listener (default 256, accepted 1..=4096, 0 never\n\
@@ -541,6 +551,7 @@ fn command_spec(command: &str, sub: Option<&str>) -> Option<CommandSpec> {
                 "admin-bind",
                 "admin-password-file",
                 "admin-max-connections",
+                "ws-max-handshakes",
                 "portal-mfa-key-file",
                 "portal-webauthn-rp-id",
                 "portal-webauthn-origin",
@@ -2347,6 +2358,37 @@ fn apply_max_streams_flag(args: &Args, limits: &mut Limits) -> Result<(), String
 /// before the token store is opened so a bad value is refused
 /// with its own error, never masked by a store problem. `None`
 /// (no flag) keeps the dashboard default.
+/// Parse the operator WS handshake-pool flag (lab.23 lane B),
+/// mirroring [`parse_admin_max_connections_flag`]: non-numeric/
+/// negative/overflowing values and anything outside
+/// `1..=MAX_CONCURRENT_HANDSHAKES` refuse startup (0 is never
+/// unlimited); a repeated flag is refused by the serve allowlist
+/// before this runs, and `validate_config` re-checks the range in
+/// `start_broker` for library callers. Parsed before the token
+/// store is opened so a bad value is refused with its own error,
+/// never masked by a store problem. `None` (no flag) keeps the
+/// broker default.
+fn parse_ws_max_handshakes_flag(args: &Args) -> Result<Option<usize>, String> {
+    match args.get("ws-max-handshakes") {
+        None => Ok(None),
+        Some(v) => {
+            let n: u64 = v
+                .parse()
+                .map_err(|e| format!("invalid --ws-max-handshakes {v:?}: {e}"))?;
+            let n =
+                usize::try_from(n).map_err(|_| "--ws-max-handshakes is too large".to_string())?;
+            if n == 0 || n > MAX_CONCURRENT_HANDSHAKES {
+                return Err(format!(
+                    "--ws-max-handshakes must be within \
+                     1..={MAX_CONCURRENT_HANDSHAKES} \
+                     (fail-closed, 0 is not unlimited)"
+                ));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
 fn parse_admin_max_connections_flag(args: &Args) -> Result<Option<usize>, String> {
     match args.get("admin-max-connections") {
         None => Ok(None),
@@ -2382,6 +2424,8 @@ async fn serve(args: &Args) -> Result<(), String> {
     // Validate the admin connection ceiling (and that it has a
     // dashboard to apply to) before opening the token store.
     let admin_max_connections = parse_admin_max_connections_flag(args)?;
+    // Same early validation for the WS handshake pool (lab.23).
+    let ws_max_handshakes = parse_ws_max_handshakes_flag(args)?;
     if admin_max_connections.is_some()
         && !(args.get("admin-bind").is_some() && args.get("admin-password-file").is_some())
     {
@@ -2563,6 +2607,9 @@ async fn serve(args: &Args) -> Result<(), String> {
             "tunnello-broker: {} operator allowed-slug entr(ies) loaded",
             config.allowed_slugs.len()
         );
+    }
+    if let Some(n) = ws_max_handshakes {
+        config.max_concurrent_handshakes = n;
     }
     if let Some(v) = args.get("max-sessions") {
         config.max_sessions = v
@@ -3370,5 +3417,74 @@ mod admin_max_connections_flag_tests {
         )
         .unwrap();
         assert!(validate_args("serve", None, &typo).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ws_max_handshakes_flag_tests {
+    use super::*;
+    use tunnello_broker::DEFAULT_MAX_CONCURRENT_HANDSHAKES;
+
+    fn args(raw: &[&str]) -> Args {
+        parse_args(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>()).expect("parse args")
+    }
+
+    #[test]
+    fn ws_max_handshakes_flag_default_and_apply() {
+        // No flag: None, so the broker keeps its default pool.
+        assert_eq!(parse_ws_max_handshakes_flag(&args(&[])).unwrap(), None);
+        assert_eq!(
+            BrokerConfig::default().max_concurrent_handshakes,
+            DEFAULT_MAX_CONCURRENT_HANDSHAKES
+        );
+        assert_eq!(DEFAULT_MAX_CONCURRENT_HANDSHAKES, 256);
+        for ok in ["1", "64", "4096"] {
+            assert_eq!(
+                parse_ws_max_handshakes_flag(&args(&["--ws-max-handshakes", ok])).unwrap(),
+                Some(ok.parse::<usize>().unwrap())
+            );
+        }
+        assert_eq!(MAX_CONCURRENT_HANDSHAKES, 4096);
+    }
+
+    #[test]
+    fn ws_max_handshakes_flag_refuses_out_of_range() {
+        for raw in [
+            &["--ws-max-handshakes", "0"][..],    // never unlimited
+            &["--ws-max-handshakes", "4097"][..], // past hard cap
+            &["--ws-max-handshakes", "-1"][..],
+            &["--ws-max-handshakes", "many"][..],
+            &["--ws-max-handshakes", "99999999999999999999"][..], // > u64
+        ] {
+            assert!(
+                parse_ws_max_handshakes_flag(&args(raw)).is_err(),
+                "must refuse: {raw:?}"
+            );
+        }
+        // The serve allowlist takes the documented flag and refuses
+        // a mistyped variant and a repeated flag instead of
+        // ignoring either.
+        let ok = parse_args(
+            &["--db", "a.db", "--ws-max-handshakes", "64"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        validate_args("serve", None, &ok).unwrap();
+        for raw in [
+            &["--db", "a.db", "--ws-max-handshake", "64"][..],
+            &[
+                "--db",
+                "a.db",
+                "--ws-max-handshakes",
+                "64",
+                "--ws-max-handshakes",
+                "32",
+            ][..],
+        ] {
+            let bad = parse_args(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+            assert!(validate_args("serve", None, &bad).is_err(), "{raw:?}");
+        }
     }
 }

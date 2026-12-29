@@ -282,12 +282,15 @@ async fn origin_refused_openack_false() {
     let echo = start_echo_origin().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    // A port nothing listens on.
-    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_port = dead.local_addr().unwrap().port();
-    drop(dead);
+    // Port 0 can never have a listener (binding it asks the OS for
+    // an ephemeral port), so connecting is refused deterministically.
+    // The previous bind-then-drop "dead port" raced the rest of the
+    // parallel suite: another test could be assigned that exact
+    // ephemeral port between the drop and the client's connect, the
+    // connect then succeeded, and OpenAck came back ok:true
+    // (lab.23 integrator flake).
     let mut config = client_config(port, &echo);
-    config.http_target = Some(format!("127.0.0.1:{dead_port}").parse().unwrap());
+    config.http_target = Some("127.0.0.1:0".parse().unwrap());
     config.tcp_target = None;
     let (shutdown, mut events, client) = spawn_client(config);
     let mut ws = mock_handshake(&listener).await;
@@ -295,12 +298,10 @@ async fn origin_refused_openack_false() {
 
     let ack = open_stream(&mut ws, 1, TunnelKind::Http).await;
     assert!(!ack.ok, "{ack:?}");
-    assert!(
-        !ack.error
-            .as_deref()
-            .unwrap_or("")
-            .contains(&dead_port.to_string()),
-        "error must not leak internal address: {ack:?}"
+    assert_eq!(
+        ack.error.as_deref(),
+        Some("origin refused"),
+        "error must be the fixed category, never the internal address: {ack:?}"
     );
 
     shutdown.cancel();

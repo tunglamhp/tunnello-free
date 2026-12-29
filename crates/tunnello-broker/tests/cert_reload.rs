@@ -96,9 +96,25 @@ fn replace_file(path: &PathBuf, contents: &str) {
     std::fs::rename(&tmp, path).unwrap();
 }
 
+/// Install a cert/key pair the careful-hook way (lab.23): write
+/// both temp files first, then rename back to back, so the
+/// intermediate cert-new/key-old window is two adjacent renames
+/// rather than a whole file write. The watcher additionally
+/// requires the candidate to stay unchanged across two polls
+/// spanning its minimum stable window before counting an attempt,
+/// so a scheduling stall between the renames (the ARM64/qemu flake
+/// this fixes) cannot be counted as a mismatched-pair rejection.
+fn install_files(tls: &TlsConfig, cert_pem: &str, key_pem: &str) {
+    let cert_tmp = tls.cert_pem.with_extension("pem.tmp");
+    let key_tmp = tls.key_pem.with_extension("pem.tmp");
+    std::fs::write(&cert_tmp, cert_pem).unwrap();
+    std::fs::write(&key_tmp, key_pem).unwrap();
+    std::fs::rename(&cert_tmp, &tls.cert_pem).unwrap();
+    std::fs::rename(&key_tmp, &tls.key_pem).unwrap();
+}
+
 fn install_pair(tls: &TlsConfig, leaf: &Leaf) {
-    replace_file(&tls.cert_pem, &leaf.cert_pem);
-    replace_file(&tls.key_pem, &leaf.key_pem);
+    install_files(tls, &leaf.cert_pem, &leaf.key_pem);
 }
 
 async fn start_https(ca: &TestCa, initial: &Leaf) -> (BrokerHandle, SocketAddr, TlsConfig) {
@@ -155,9 +171,11 @@ async fn visit(ca: &TestCa, addr: SocketAddr) -> (Vec<u8>, String) {
 }
 
 /// Wait until the https-default slot reaches the wanted reload
-/// counts (watcher poll is 50 ms, stable-pair needs two polls).
+/// counts (watcher poll is 50 ms; a candidate must stay unchanged
+/// across two polls spanning the watcher's 2 s minimum stable
+/// window, lab.23, so each transition takes ~2 s by design).
 async fn wait_reloads(broker: &BrokerHandle, ok: u64, failed: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let status = broker
             .cert_status()
@@ -243,8 +261,7 @@ async fn hot_reload_swaps_and_rejections_keep_previous() {
     assert_eq!(leaf, v2.der, "expired candidate keeps previous certificate");
 
     // 3) Mismatched key (v3 cert + v2 key).
-    replace_file(&tls.cert_pem, &v3.cert_pem);
-    replace_file(&tls.key_pem, &v2.key_pem);
+    install_files(&tls, &v3.cert_pem, &v2.key_pem);
     wait_reloads(&broker, 1, 3).await;
     let (leaf, _) = visit(&ca, addr).await;
     assert_eq!(leaf, v2.der, "mismatched key keeps previous certificate");
@@ -639,7 +656,7 @@ async fn handshake_leaf(ca: &TestCa, addr: SocketAddr, name: &str) -> Vec<u8> {
 }
 
 async fn wait_slot(broker: &BrokerHandle, slot: usize, ok: u64, failed: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let status = broker.cert_status()[slot].clone();
         if status.reloads_ok >= ok && status.reloads_failed >= failed {
@@ -883,8 +900,7 @@ async fn per_slot_reload_independence_and_cross_tenant_rejection() {
     );
 
     // 4) Custom B mismatched key (B cert + A key): B keeps v1, A on v2.
-    replace_file(&custom_b_tls.cert_pem, &b_v2.cert_pem);
-    replace_file(&custom_b_tls.key_pem, &a_v2.key_pem);
+    install_files(&custom_b_tls, &b_v2.cert_pem, &a_v2.key_pem);
     wait_slot(&broker, SLOT_CUSTOM_B, 0, 1).await;
     assert_error_path_free(&broker, SLOT_CUSTOM_B, &ca);
     assert_eq!(handshake_leaf(&ca, https_addr, CUSTOM_B).await, b_v1.der);
@@ -914,7 +930,7 @@ async fn per_slot_reload_independence_and_cross_tenant_rejection() {
         admin_v2.der
     );
     install_pair(&ws_tls, &ws_v2);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while broker.cert_status()[SLOT_WS].last_reload_error.is_some() {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -1023,8 +1039,11 @@ async fn oversized_cert_and_key_rejected_previous_keeps_serving() {
 
     // 1) Valid v2 cert padded past the cert cap + matching v2 key:
     // rejected on size alone, v1 keeps serving, no swap.
-    replace_file(&tls.cert_pem, &pad_to(&v2.cert_pem, marker, CERT_CAP + 1));
-    replace_file(&tls.key_pem, &v2.key_pem);
+    install_files(
+        &tls,
+        &pad_to(&v2.cert_pem, marker, CERT_CAP + 1),
+        &v2.key_pem,
+    );
     wait_reloads(&broker, 0, 1).await;
     let (leaf, _) = visit(&ca, addr).await;
     assert_eq!(leaf, v1.der, "oversized cert keeps previous certificate");
@@ -1041,8 +1060,11 @@ async fn oversized_cert_and_key_rejected_previous_keeps_serving() {
 
     // 2) Plain v2 cert + valid v2 key padded past the (tighter)
     // key cap: rejected on size alone, v1 still serving.
-    replace_file(&tls.cert_pem, &v2.cert_pem);
-    replace_file(&tls.key_pem, &pad_to(&v2.key_pem, marker, KEY_CAP + 1));
+    install_files(
+        &tls,
+        &v2.cert_pem,
+        &pad_to(&v2.key_pem, marker, KEY_CAP + 1),
+    );
     wait_reloads(&broker, 0, 2).await;
     let (leaf, _) = visit(&ca, addr).await;
     assert_eq!(leaf, v1.der, "oversized key keeps previous certificate");
@@ -1056,8 +1078,11 @@ async fn oversized_cert_and_key_rejected_previous_keeps_serving() {
     // 3) The same v2 pair padded well under both caps (cert
     // ~100 KiB, key ~10 KiB — far above a real fullchain/key)
     // loads and swaps normally, clearing the error.
-    replace_file(&tls.cert_pem, &pad_to(&v2.cert_pem, marker, 100 * 1024));
-    replace_file(&tls.key_pem, &pad_to(&v2.key_pem, marker, 10 * 1024));
+    install_files(
+        &tls,
+        &pad_to(&v2.cert_pem, marker, 100 * 1024),
+        &pad_to(&v2.key_pem, marker, 10 * 1024),
+    );
     wait_reloads(&broker, 1, 2).await;
     let (leaf, _) = visit(&ca, addr).await;
     assert_eq!(leaf, v2.der, "valid pair under the caps swaps in");

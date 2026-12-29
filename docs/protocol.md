@@ -314,7 +314,14 @@ Mỗi chiều của mỗi stream có cửa sổ credit riêng:
   và cap `--max-streams` của token, mặc định token 128 — operator
   chỉ hạ được mức token đã nâng; phiên toàn broker
   `serve --max-sessions` mặc định 1024, trần cứng 1..=65536,
-  0 không bao giờ là không giới hạn),
+  0 không bao giờ là không giới hạn; handshake WebSocket đồng
+  thời bị giới hạn riêng bằng pool permit fail-closed
+  `serve --ws-max-handshakes` mặc định 256, trần cứng 1..=4096,
+  0/vượt trần/trùng cờ bị từ chối khởi động — permit giữ từ lúc
+  accept tới khi Hello được ack rồi thả, kết nối vượt pool nhận
+  503 đồng nhất ngay khi accept trước mọi việc TLS/auth, và TLS
+  + upgrade + Hello dùng chung một deadline tổng 10 giây đo từ
+  accept nên peer slowloris không mua thêm thời gian ở pha sau),
   `max_tunnels` (1..=16, trần cứng `MAX_TUNNELS`; broker thực thi giá
   trị hẹp hơn giữa trần operator `serve --max-tunnels-per-session`
   mặc định 2 và cap của token),

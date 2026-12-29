@@ -196,6 +196,25 @@ pub const MAX_CUSTOM_DOMAIN_CERTS: usize = 256;
 /// 0 is never unlimited.
 pub const MAX_BROKER_SESSIONS: usize = 65_536;
 
+/// Default concurrent WebSocket handshakes admitted on the tunnel
+/// listener (lab.23 lane B). A handshake permit is held from accept
+/// through TLS, the WS upgrade and the Hello frame, then released
+/// once the session is established, so unauthenticated or stalled
+/// peers can occupy at most this many connection tasks/FDs and at
+/// most this many of the `max_sessions` permits — a handshake flood
+/// cannot starve established sessions or lock out every new login
+/// behind slowloris peers. 256 is generous for a reconnect storm
+/// (a legitimate handshake is a few RTTs; excess clients get a
+/// uniform 503 and retry with backoff) while bounding the worst
+/// case far below the session cap. CLI:
+/// `serve --ws-max-handshakes <n>`.
+pub const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 256;
+/// Hard cap on [`BrokerConfig::max_concurrent_handshakes`], however
+/// configured — aligned with the admin/public listener permit pools
+/// so no single surface can be configured effectively unbounded.
+/// 0 is never unlimited.
+pub const MAX_CONCURRENT_HANDSHAKES: usize = 4096;
+
 /// One operator-issued token as stored by the broker: hash only, never the
 /// raw token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,12 +399,26 @@ pub struct BrokerConfig {
     /// unlimited).
     pub limits: Limits,
     pub max_sessions: usize,
+    /// Concurrent WS handshakes admitted on the tunnel listener
+    /// (lab.23 lane B): one permit per accepted connection, held
+    /// from accept until the Hello is acked, excess connections
+    /// refused 503 at accept time before any TLS/auth work
+    /// (fail-closed). Must be within
+    /// `1..=MAX_CONCURRENT_HANDSHAKES`; 0 is never unlimited.
+    /// CLI: `serve --ws-max-handshakes <n>`.
+    pub max_concurrent_handshakes: usize,
     /// Explicit dev escape hatch: allow plain WS on a non-loopback bind.
     /// Never set this in production; a warning is logged when it takes effect.
     pub allow_plain_dev: bool,
     pub ping_interval: Duration,
     pub pong_deadline: Duration,
-    /// Deadline for TLS + WS upgrade, and separately for the Hello frame.
+    /// One overall deadline, measured from accept, for the whole
+    /// handshake: TLS (when configured) + WS upgrade + Hello frame
+    /// must all complete within it (lab.23 lane B; previously each
+    /// phase got its own full timeout, so a trickling peer could
+    /// hold a handshake permit for up to 3x this value). A peer
+    /// that stalls in any phase is dropped at the deadline and its
+    /// handshake permit is released.
     pub handshake_timeout: Duration,
     /// How long a released slug stays frozen before a *different* token may
     /// claim it (SEC-10). The same token may always reclaim its slug
@@ -487,6 +520,7 @@ impl std::fmt::Debug for BrokerConfig {
             )
             .field("tokens", &self.tokens.len())
             .field("max_sessions", &self.max_sessions)
+            .field("max_concurrent_handshakes", &self.max_concurrent_handshakes)
             .field("store", &self.store.is_some())
             .field("dashboard", &self.dashboard.is_some())
             .field("dns_resolver", &self.dns_resolver.is_some())
@@ -513,6 +547,7 @@ impl Default for BrokerConfig {
             tokens: Vec::new(),
             limits: Limits::default(),
             max_sessions: 1024,
+            max_concurrent_handshakes: DEFAULT_MAX_CONCURRENT_HANDSHAKES,
             allow_plain_dev: false,
             ping_interval: Duration::from_secs(20),
             pong_deadline: Duration::from_secs(10),
@@ -1239,6 +1274,10 @@ pub(crate) struct BrokerState {
     /// instead of holding the drain until the handshake timeout.
     shutdown_rx: watch::Receiver<bool>,
     session_semaphore: Arc<Semaphore>,
+    /// Bounds concurrent WS handshakes (lab.23 lane B): one permit
+    /// per accepted tunnel connection, held until its Hello is
+    /// acked, then released for the next handshake.
+    handshake_semaphore: Arc<Semaphore>,
     public_semaphore: Arc<Semaphore>,
     stats: Arc<StatsInner>,
     next_owner: AtomicU64,
@@ -2589,6 +2628,15 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
              (fail-closed, 0 is not unlimited)"
         )));
     }
+    if config.max_concurrent_handshakes == 0
+        || config.max_concurrent_handshakes > MAX_CONCURRENT_HANDSHAKES
+    {
+        return Err(BrokerError::Config(format!(
+            "max_concurrent_handshakes must be within \
+             1..={MAX_CONCURRENT_HANDSHAKES} \
+             (fail-closed, 0 is not unlimited)"
+        )));
+    }
     if config.slug_freeze > MAX_SLUG_FREEZE {
         return Err(BrokerError::Config(format!(
             "slug_freeze exceeds maximum {} days",
@@ -3035,6 +3083,14 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         shutting_down: AtomicBool::new(false),
         shutdown_rx: shutdown_rx.clone(),
         session_semaphore: Arc::new(Semaphore::new(config.max_sessions)),
+        // `validate_config` refuses out-of-range values at startup;
+        // clamp here too so no construction path can widen past
+        // the hard cap or wedge at zero permits.
+        handshake_semaphore: Arc::new(Semaphore::new(
+            config
+                .max_concurrent_handshakes
+                .clamp(1, MAX_CONCURRENT_HANDSHAKES),
+        )),
         public_semaphore: Arc::new(Semaphore::new(4096)),
         stats: Arc::new(StatsInner {
             bytes_in: AtomicU64::new(0),
@@ -3389,6 +3445,36 @@ async fn ws_accept_loop(
             });
             continue;
         }
+        // Fail-closed handshake pool (lab.23 lane B): at most
+        // `max_concurrent_handshakes` peers may be between accept
+        // and an acked Hello at once, so a distributed slowloris /
+        // unauthenticated flood is bounded by the pool — not by
+        // `max_sessions` — and cannot consume every session permit
+        // or connection task. Excess peers get the same uniform
+        // 503 as the session cap, before any TLS/auth work, and
+        // retry with backoff. The permit is released once the
+        // session is established (see `handle_ws_conn`).
+        let handshake_permit = match state.handshake_semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                state.note_anomaly(AK::WsRateLimited);
+                state.metrics.inc_session(SessionResult::RateLimited);
+                tokio::spawn(async move {
+                    let mut stream = stream;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+                continue;
+            }
+        };
+        // One overall handshake deadline from accept (lab.23 lane
+        // B): TLS + WS upgrade + Hello share it, so trickling in
+        // one phase cannot buy a fresh timeout in the next.
+        let handshake_deadline = tokio::time::Instant::now() + state.handshake_timeout;
         // Fail-closed session cap: no permit, no upgrade (SEC-19).
         let permit = match state.session_semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
@@ -3418,13 +3504,31 @@ async fn ws_accept_loop(
                     }
                     let tls_stream = tokio::select! {
                         _ = shutdown_rx.changed() => return,
-                        r = timeout(conn_state.handshake_timeout, acceptor.accept(stream)) => r,
+                        r = tokio::time::timeout_at(handshake_deadline, acceptor.accept(stream)) => r,
                     };
                     if let Ok(Ok(s)) = tls_stream {
-                        handle_ws_conn(s, peer, permit, conn_state).await;
+                        handle_ws_conn(
+                            s,
+                            peer,
+                            permit,
+                            handshake_permit,
+                            handshake_deadline,
+                            conn_state,
+                        )
+                        .await;
                     }
                 }
-                None => handle_ws_conn(stream, peer, permit, conn_state).await,
+                None => {
+                    handle_ws_conn(
+                        stream,
+                        peer,
+                        permit,
+                        handshake_permit,
+                        handshake_deadline,
+                        conn_state,
+                    )
+                    .await
+                }
             }
         });
         // Track the connection task so shutdown can drain it (slug
@@ -3449,6 +3553,8 @@ async fn handle_ws_conn<S>(
     stream: S,
     peer: SocketAddr,
     _permit: OwnedSemaphorePermit,
+    handshake_permit: OwnedSemaphorePermit,
+    handshake_deadline: tokio::time::Instant,
     state: Arc<BrokerState>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -3581,8 +3687,8 @@ async fn handle_ws_conn<S>(
         // Shutdown drain must not wait out the handshake timeout for a
         // connection that has not claimed anything yet.
         _ = broker_shutdown_rx.changed() => return,
-        r = timeout(
-            state.handshake_timeout,
+        r = tokio::time::timeout_at(
+            handshake_deadline,
             tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config)),
         ) => r,
     };
@@ -3649,9 +3755,12 @@ async fn handle_ws_conn<S>(
     });
 
     // --- Hello handshake -----------------------------------------------------
+    // The Hello shares the overall handshake deadline measured
+    // from accept: whatever TLS + upgrade already spent is gone.
+    let hello_budget = handshake_deadline.saturating_duration_since(tokio::time::Instant::now());
     let hello = tokio::select! {
         _ = broker_shutdown_rx.changed() => None,
-        h = read_hello(&mut ws_read, &outbound_tx, state.handshake_timeout) => h,
+        h = read_hello(&mut ws_read, &outbound_tx, hello_budget) => h,
     };
     let hello = match hello {
         Some(h) => h,
@@ -3950,6 +4059,10 @@ async fn handle_ws_conn<S>(
         &format!("tunnels={kinds:?}"),
     );
 
+    // Handshake complete: release the pool permit so the next
+    // peer can handshake; the session permit alone bounds the
+    // established session from here.
+    drop(handshake_permit);
     run_session(
         session.clone(),
         ws_read,
