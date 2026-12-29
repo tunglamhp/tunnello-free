@@ -308,7 +308,10 @@ Mỗi chiều của mỗi stream có cửa sổ credit riêng:
   vô hạn, và một stream chậm không chặn các stream khác (không
   head-of-line blocking ở tầng protocol; đội broker/client vẫn phải tránh
   hàng đợi dùng chung không giới hạn).
-- `Limits` dùng chung broker/client: `max_streams` (≤ 2048), `max_tunnels`,
+- `Limits` dùng chung broker/client: `max_streams` (≤ 2048),
+  `max_tunnels` (1..=16, trần cứng `MAX_TUNNELS`; broker thực thi giá
+  trị hẹp hơn giữa trần operator `serve --max-tunnels-per-session`
+  mặc định 2 và cap của token),
   `bandwidth_bps` (tuỳ chọn), `monthly_bytes` (tuỳ chọn), `initial_window`.
   `None` nghĩa là operator không cấu hình giới hạn đó — không phải tuyên bố
   marketing. `Limits::validate()` kiểm mọi giá trị trong trần cứng; broker

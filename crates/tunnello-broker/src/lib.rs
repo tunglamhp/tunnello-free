@@ -109,7 +109,7 @@ use tunnello_proto::{
     generate_slug, generate_token, is_reserved_slug, is_valid_slug, parse_token, verify_token_hash,
     Frame, Hello, HelloAck, Opcode, ProtoError, HEADER_LEN, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION,
 };
-pub use tunnello_proto::{hash_token, Limits, Token, TunnelKind};
+pub use tunnello_proto::{hash_token, Limits, Token, TunnelKind, MAX_TUNNELS};
 pub use udp::{
     UdpLimits, MAX_UDP_RATE_SESSION_BYTES, MAX_UDP_RATE_SESSION_PACKETS, MAX_UDP_RATE_SOURCE_BYTES,
     MAX_UDP_RATE_SOURCE_PACKETS, MAX_UDP_REPLY_ALLOWANCE_BYTES, MAX_UDP_REPLY_FACTOR,
@@ -359,6 +359,15 @@ pub struct BrokerConfig {
     /// validated renewal immediately, without a restart.
     pub cert_reload_interval: Duration,
     pub tokens: Vec<TokenRecord>,
+    /// Operator ceiling for every session: the effective limit is
+    /// the narrower of this and the token's own limits, so raising
+    /// a token alone never widens a session past the broker.
+    /// Defaults to [`Limits::default`] (`max_tunnels` 2); the CLI
+    /// raises the tunnel ceiling with
+    /// `serve --max-tunnels-per-session <n>` inside the hard cap
+    /// [`MAX_TUNNELS`]. Validated fail-closed at startup by
+    /// [`Limits::validate`] (0 and over-cap refuse, never
+    /// unlimited).
     pub limits: Limits,
     pub max_sessions: usize,
     /// Explicit dev escape hatch: allow plain WS on a non-loopback bind.

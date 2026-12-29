@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ProtoError, INITIAL_WINDOW, MAX_STREAMS, MAX_WINDOW};
+use crate::{ProtoError, INITIAL_WINDOW, MAX_STREAMS, MAX_TUNNELS, MAX_WINDOW};
 
 /// Kind of tunnel a client exposes / a stream belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -172,7 +172,10 @@ pub struct Limits {
     /// Max concurrent streams in the session (hard protocol cap
     /// [`MAX_STREAMS`]).
     pub max_streams: u32,
-    /// Max tunnels (HTTP + TCP + UDP) per session/token.
+    /// Max tunnels (HTTP + TCP + UDP) per session/token (hard
+    /// protocol cap [`MAX_TUNNELS`]). The broker enforces the
+    /// narrower of its operator ceiling and the token value, so a
+    /// token above the broker ceiling never widens a session.
     pub max_tunnels: u32,
     /// Optional sustained bandwidth cap in bits per second, enforced by the
     /// broker as one token bucket per session over the aggregate `Data`
@@ -216,8 +219,11 @@ impl Limits {
                 self.max_streams
             )));
         }
-        if self.max_tunnels == 0 {
-            return Err(ProtoError::InvalidLimits("max_tunnels must be >= 1".into()));
+        if self.max_tunnels == 0 || self.max_tunnels > MAX_TUNNELS {
+            return Err(ProtoError::InvalidLimits(format!(
+                "max_tunnels {} outside 1..={MAX_TUNNELS}",
+                self.max_tunnels
+            )));
         }
         if self.initial_window == 0 || self.initial_window > MAX_WINDOW {
             return Err(ProtoError::InvalidLimits(format!(

@@ -103,7 +103,15 @@ broker (tổng số phiên, tổng kết nối public) là dùng chung để ch�
 | `monthly_bytes` | Tổng payload `Data` hai chiều trong **tháng lịch UTC** | Đóng phiên `quota_exceeded`; phiên mới bị từ chối ngay ở Hello |
 | `max_sessions` | Số phiên đồng thời của token | Phiên mới bị từ chối ở Hello |
 | `max_streams` | Số stream đồng thời gộp mọi phiên của token | Kết nối public mới bị đóng, không mở stream |
-| `max_tunnels` | Số tunnel (http+tcp) mỗi phiên | Hello bị từ chối |
+| `max_tunnels` | Số tunnel (http+tcp+udp) mỗi phiên | Hello bị từ chối |
+
+Trần hiệu dụng của một phiên là giá trị **hẹp hơn** giữa cap của token
+và trần phía broker (`serve --max-tunnels-per-session <n>`, mặc định
+2, chấp nhận 1..=16; 0 không bao giờ là unlimited, cờ trùng/gõ sai —
+kể cả `--max-tunnels` của token đặt nhầm vào `serve` — đều từ chối
+khởi động). Một phiên mở cả HTTP+TCP+UDP cần **cả hai** cùng ≥ 3:
+nâng riêng token lên 5 mà broker vẫn mặc định 2 thì Hello vẫn bị
+`quota_exceeded` (phát hiện demo 2026-12-29, vá lab.20 lane A).
 
 Quy ước fail-closed: `None` = không đặt cap (CLI viết `0` để nói rõ
 "unlimited", lưu thành `None`); cap lưu trữ bằng 0 là **không hợp lệ**

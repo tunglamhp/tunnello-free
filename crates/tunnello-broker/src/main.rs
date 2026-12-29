@@ -21,7 +21,7 @@ use tunnello_broker::{
     DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig, PortalWebauthnConfig,
     PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord,
     TokenStore, TotpConfig, TunnelKind, UdpLimits, DEFAULT_AUDIT_RETENTION_DAYS,
-    DEFAULT_SLUG_FREEZE, MAX_SECRET_FILE_BYTES,
+    DEFAULT_SLUG_FREEZE, MAX_SECRET_FILE_BYTES, MAX_TUNNELS,
 };
 
 fn usage() -> &'static str {
@@ -85,7 +85,7 @@ fn usage() -> &'static str {
      \x20     [--udp-rate-source-packets <n>] [--udp-rate-source-bytes <n>]\n\
      \x20     [--udp-rate-session-packets <n>] [--udp-rate-session-bytes <n>]\n\
      \x20     [--udp-reply-factor <n>] [--udp-reply-allowance-bytes <n>]\n\
-     \x20     [--base-domain <domain>]\n\
+     \x20     [--max-tunnels-per-session <n>] [--base-domain <domain>]\n\
      \x20     [--tls-cert <cert.pem> --tls-key <key.pem>\n\
      \x20      [--tls-expected-name <host>]...] [--allow-plain-dev]\n\
      \x20     [--https-bind <addr> --https-tls-cert <cert.pem> --https-tls-key <key.pem>\n\
@@ -134,6 +134,15 @@ fn usage() -> &'static str {
      256MiB, factor 16, allowance 65507; session must be >= source);\n\
      0 is never unlimited, a repeated or unknown --udp-* flag refuses\n\
      startup instead of silently keeping the default.\n\
+     \n\
+     --max-tunnels-per-session is the broker-wide tunnel ceiling for\n\
+     one session (HTTP+TCP+UDP together; default 2). The effective\n\
+     cap is the narrower of this ceiling and the token's own\n\
+     --max-tunnels, so a session opening HTTP+TCP+UDP needs both\n\
+     raised to at least 3. Accepted 1..=16 (hard cap); 0 is never\n\
+     unlimited, and a repeated or mistyped --max-tunnel* flag\n\
+     (including the token flag --max-tunnels, which serve does not\n\
+     take) refuses startup instead of silently keeping 2.\n\
      \n\
      `admin set-password` reads the new admin password from stdin (never\n\
      argv) and writes only its Argon2id hash to the password file (mode\n\
@@ -1957,6 +1966,46 @@ fn apply_udp_limit_flags(args: &Args, limits: &mut UdpLimits) -> Result<(), Stri
     limits.validate()
 }
 
+/// Apply the operator tunnel-ceiling flag to `limits` (lab.20
+/// lane A). The broker ceiling defaults to 2 and the effective
+/// per-session cap is `min(ceiling, token)`, so without this flag
+/// a token raised to `--max-tunnels 5` still could not open an
+/// HTTP+TCP+UDP session (3 tunnels). Fail-closed throughout,
+/// mirroring the UDP flags: a repeated flag, a mistyped
+/// `--max-tunnel*` flag (including `--max-tunnels`, the token
+/// flag `serve` does not take — copying it here must never
+/// silently keep the default), or a non-numeric/negative/
+/// overflowing value all refuse startup. The range itself
+/// (`1..=MAX_TUNNELS`, 0 never unlimited) is enforced by
+/// [`Limits::validate`], which `start_broker` also runs, so a
+/// library caller cannot exceed the hard cap either.
+fn apply_max_tunnels_flag(args: &Args, limits: &mut Limits) -> Result<(), String> {
+    for (name, _) in &args.flags {
+        if name.starts_with("max-tunnel") && name != "max-tunnels-per-session" {
+            return Err(format!(
+                "unknown flag --{name} for serve (expected --max-tunnels-per-session; \
+                 --max-tunnels sets a token cap on token create / quota set)"
+            ));
+        }
+    }
+    let values = args.get_all("max-tunnels-per-session");
+    match values.len() {
+        0 => Ok(()),
+        1 => {
+            let raw = &values[0];
+            let n: u64 = raw
+                .parse()
+                .map_err(|e| format!("invalid --max-tunnels-per-session {raw:?}: {e}"))?;
+            limits.max_tunnels = u32::try_from(n)
+                .map_err(|_| "--max-tunnels-per-session is too large".to_string())?;
+            limits.validate().map_err(|e| {
+                format!("--max-tunnels-per-session must be within 1..={MAX_TUNNELS}: {e}")
+            })
+        }
+        _ => Err("--max-tunnels-per-session given more than once".to_string()),
+    }
+}
+
 async fn serve(args: &Args) -> Result<(), String> {
     // SIGHUP = reload TLS certificates now (lab.14): the export hook
     // signals after both renames instead of waiting for the 30 s file
@@ -2018,6 +2067,7 @@ async fn serve(args: &Args) -> Result<(), String> {
             .map_err(|e| format!("invalid --udp-bind-ip {v:?}: {e}"))?;
     }
     apply_udp_limit_flags(args, &mut config.udp_limits)?;
+    apply_max_tunnels_flag(args, &mut config.limits)?;
     if let Some(v) = args.get("base-domain") {
         config.base_domain = v.to_string();
     }
@@ -2604,6 +2654,71 @@ mod udp_limit_flag_tests {
             let mut limits = UdpLimits::default();
             assert!(
                 apply_udp_limit_flags(&args(raw), &mut limits).is_err(),
+                "case {i} must refuse: {raw:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod max_tunnels_flag_tests {
+    use super::*;
+
+    fn args(raw: &[&str]) -> Args {
+        parse_args(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>()).expect("parse args")
+    }
+
+    #[test]
+    fn max_tunnels_flag_default_and_apply() {
+        // No flag: the safe default ceiling (2) is untouched, so
+        // an operator who sets nothing sees no behaviour change.
+        let mut limits = Limits::default();
+        apply_max_tunnels_flag(&args(&[]), &mut limits).unwrap();
+        assert_eq!(limits.max_tunnels, 2);
+        // The demo fix: raise the ceiling so one session may
+        // open HTTP+TCP+UDP under a token cap of 5.
+        apply_max_tunnels_flag(&args(&["--max-tunnels-per-session", "5"]), &mut limits).unwrap();
+        assert_eq!(limits.max_tunnels, 5);
+        // Boundaries of the accepted range.
+        for ok in ["1", "3", "16"] {
+            let mut limits = Limits::default();
+            apply_max_tunnels_flag(&args(&["--max-tunnels-per-session", ok]), &mut limits).unwrap();
+            assert_eq!(limits.max_tunnels, ok.parse::<u32>().unwrap());
+        }
+        // Unrelated serve flags do not trip the typo guard.
+        let mut limits = Limits::default();
+        apply_max_tunnels_flag(
+            &args(&["--max-sessions", "64", "--max-tunnels-per-session", "3"]),
+            &mut limits,
+        )
+        .unwrap();
+        assert_eq!(limits.max_tunnels, 3);
+    }
+
+    #[test]
+    fn max_tunnels_flag_fail_closed() {
+        let cases: &[&[&str]] = &[
+            &["--max-tunnels-per-session", "0"],  // never unlimited
+            &["--max-tunnels-per-session", "17"], // past hard cap
+            &["--max-tunnels-per-session", "-1"],
+            &["--max-tunnels-per-session", "five"],
+            &["--max-tunnels-per-session", "4294967296"], // > u32
+            &["--max-tunnels-per-session", "99999999999999999999"], // > u64
+            &[
+                "--max-tunnels-per-session",
+                "5",
+                "--max-tunnels-per-session",
+                "3",
+            ], // repeated
+            &["--max-tunnels", "5"],                      // token flag: serve must not ignore it
+            &["--max-tunnels-per-sesion", "5"],           // typo: unknown
+            &["--max-tunnel", "5"],                       // typo: unknown
+        ];
+        assert_eq!(cases.len(), 10);
+        for (i, raw) in cases.iter().enumerate() {
+            let mut limits = Limits::default();
+            assert!(
+                apply_max_tunnels_flag(&args(raw), &mut limits).is_err(),
                 "case {i} must refuse: {raw:?}"
             );
         }

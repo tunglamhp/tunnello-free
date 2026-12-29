@@ -51,6 +51,14 @@ pub const INITIAL_WINDOW: u32 = 64 * 1024;
 pub const MAX_WINDOW: u32 = 16 * 1024 * 1024;
 /// Hard cap on concurrent streams per session.
 pub const MAX_STREAMS: u32 = 2048;
+/// Hard cap on tunnels (HTTP + TCP + UDP) in one session. Only three
+/// kinds exist today and a duplicate kind in `Hello` is refused, so
+/// this is headroom for future kinds, not a throughput knob: each
+/// tunnel can bind a public listener, and the cap bounds how many
+/// one session may hold. There is no unlimited value; operator and
+/// token configuration alike validate inside `1..=MAX_TUNNELS`
+/// (fail-closed, lab.20 lane A).
+pub const MAX_TUNNELS: u32 = 16;
 /// Hard cap on the aggregate credit a receiver may have outstanding across
 /// all streams of one session: 64 MiB. Enforced with [`SessionWindow`].
 pub const MAX_SESSION_WINDOW: u32 = 64 * 1024 * 1024;
