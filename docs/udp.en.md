@@ -3,10 +3,12 @@
 [Tiếng Việt](udp.md) · [Getting started](getting-started.en.md) ·
 [Abuse control](abuse.md) · [Tokens and quota](token-quota.md)
 
-> **Status, stated plainly (lab.18, merged):** Tunnello supports
+> **Status, stated plainly (lab.19):** Tunnello supports
 > UDP forwarding to exactly one fixed local target since the
-> lab/preview build `v0.1.0-lab.18` (not an official release,
-> package unsigned). Merged evidence is in the claim register:
+> lab/preview build `v0.1.0-lab.18`; the current lab/preview
+> build `v0.1.0-lab.19` adds operator-configurable rate-limit
+> and reply-budget caps inside fail-closed hard ceilings (not
+> an official release, package unsigned). Merged evidence is in the claim register:
 > workspace tests on a real host including UDP socket round
 > trips and client-to-local-target echo. We do not claim UDP is
 > faster than TCP, we do not claim no-log UDP, and quota still
@@ -203,7 +205,8 @@ period; datagram contents are not in the audit log. We do not
 claim no-log.
 
 **When can I use it?** Since the lab/preview build
-`v0.1.0-lab.18`, with a `udp`-scope token, `--udp-target` on the
+`v0.1.0-lab.18` (current lab/preview build `v0.1.0-lab.19`),
+with a `udp`-scope token, `--udp-target` on the
 client, and `--udp-bind-ip` on the broker as at the top of this
 page. It is still an unsigned lab build with no real-Internet
 measurement — do not put important production traffic on it.
