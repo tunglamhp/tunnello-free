@@ -21,7 +21,7 @@ use tunnello_broker::{
     DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig, PortalWebauthnConfig,
     PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord,
     TokenStore, TotpConfig, TunnelKind, UdpLimits, DEFAULT_AUDIT_RETENTION_DAYS,
-    DEFAULT_SLUG_FREEZE, MAX_SECRET_FILE_BYTES, MAX_TUNNELS,
+    DEFAULT_SLUG_FREEZE, MAX_BROKER_SESSIONS, MAX_SECRET_FILE_BYTES, MAX_STREAMS, MAX_TUNNELS,
 };
 
 fn usage() -> &'static str {
@@ -85,7 +85,7 @@ fn usage() -> &'static str {
      \x20     [--udp-rate-source-packets <n>] [--udp-rate-source-bytes <n>]\n\
      \x20     [--udp-rate-session-packets <n>] [--udp-rate-session-bytes <n>]\n\
      \x20     [--udp-reply-factor <n>] [--udp-reply-allowance-bytes <n>]\n\
-     \x20     [--max-tunnels-per-session <n>] [--base-domain <domain>]\n\
+     \x20     [--max-tunnels-per-session <n>] [--max-streams-per-session <n>]\n     \x20     [--base-domain <domain>]\n\
      \x20     [--tls-cert <cert.pem> --tls-key <key.pem>\n\
      \x20      [--tls-expected-name <host>]...] [--allow-plain-dev]\n\
      \x20     [--https-bind <addr> --https-tls-cert <cert.pem> --https-tls-key <key.pem>\n\
@@ -143,6 +143,17 @@ fn usage() -> &'static str {
      unlimited, and a repeated or mistyped --max-tunnel* flag\n\
      (including the token flag --max-tunnels, which serve does not\n\
      take) refuses startup instead of silently keeping 2.\n\
+     \n\
+     --max-streams-per-session is the broker-wide stream ceiling\n\
+     for one session (default 2048, the protocol hard cap). The\n\
+     effective cap is the narrower of this ceiling and the\n\
+     token's own --max-streams (token default 128), so it only\n\
+     ever lowers what a raised token could open. Accepted\n\
+     1..=2048; 0 is never unlimited, and a repeated or mistyped\n\
+     --max-stream* flag (including the token flag --max-streams)\n\
+     refuses startup. --max-sessions caps broker-wide concurrent\n\
+     sessions (default 1024, accepted 1..=65536, 0 never\n\
+     unlimited).\n\
      \n\
      `admin set-password` reads the new admin password from stdin (never\n\
      argv) and writes only its Argon2id hash to the password file (mode\n\
@@ -500,6 +511,7 @@ fn command_spec(command: &str, sub: Option<&str>) -> Option<CommandSpec> {
                 "udp-reply-factor",
                 "udp-reply-allowance-bytes",
                 "max-tunnels-per-session",
+                "max-streams-per-session",
                 "base-domain",
                 "tls-cert",
                 "tls-key",
@@ -2275,6 +2287,45 @@ fn apply_max_tunnels_flag(args: &Args, limits: &mut Limits) -> Result<(), String
     }
 }
 
+/// Apply the operator stream-ceiling flag to `limits` (lab.21),
+/// mirroring [`apply_max_tunnels_flag`]: the broker ceiling
+/// defaults to the protocol hard cap [`MAX_STREAMS`] and the
+/// effective per-session cap is `min(ceiling, token)`, so this
+/// flag only lowers what a token raised with `--max-streams`
+/// could open — the operator previously had no broker-wide way
+/// to do that. Fail-closed: repeated, mistyped `--max-stream*`
+/// (including `--max-streams`, the token flag `serve` does not
+/// take), non-numeric/negative/overflowing values refuse
+/// startup; the range (`1..=MAX_STREAMS`, 0 never unlimited) is
+/// enforced by [`Limits::validate`], which `start_broker` also
+/// runs.
+fn apply_max_streams_flag(args: &Args, limits: &mut Limits) -> Result<(), String> {
+    for (name, _) in &args.flags {
+        if name.starts_with("max-stream") && name != "max-streams-per-session" {
+            return Err(format!(
+                "unknown flag --{name} for serve (expected --max-streams-per-session; \
+                 --max-streams sets a token cap on token create / quota set)"
+            ));
+        }
+    }
+    let values = args.get_all("max-streams-per-session");
+    match values.len() {
+        0 => Ok(()),
+        1 => {
+            let raw = &values[0];
+            let n: u64 = raw
+                .parse()
+                .map_err(|e| format!("invalid --max-streams-per-session {raw:?}: {e}"))?;
+            limits.max_streams = u32::try_from(n)
+                .map_err(|_| "--max-streams-per-session is too large".to_string())?;
+            limits.validate().map_err(|e| {
+                format!("--max-streams-per-session must be within 1..={MAX_STREAMS}: {e}")
+            })
+        }
+        _ => Err("--max-streams-per-session given more than once".to_string()),
+    }
+}
+
 async fn serve(args: &Args) -> Result<(), String> {
     // SIGHUP = reload TLS certificates now (lab.14): the export hook
     // signals after both renames instead of waiting for the 30 s file
@@ -2344,6 +2395,7 @@ async fn serve(args: &Args) -> Result<(), String> {
     }
     apply_udp_limit_flags(args, &mut config.udp_limits)?;
     apply_max_tunnels_flag(args, &mut config.limits)?;
+    apply_max_streams_flag(args, &mut config.limits)?;
     if let Some(v) = args.get("base-domain") {
         config.base_domain = v.to_string();
     }
@@ -2465,6 +2517,12 @@ async fn serve(args: &Args) -> Result<(), String> {
         config.max_sessions = v
             .parse::<usize>()
             .map_err(|e| format!("invalid --max-sessions {v:?}: {e}"))?;
+        if config.max_sessions == 0 || config.max_sessions > MAX_BROKER_SESSIONS {
+            return Err(format!(
+                "--max-sessions must be within 1..={MAX_BROKER_SESSIONS} \
+                 (fail-closed, 0 is not unlimited)"
+            ));
+        }
     }
     if let Some(v) = args.get("audit-retention-days") {
         config.audit_retention_days = v
@@ -2995,6 +3053,71 @@ mod max_tunnels_flag_tests {
             let mut limits = Limits::default();
             assert!(
                 apply_max_tunnels_flag(&args(raw), &mut limits).is_err(),
+                "case {i} must refuse: {raw:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod max_streams_flag_tests {
+    use super::*;
+
+    fn args(raw: &[&str]) -> Args {
+        parse_args(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>()).expect("parse args")
+    }
+
+    #[test]
+    fn max_streams_flag_default_and_apply() {
+        // No flag: ceiling stays at the protocol hard cap, so
+        // the effective cap remains the token value (default
+        // 128) exactly as before lab.21.
+        let mut limits = Limits::default();
+        apply_max_streams_flag(&args(&[]), &mut limits).unwrap();
+        assert_eq!(limits.max_streams, MAX_STREAMS);
+        // Lowering the broker ceiling caps every session even
+        // under a token raised far above it.
+        apply_max_streams_flag(&args(&["--max-streams-per-session", "64"]), &mut limits).unwrap();
+        assert_eq!(limits.max_streams, 64);
+        for ok in ["1", "128", "2048"] {
+            let mut limits = Limits::default();
+            apply_max_streams_flag(&args(&["--max-streams-per-session", ok]), &mut limits).unwrap();
+            assert_eq!(limits.max_streams, ok.parse::<u32>().unwrap());
+        }
+        // Unrelated serve flags do not trip the typo guard.
+        let mut limits = Limits::default();
+        apply_max_streams_flag(
+            &args(&["--max-sessions", "64", "--max-streams-per-session", "32"]),
+            &mut limits,
+        )
+        .unwrap();
+        assert_eq!(limits.max_streams, 32);
+    }
+
+    #[test]
+    fn max_streams_flag_fail_closed() {
+        let cases: &[&[&str]] = &[
+            &["--max-streams-per-session", "0"],    // never unlimited
+            &["--max-streams-per-session", "2049"], // past hard cap
+            &["--max-streams-per-session", "-1"],
+            &["--max-streams-per-session", "many"],
+            &["--max-streams-per-session", "4294967296"], // > u32
+            &["--max-streams-per-session", "99999999999999999999"], // > u64
+            &[
+                "--max-streams-per-session",
+                "64",
+                "--max-streams-per-session",
+                "32",
+            ], // repeated
+            &["--max-streams", "64"],                     // token flag: serve must not ignore it
+            &["--max-streams-per-sesion", "64"],          // typo: unknown
+            &["--max-stream", "64"],                      // typo: unknown
+        ];
+        assert_eq!(cases.len(), 10);
+        for (i, raw) in cases.iter().enumerate() {
+            let mut limits = Limits::default();
+            assert!(
+                apply_max_streams_flag(&args(raw), &mut limits).is_err(),
                 "case {i} must refuse: {raw:?}"
             );
         }
