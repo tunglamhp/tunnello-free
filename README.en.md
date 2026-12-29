@@ -18,16 +18,24 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.23`, not an official release.**
-> Internal verification: 620 workspace tests (QC
-> lab.23 on a real host: 620/620, including real UDP
+> **Status: lab/preview `v0.1.0-lab.24`, not an official release.**
+> Internal verification: 624 workspace tests (lab.24
+> integrator on a real host: 624/624, including real UDP
 > socket round trips and client-to-local-target echo;
-> deterministic self-test 306/306; lab.22 integrated was 611
+> deterministic self-test 306/306; lab.23 integrated was 620
 > tests, self-test 306/306), a WebSocket handshake pool
 > `serve --ws-max-handshakes` 1..=4,096 (default 256, 0
 > never unlimited; over-pool connections get an immediate
 > 503 at accept, one 10-second total deadline covers TLS +
-> upgrade + Hello against slowloris), a certificate-reload
+> upgrade + Hello + the 32-wide admission gate queue
+> (`spawn_blocking`) + post-Hello admission (quota/slug
+> claim/lease/persist) + bind + HelloAck against slowloris
+> and a hung store — expiry fails closed with `internal`,
+> releases the permit at once and rolls back a late claim;
+> pool capacity/in_use/rejected/admission-timeout metrics
+> plus a `handshake_pool` doctor check, Fail when saturated,
+> Warn at ≥80% or after any rejection/timeout),
+> a certificate-reload
 > flake fix (a candidate must stay unchanged for at least
 > 2 seconds across polls before it is judged, so a
 > mid-rotation cert/key pair between the two renames is no
@@ -184,7 +192,7 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.23)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.24)**:
   package counts in the README are recomputed from `Cargo.lock`,
   forbidden claims (lab.11: the negation must govern the claim
   within its clause, within 100 characters — an unrelated negation
@@ -215,7 +223,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.23 package itself is still unsigned
+  rejected; the lab.24 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -238,14 +246,14 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.23 binaries (packaged with
+reconnect 0.58 s. Stripped lab.24 binaries (packaged with
 `scripts/package.sh` on a real host, checker `--bin-dir`
-matches these numbers byte for byte): broker 5,436,112 B
-(6 MiB budget; lab.22 integrated 5,425,360 B, +10,752 B —
-WebSocket handshake pool + certificate-reload candidate
-stability proof),
-client 2,281,512 B (3 MiB budget; same as lab.22 integrated),
-acme 2,857,736 B (same as lab.22 integrated). Building needs
+matches these numbers byte for byte): broker 5,475,024 B
+(6 MiB budget; lab.23 integrated 5,436,112 B, +38,912 B —
+post-Hello admission under the total deadline plus
+handshake-pool metrics/doctor/alerts),
+client 2,281,512 B (3 MiB budget; same as lab.23 integrated),
+acme 2,857,736 B (same as lab.23 integrated). Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate
