@@ -62,7 +62,10 @@ pub use abuse::{
     MAX_LIMITER_ENTRIES, REASON_CODES,
 };
 pub use cert_watch::{CertReloadOutcome, CertReloadReport, CertReloadSlotReport, CertStatusInfo};
-pub use dashboard::{hash_admin_password, DashboardConfig, LoginPolicy};
+pub use dashboard::{
+    hash_admin_password, DashboardConfig, LoginPolicy, DEFAULT_ADMIN_CONNECTIONS,
+    MAX_ADMIN_CONNECTIONS,
+};
 pub use domain::{
     acme_txt_record_name, check_acme_challenge, check_ownership, cname_target,
     normalize_host_header, normalize_hostname, reverify_delay_secs, txt_record_name,

@@ -40,6 +40,14 @@ Mở `http://127.0.0.1:9090/` trên máy chủ (hoặc qua đường hầm SSH) 
   nhập, bị huỷ khi đăng xuất và khi đổi mật khẩu.
 - Mọi thao tác gửi biểu mẫu đều cần mã CSRF của phiên. Đăng nhập sai
   nhiều lần bị khoá tạm thời, thời gian khoá tăng dần.
+- Số kết nối đồng thời tới cổng quản trị/portal bị giới hạn
+  (`serve --admin-max-connections <n>`, mặc định 256, chấp nhận
+  1..=4096, 0 không bao giờ là không giới hạn): kết nối vượt trần
+  bị ngắt ngay khi accept, và một request (head + body) phải tới
+  đủ trong deadline tổng 10 giây — flood slowloris không giữ được
+  listener vô hạn. Cờ này cần `--admin-bind` +
+  `--admin-password-file`; đặt cờ mà không bật dashboard sẽ bị từ
+  chối khởi động thay vì im lặng không có tác dụng.
 - Token tạo hoặc xoay trong bảng điều khiển **chỉ hiện một lần** ngay
   sau thao tác. Broker chỉ lưu bản băm; mất token thì xoay token mới.
 - Thu hồi token trong bảng điều khiển đóng ngay các phiên đang dùng
