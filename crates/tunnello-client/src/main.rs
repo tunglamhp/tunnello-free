@@ -384,7 +384,7 @@ async fn cmd_doctor(args: &[String]) -> i32 {
                     return 2;
                 }
             },
-            "--http-target" | "--tcp-target" => {
+            "--http-target" | "--tcp-target" | "--udp-target" => {
                 let raw = match value(&mut iter) {
                     Ok(v) => v,
                     Err(e) => {
@@ -393,13 +393,11 @@ async fn cmd_doctor(args: &[String]) -> i32 {
                     }
                 };
                 match raw.parse::<SocketAddr>() {
-                    Ok(addr) => {
-                        if flag == "--http-target" {
-                            opts.new_http_target = Some(addr);
-                        } else {
-                            opts.new_tcp_target = Some(addr);
-                        }
-                    }
+                    Ok(addr) => match flag.as_str() {
+                        "--http-target" => opts.new_http_target = Some(addr),
+                        "--tcp-target" => opts.new_tcp_target = Some(addr),
+                        _ => opts.new_udp_target = Some(addr),
+                    },
                     Err(_) => {
                         eprintln!("tunnello-client doctor: {flag} cần ip:port, nhận {raw:?}");
                         return 2;

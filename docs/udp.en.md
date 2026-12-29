@@ -3,10 +3,10 @@
 [Tiếng Việt](udp.md) · [Getting started](getting-started.en.md) ·
 [Abuse control](abuse.md) · [Tokens and quota](token-quota.md)
 
-> **Status, stated plainly (lab.21):** Tunnello supports
+> **Status, stated plainly (lab.22):** Tunnello supports
 > UDP forwarding to exactly one fixed local target since
 > lab.18; the current lab/preview
-> build `v0.1.0-lab.21` keeps operator-configurable rate-limit
+> build `v0.1.0-lab.22` keeps operator-configurable rate-limit
 > and reply-budget caps inside fail-closed hard ceilings (not
 > an official release, package unsigned). Merged evidence is in the claim register:
 > workspace tests on a real host including UDP socket round
@@ -79,6 +79,18 @@ anything about speed.
   today): it does not open every port, and outside senders do
   not choose arbitrary destinations. Broadcast/multicast does
   not cross the tunnel.
+- **The doctor UDP probe is deliberately narrow.**
+  `tunnello-client doctor` probes only the UDP destination
+  already saved in the config (an address given with
+  `--udp-target` is only a `--fix` replacement value and is not
+  probed before it is saved), sending exactly one empty datagram
+  on a connected socket with no retry: a reply is OK, ICMP
+  port-unreachable is FAIL, silence is WARN (UDP has no
+  handshake, so silence does not prove the service is dead).
+  Public, multicast/broadcast, link-local/metadata, unspecified
+  and port-0 destinations are never probed; private/unique-local
+  destinations are probed only when the config already sets
+  `allow_private_target`.
 - **Separate token scope.** A token may only open tunnel kinds
   in its scope; UDP must be its own scope so an old HTTP token
   does not silently gain UDP.
@@ -205,7 +217,7 @@ period; datagram contents are not in the audit log. We do not
 claim no-log.
 
 **When can I use it?** Since lab.18 (current lab/preview
-build `v0.1.0-lab.21`),
+build `v0.1.0-lab.22`),
 with a `udp`-scope token, `--udp-target` on the
 client, and `--udp-bind-ip` on the broker as at the top of this
 page. It is still an unsigned lab build with no real-Internet

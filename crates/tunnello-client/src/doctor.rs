@@ -19,6 +19,15 @@
 //!   target the user names (`--http-target`/`--tcp-target`). The doctor
 //!   never scans other ports guessing where the service went, and never
 //!   kills whatever holds a port.
+//! - **UDP target** — probed only at the fixed `udp_target` already
+//!   saved in the config (never at an address named on the doctor
+//!   command line, which is only a `--fix` replacement value), with
+//!   exactly one empty datagram on a connected socket and no retry:
+//!   a reply is Pass, ICMP port-unreachable is Fail, silence is Warn
+//!   (UDP has no handshake, so silence proves nothing). Public,
+//!   multicast, broadcast, link-local/metadata, unspecified and
+//!   port-0 destinations are never probed at all; private/ULA
+//!   destinations only when `allow_private_target` is already set.
 //! - **Second client already running / stale lock** — a live duplicate
 //!   is reported with its PID and left alone; a stale lock file is
 //!   removed only under `--fix` confirmation.
@@ -35,7 +44,7 @@
 //! never contains the token.
 
 use std::io::{BufRead, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -65,6 +74,10 @@ TUỲ CHỌN:
                          hạn/bị thu hồi — xin token mới từ người vận hành)
   --http-target <ip:port>  Đích HTTP mới khi sửa lỗi cổng/đích
   --tcp-target <ip:port>   Đích TCP mới khi sửa lỗi cổng/đích
+  --udp-target <ip:port>   Đích UDP mới khi sửa lỗi cổng/đích
+                         (chỉ là giá trị sửa; doctor chỉ probe
+                         đích UDP đã lưu trong cấu hình, gửi đúng
+                         một gói rỗng, không thử lại)
   -h, --help             Trợ giúp này
 
 Doctor sửa được: thiếu/hỏng cấu hình (khi có mã qua biến môi trường
@@ -161,6 +174,9 @@ pub struct DoctorOptions {
     pub new_token: Option<String>,
     pub new_http_target: Option<SocketAddr>,
     pub new_tcp_target: Option<SocketAddr>,
+    /// Replacement UDP target for `--fix` only; never probed until it
+    /// has been saved into the config by a confirmed fix.
+    pub new_udp_target: Option<SocketAddr>,
     /// Connect code from the environment, if supplied.
     pub connect_code: Option<String>,
     pub now_unix: u64,
@@ -307,6 +323,25 @@ pub fn run_checks(config_path: &Path, opts: &DoctorOptions) -> Vec<Check> {
                 }
             }
         }
+        if let Some(addr) = saved.udp_target {
+            checks.push(udp_target_check(
+                addr,
+                saved.allow_private_target,
+                opts.new_udp_target.is_some(),
+            ));
+        }
+    }
+    if saved.udp_target.is_none() && opts.new_udp_target.is_some() {
+        // The named address is a fix value only: it is not probed
+        // until a confirmed fix has saved it as the fixed target.
+        checks.push(
+            Check::new(
+                "udp-target",
+                Status::Warn,
+                "chưa cấu hình đích UDP; --fix sẽ thêm đích bạn cung cấp                  (doctor không probe đích chưa lưu trong cấu hình)",
+            )
+            .with_fix(Fix::UpdateTargets),
+        );
     }
 
     // --- duplicate / stale instance ------------------------------------
@@ -359,6 +394,241 @@ pub fn run_checks(config_path: &Path, opts: &DoctorOptions) -> Vec<Check> {
     }
 
     checks
+}
+
+// ------------------------------------------------------------ UDP probe
+
+/// One empty datagram, one short wait, no retry (lab.22 lane A).
+const UDP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Why a UDP destination must not be probed. `Invalid` is a broken
+/// target (Fail); `NotProbed` is a target doctor refuses to send to
+/// by policy (Warn — the service may be fine, doctor just will not
+/// be the one to poke it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpGateBlock {
+    Invalid(&'static str),
+    NotProbed(&'static str),
+}
+
+/// Fail-closed destination gate for the UDP probe, checked before
+/// any socket is created. Only loopback, or a private (RFC 1918) /
+/// unique-local destination already fixed in the config with
+/// `allow_private_target` set, may be probed. Everything else —
+/// public, CGNAT, documentation, multicast, broadcast, link-local,
+/// cloud metadata, unspecified, port 0 — is refused without
+/// sending, so doctor can never be aimed at an arbitrary host and
+/// never emits a datagram that could reflect/amplify.
+fn udp_probe_gate(
+    addr: SocketAddr,
+    allow_private_target: bool,
+) -> std::result::Result<(), UdpGateBlock> {
+    if addr.port() == 0 {
+        return Err(UdpGateBlock::Invalid("cổng đích UDP bằng 0"));
+    }
+    // An IPv4-mapped IPv6 address is classified by its IPv4 form so
+    // ::ffff:8.8.8.8 cannot smuggle a public destination past the
+    // IPv6 checks (and ::ffff:127.0.0.1 stays loopback).
+    let ip = match addr.ip() {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return Ok(());
+            }
+            if v4.is_unspecified() || v4.octets()[0] == 0 {
+                return Err(UdpGateBlock::Invalid(
+                    "đích UDP là địa chỉ unspecified/0.0.0.0-8",
+                ));
+            }
+            if v4.is_multicast() || v4.is_broadcast() {
+                return Err(UdpGateBlock::Invalid("đích UDP là multicast/broadcast"));
+            }
+            if v4.is_link_local() {
+                // Includes 169.254.169.254 cloud metadata.
+                return Err(UdpGateBlock::Invalid(
+                    "đích UDP là link-local/cloud-metadata",
+                ));
+            }
+            if v4.is_private() {
+                return if allow_private_target {
+                    Ok(())
+                } else {
+                    Err(UdpGateBlock::NotProbed(
+                        "đích UDP private nhưng cấu hình chưa bật allow_private_target",
+                    ))
+                };
+            }
+            Err(UdpGateBlock::NotProbed(
+                "đích UDP là địa chỉ công cộng/không phải mạng local",
+            ))
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return Ok(());
+            }
+            if v6.is_unspecified() {
+                return Err(UdpGateBlock::Invalid("đích UDP là địa chỉ unspecified"));
+            }
+            if v6.is_multicast() {
+                return Err(UdpGateBlock::Invalid("đích UDP là multicast"));
+            }
+            let seg = v6.segments();
+            if (seg[0] & 0xffc0) == 0xfe80 {
+                return Err(UdpGateBlock::Invalid("đích UDP là link-local"));
+            }
+            if v6 == "fd00:ec2::254".parse::<std::net::Ipv6Addr>().unwrap() {
+                return Err(UdpGateBlock::Invalid("đích UDP là cloud-metadata"));
+            }
+            if (seg[0] & 0xfe00) == 0xfc00 {
+                // Unique-local fc00::/7.
+                return if allow_private_target {
+                    Ok(())
+                } else {
+                    Err(UdpGateBlock::NotProbed(
+                        "đích UDP unique-local nhưng cấu hình chưa bật allow_private_target",
+                    ))
+                };
+            }
+            Err(UdpGateBlock::NotProbed(
+                "đích UDP là địa chỉ công cộng/không phải mạng local",
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpProbeOutcome {
+    /// The fixed destination answered (payload read bounded, discarded).
+    Reply,
+    /// ICMP port-unreachable: nothing is listening there.
+    Refused,
+    /// No answer within the timeout: inconclusive for UDP.
+    Silent,
+    Blocked(UdpGateBlock),
+    /// Local socket failure (bind/connect/send), not the service's fault.
+    Failed,
+}
+
+/// Send exactly one empty datagram to the fixed configured target
+/// on a connected socket (the kernel drops datagrams from any other
+/// source) and wait once for a reply. No retry, no DNS, no payload
+/// that a service could amplify, and the reply is never printed.
+fn probe_udp_target(addr: SocketAddr, allow_private_target: bool) -> UdpProbeOutcome {
+    if let Err(block) = udp_probe_gate(addr, allow_private_target) {
+        return UdpProbeOutcome::Blocked(block);
+    }
+    let bind: SocketAddr = match addr.ip() {
+        IpAddr::V4(v4) if v4.is_loopback() => "127.0.0.1:0".parse().unwrap(),
+        IpAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+        IpAddr::V6(v6) if v6.is_loopback() => "[::1]:0".parse().unwrap(),
+        IpAddr::V6(_) => "[::]:0".parse().unwrap(),
+    };
+    let socket = match UdpSocket::bind(bind) {
+        Ok(s) => s,
+        Err(_) => return UdpProbeOutcome::Failed,
+    };
+    if socket.set_read_timeout(Some(UDP_PROBE_TIMEOUT)).is_err() || socket.connect(addr).is_err() {
+        return UdpProbeOutcome::Failed;
+    }
+    match socket.send(&[]) {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            return UdpProbeOutcome::Refused;
+        }
+        Err(_) => return UdpProbeOutcome::Failed,
+    }
+    let mut buf = [0u8; 64];
+    loop {
+        match socket.recv(&mut buf) {
+            Ok(_) => return UdpProbeOutcome::Reply,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return UdpProbeOutcome::Silent;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return UdpProbeOutcome::Refused;
+            }
+            Err(_) => return UdpProbeOutcome::Failed,
+        }
+    }
+}
+
+/// Doctor check for the saved UDP target. `fix_offered` is true when
+/// the user named a replacement with `--udp-target`.
+fn udp_target_check(addr: SocketAddr, allow_private_target: bool, fix_offered: bool) -> Check {
+    let check = match probe_udp_target(addr, allow_private_target) {
+        UdpProbeOutcome::Reply => Check::new(
+            "udp-target",
+            Status::Pass,
+            format!("dịch vụ UDP local {addr} đã trả lời gói thăm dò rỗng duy nhất của doctor"),
+        ),
+        UdpProbeOutcome::Refused => Check::new(
+            "udp-target",
+            Status::Fail,
+            format!(
+                "không có dịch vụ UDP nào nghe ở {addr} (ICMP port unreachable) — \
+                 khởi động dịch vụ, sai cổng, hoặc chạy doctor --fix --udp-target <ip:port đúng>"
+            ),
+        ),
+        UdpProbeOutcome::Silent => Check::new(
+            "udp-target",
+            Status::Warn,
+            format!(
+                "dịch vụ UDP {addr} không trả lời gói rỗng duy nhất trong {} ms; \
+                 UDP không có bắt tay nên chưa kết luận được dịch vụ chết — nhiều \
+                 dịch vụ chỉ trả lời gói đúng giao thức. Kiểm tra bằng ứng dụng thật",
+                UDP_PROBE_TIMEOUT.as_millis()
+            ),
+        ),
+        UdpProbeOutcome::Blocked(UdpGateBlock::Invalid(reason)) => Check::new(
+            "udp-target",
+            Status::Fail,
+            format!("{reason} ({addr}) — doctor không gửi gói nào; sửa đích UDP trong cấu hình"),
+        ),
+        UdpProbeOutcome::Blocked(UdpGateBlock::NotProbed(reason)) => Check::new(
+            "udp-target",
+            Status::Warn,
+            format!(
+                "{reason} ({addr}) — doctor không probe đích này (chỉ loopback, \
+                 hoặc private/unique-local cố định đã bật allow_private_target), \
+                 nên chưa kiểm chứng được dịch vụ UDP"
+            ),
+        ),
+        UdpProbeOutcome::Failed => Check::new(
+            "udp-target",
+            Status::Fail,
+            format!(
+                "không thăm dò được dịch vụ UDP {addr} do lỗi socket local — \
+                 kiểm tra mạng/cấu hình của máy này"
+            ),
+        ),
+    };
+    if fix_offered && check.status != Status::Pass {
+        check.with_fix(Fix::UpdateTargets)
+    } else {
+        check
+    }
 }
 
 /// CA file check: exists, parses as PEM certificates, validity window.
@@ -614,6 +884,9 @@ fn apply_fixes_inner(
                 }
                 if let Some(t) = opts.new_tcp_target {
                     saved.tcp_target = Some(t);
+                }
+                if let Some(t) = opts.new_udp_target {
+                    saved.udp_target = Some(t);
                 }
                 saved.to_client_config()?;
                 save_config(config_path, &saved)?;
@@ -1010,6 +1283,208 @@ mod tests {
         // Untouched: refusal happens before any fix runs.
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), big);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------ lab.22 lane A
+    // Doctor UDP probe: fixed configured destination only, one
+    // empty datagram, fail-closed gate.
+
+    fn udp_check(checks: &[Check]) -> &Check {
+        checks.iter().find(|c| c.id == "udp-target").unwrap()
+    }
+
+    /// Echo server: answers the first datagram, then reports how
+    /// many datagrams it saw and the first one's length.
+    fn udp_echo() -> (SocketAddr, std::thread::JoinHandle<(usize, usize)>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            socket.send_to(b"ok", peer).unwrap();
+            let mut count = 1;
+            socket
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            while socket.recv_from(&mut buf).is_ok() {
+                count += 1;
+            }
+            (count, n)
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn udp_probe_gate_matrix_fail_closed() {
+        let ok = |a: &str, allow: bool| {
+            assert!(
+                udp_probe_gate(a.parse().unwrap(), allow).is_ok(),
+                "{a} allow={allow} must be probeable"
+            );
+        };
+        let blocked =
+            |a: &str, allow: bool, invalid: bool| match udp_probe_gate(a.parse().unwrap(), allow) {
+                Err(UdpGateBlock::Invalid(_)) => assert!(invalid, "{a} must be NotProbed"),
+                Err(UdpGateBlock::NotProbed(_)) => assert!(!invalid, "{a} must be Invalid"),
+                Ok(()) => panic!("{a} allow={allow} must be blocked"),
+            };
+        // Loopback always; private/ULA only with the opt-in already set.
+        ok("127.0.0.1:53", false);
+        ok("127.5.0.9:53", false);
+        ok("[::1]:53", false);
+        ok("[::ffff:127.0.0.1]:53", false);
+        ok("192.168.1.10:53", true);
+        ok("10.0.0.5:53", true);
+        ok("172.16.0.5:53", true);
+        ok("[fd00::5]:53", true);
+        blocked("192.168.1.10:53", false, false);
+        blocked("[fd00::5]:53", false, false);
+        blocked("[::ffff:192.168.1.10]:53", false, false);
+        // Public / CGNAT / documentation: never, even with opt-in.
+        for a in [
+            "8.8.8.8:53",
+            "203.0.113.1:53",
+            "100.64.0.1:53",
+            "[2606:4700:4700::1111]:53",
+            "[::ffff:8.8.8.8]:53",
+        ] {
+            blocked(a, true, false);
+            blocked(a, false, false);
+        }
+        // Invalid destinations: never, regardless of opt-in.
+        for a in [
+            "127.0.0.1:0",
+            "0.0.0.0:53",
+            "0.1.2.3:53",
+            "224.0.0.1:53",
+            "255.255.255.255:53",
+            "169.254.169.254:80",
+            "[::]:53",
+            "[ff02::1]:53",
+            "[fe80::1]:53",
+            "[fd00:ec2::254]:80",
+        ] {
+            blocked(a, true, true);
+            blocked(a, false, true);
+        }
+    }
+
+    #[test]
+    fn udp_probe_echo_passes_with_one_empty_datagram() {
+        let (addr, server) = udp_echo();
+        let check = udp_target_check(addr, false, false);
+        assert_eq!(check.status, Status::Pass, "{}", check.detail);
+        let (count, first_len) = server.join().unwrap();
+        assert_eq!(count, 1, "exactly one probe datagram, no retry");
+        assert_eq!(first_len, 0, "probe payload is empty (nothing to amplify)");
+    }
+
+    #[test]
+    fn udp_probe_silent_warns_and_refused_fails() {
+        // Listening but silent: WARN, never a death verdict.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let check = udp_target_check(silent_addr, false, false);
+        assert_eq!(check.status, Status::Warn, "{}", check.detail);
+        silent
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = silent.recv_from(&mut buf).unwrap();
+        assert_eq!(n, 0, "silent service saw the one empty probe");
+        assert!(
+            silent.recv_from(&mut buf).is_err(),
+            "no second probe datagram"
+        );
+        drop(silent);
+        // Nothing listening on loopback: ICMP refused is a real FAIL.
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let check = udp_target_check(dead_addr, false, true);
+        assert_eq!(check.status, Status::Fail, "{}", check.detail);
+        assert_eq!(check.fix, Some(Fix::UpdateTargets));
+        // Without a named replacement there is no fix to offer.
+        let check = udp_target_check(dead_addr, false, false);
+        assert_eq!(check.status, Status::Fail);
+        assert!(check.fix.is_none());
+    }
+
+    #[test]
+    fn udp_cli_target_not_probed_until_saved_by_fix() {
+        let dir = tmpdir("udp-add");
+        let cfg = dir.join("client.json");
+        save_config(&cfg, &saved()).unwrap();
+        let (echo_addr, server) = udp_echo();
+        let mut o = opts();
+        o.probe_targets = true;
+        o.new_udp_target = Some(echo_addr);
+        // Before the fix the named address must receive nothing:
+        // it is a replacement value, not a probe destination.
+        let checks = run_checks(&cfg, &o);
+        let check = udp_check(&checks);
+        assert_eq!(check.status, Status::Warn, "{}", check.detail);
+        assert_eq!(check.fix, Some(Fix::UpdateTargets));
+        apply_fixes(&cfg, &planned_fixes(&checks), &o).unwrap();
+        assert_eq!(load_config(&cfg).unwrap().udp_target, Some(echo_addr));
+        // Now it is the fixed configured target and may be probed.
+        let mut verify = opts();
+        verify.probe_targets = true;
+        let checks = run_checks(&cfg, &verify);
+        assert_eq!(udp_check(&checks).status, Status::Pass);
+        let (count, first_len) = server.join().unwrap();
+        assert_eq!(count, 1, "only the post-fix probe reached the service");
+        assert_eq!(first_len, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn udp_public_configured_target_not_probed() {
+        let dir = tmpdir("udp-public");
+        let cfg = dir.join("client.json");
+        let mut s = saved();
+        // Documentation-range public address; even with the private
+        // opt-in set, doctor must refuse to send to it.
+        s.udp_target = Some("203.0.113.1:53".parse().unwrap());
+        s.allow_private_target = true;
+        save_config(&cfg, &s).unwrap();
+        let mut o = opts();
+        o.probe_targets = true;
+        let checks = run_checks(&cfg, &o);
+        let check = udp_check(&checks);
+        assert_eq!(check.status, Status::Warn, "{}", check.detail);
+        assert!(check.detail.contains("không probe"), "{}", check.detail);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn udp_dead_target_retargeted_by_fix() {
+        let dir = tmpdir("udp-retarget");
+        let cfg = dir.join("client.json");
+        let dead = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let mut s = saved();
+        s.udp_target = Some(dead_addr);
+        save_config(&cfg, &s).unwrap();
+        let (echo_addr, server) = udp_echo();
+        let mut o = opts();
+        o.probe_targets = true;
+        o.new_udp_target = Some(echo_addr);
+        let checks = run_checks(&cfg, &o);
+        assert_eq!(udp_check(&checks).status, Status::Fail);
+        apply_fixes(&cfg, &planned_fixes(&checks), &o).unwrap();
+        assert_eq!(load_config(&cfg).unwrap().udp_target, Some(echo_addr));
+        let mut verify = opts();
+        verify.probe_targets = true;
+        let checks = run_checks(&cfg, &verify);
+        assert_eq!(udp_check(&checks).status, Status::Pass);
+        let (count, _) = server.join().unwrap();
+        assert_eq!(count, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

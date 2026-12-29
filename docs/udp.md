@@ -3,9 +3,9 @@
 [English](udp.en.md) · [Bắt đầu](getting-started.md) ·
 [Chống lạm dụng](abuse.md) · [Token và quota](token-quota.md)
 
-> **Trạng thái nói thẳng (lab.21):** Tunnello hỗ trợ
+> **Trạng thái nói thẳng (lab.22):** Tunnello hỗ trợ
 > UDP forwarding tới đúng một đích local cố định từ lab.18, bản
-> lab/preview hiện tại `v0.1.0-lab.21` giữ
+> lab/preview hiện tại `v0.1.0-lab.22` giữ
 > cấu hình trần rate-limit/ngân sách trả lời cho operator trong
 > trần cứng fail-closed (chưa phát hành chính thức, gói chưa ký số).
 > Bằng chứng hợp nhất ở claim-register: test workspace trên máy
@@ -71,14 +71,24 @@ Internet thật để hứa điều gì về tốc độ.
   chủ client cấu hình (như HTTP/TCP hiện tại), không mở mọi cổng
   và không cho người gửi bên ngoài chọn đích tuỳ ý. Broadcast/
   multicast không đi qua tunnel.
+- **Doctor probe UDP rất hẹp.** `tunnello-client doctor` chỉ
+  probe đúng đích UDP đã lưu trong cấu hình (địa chỉ gõ kèm
+  `--udp-target` chỉ là giá trị sửa khi `--fix`, không bị probe
+  trước khi lưu), gửi đúng một datagram rỗng trên socket
+  connected, không thử lại: có trả lời là OK, ICMP port
+  unreachable là FAIL, im lặng là WARN (UDP không bắt tay nên im
+  lặng không chứng minh dịch vụ chết). Đích công cộng,
+  multicast/broadcast, link-local/metadata, unspecified và cổng
+  0 không bao giờ bị probe; đích private/unique-local chỉ probe
+  khi cấu hình đã bật `allow_private_target`.
 - **Scope riêng theo token.** Token chỉ được mở loại tunnel
   trong scope của nó; UDP phải là scope riêng để token HTTP cũ
   không tự nhiên mở được UDP.
 - **Metadata vẫn tồn tại.** Broker cần metadata vận hành (thời
   gian, token id, số byte/gói, sự kiện quota/lạm dụng) để vận
   hành và chống lạm dụng, có thời gian lưu giữ rõ ràng như audit
-  hiện tại. Ai cần ẩn danh tuyệt đối thì đây không phải công cụ
-  đó.
+  hiện tại. Không tuyên bố ẩn danh tuyệt đối: ai cần mức đó thì
+  đây không phải công cụ đó.
 
 ## 4. Khuếch đại (amplification) và lạm dụng — vì sao UDP nhạy cảm
 
@@ -187,7 +197,7 @@ thể ở mục 3–5 kèm bằng chứng claim-register.
 nội dung datagram không nằm trong audit. Không tuyên bố no-log.
 
 **Khi nào dùng được?** Từ lab.18 (bản lab/preview hiện tại
-`v0.1.0-lab.21`) với
+`v0.1.0-lab.22`) với
 token scope `udp` + `--udp-target` phía client + `--udp-bind-ip`
 phía broker như đầu trang. Đây vẫn là bản lab chưa ký số, chưa
 đo Internet thật — đừng đưa production quan trọng qua đây.
