@@ -88,6 +88,23 @@ pub enum StoreStatus {
     Unknown,
 }
 
+/// WS handshake-pool state for doctor (lab.24 lane A): current
+/// occupancy plus since-start storm counters. Counts only — no
+/// peer, slug or token identity, like every doctor input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandshakePoolStatus {
+    /// Configured pool permits (`serve --ws-max-handshakes`).
+    /// Zero is invalid configuration, never unlimited.
+    pub capacity: u64,
+    /// Permits held right now (accept .. Hello ack/admission).
+    pub in_use: u64,
+    /// Peers refused 503 at accept since process start.
+    pub rejected_total: u64,
+    /// Post-Hello admissions refused at the overall handshake
+    /// deadline since process start (slow/hung store evidence).
+    pub admission_timeouts_total: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CertWindow {
     pub not_before_unix: i64,
@@ -154,6 +171,9 @@ pub struct DoctorInputs<'a, Q: QuotaSource + ?Sized> {
     pub cert_reload_error: bool,
     pub quota: &'a Q,
     pub store: StoreStatus,
+    /// Handshake-pool probe; `None` warns (never silently ok),
+    /// matching the clock/disk unprobed handling.
+    pub handshake_pool: Option<HandshakePoolStatus>,
     /// Local clock minus a trusted reference, seconds; `None` when no
     /// reference was available (warning, never silently ok).
     pub clock_offset_seconds: Option<i64>,
@@ -372,6 +392,49 @@ pub fn run_doctor<Q: QuotaSource + ?Sized>(inputs: &DoctorInputs<'_, Q>) -> Doct
         ),
     });
 
+    // --- handshake pool ------------------------------------------------
+    // Saturation is a live login outage (new peers get 503 at
+    // accept), so a full pool fails. Near-full occupancy, any
+    // since-start rejection, or any admission timeout warns:
+    // the storm may be over, but the operator should know the
+    // pool/store was the bottleneck and by how much. Counters
+    // are since process start, named as such in the detail.
+    checks.push(match inputs.handshake_pool {
+        None => check(
+            "handshake_pool",
+            CheckStatus::Warn,
+            "handshake pool was not probed",
+        ),
+        Some(pool) if pool.capacity == 0 => check(
+            "handshake_pool",
+            CheckStatus::Fail,
+            "handshake pool capacity is 0 (invalid; 0 is never unlimited)",
+        ),
+        Some(pool) => {
+            let detail = format!(
+                "handshake pool {}/{} permits in use; {} rejected at accept                  and {} admission timeout(s) since start",
+                pool.in_use, pool.capacity, pool.rejected_total,
+                pool.admission_timeouts_total
+            );
+            if pool.in_use >= pool.capacity {
+                check(
+                    "handshake_pool",
+                    CheckStatus::Fail,
+                    format!(
+                        "{detail}; pool saturated, new logins get 503                          (raise --ws-max-handshakes or investigate slow                          handshakes/store)"
+                    ),
+                )
+            } else if pool.in_use * 5 >= pool.capacity * 4
+                || pool.rejected_total > 0
+                || pool.admission_timeouts_total > 0
+            {
+                check("handshake_pool", CheckStatus::Warn, detail)
+            } else {
+                check("handshake_pool", CheckStatus::Pass, detail)
+            }
+        }
+    });
+
     // --- clock ---------------------------------------------------------
     match inputs.clock_offset_seconds {
         None => checks.push(check(
@@ -449,6 +512,12 @@ mod tests {
             cert_reload_error: false,
             quota,
             store: StoreStatus::Ok,
+            handshake_pool: Some(HandshakePoolStatus {
+                capacity: 256,
+                in_use: 0,
+                rejected_total: 0,
+                admission_timeouts_total: 0,
+            }),
             clock_offset_seconds: Some(0),
             disk: Some(DiskSpace {
                 free_bytes: 50 * 1024 * 1024 * 1024,
@@ -654,5 +723,48 @@ mod tests {
         assert_eq!(status(&run_doctor(&input), "disk"), CheckStatus::Fail);
         input.disk = None;
         assert_eq!(status(&run_doctor(&input), "disk"), CheckStatus::Warn);
+    }
+    #[test]
+    fn handshake_pool_boundaries() {
+        let quota: [QuotaUsage; 0] = [];
+        let pool = |capacity, in_use, rejected_total, admission_timeouts_total| {
+            Some(HandshakePoolStatus {
+                capacity,
+                in_use,
+                rejected_total,
+                admission_timeouts_total,
+            })
+        };
+        for (value, expected) in [
+            (pool(256, 0, 0, 0), CheckStatus::Pass),
+            (pool(256, 204, 0, 0), CheckStatus::Pass),
+            // 205/256 is the first occupancy at/above 80%.
+            (pool(256, 205, 0, 0), CheckStatus::Warn),
+            (pool(256, 0, 1, 0), CheckStatus::Warn),
+            (pool(256, 0, 0, 1), CheckStatus::Warn),
+            (pool(256, 255, 0, 0), CheckStatus::Warn),
+            (pool(256, 256, 0, 0), CheckStatus::Fail),
+            (pool(1, 1, 3, 2), CheckStatus::Fail),
+            (pool(0, 0, 0, 0), CheckStatus::Fail),
+            (None, CheckStatus::Warn),
+        ] {
+            let mut input = inputs(&quota);
+            input.handshake_pool = value;
+            let report = run_doctor(&input);
+            assert_eq!(
+                status(&report, "handshake_pool"),
+                expected,
+                "{value:?}: {}",
+                report.check("handshake_pool").unwrap().detail
+            );
+        }
+        // Detail carries exact counts, never identity.
+        let mut input = inputs(&quota);
+        input.handshake_pool = pool(256, 256, 17, 4);
+        let report = run_doctor(&input);
+        let detail = &report.check("handshake_pool").unwrap().detail;
+        assert!(detail.contains("256/256"), "{detail}");
+        assert!(detail.contains("17 rejected"), "{detail}");
+        assert!(detail.contains("4 admission timeout"), "{detail}");
     }
 }

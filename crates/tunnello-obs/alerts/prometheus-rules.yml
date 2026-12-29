@@ -125,3 +125,21 @@ groups:
         annotations:
           summary: "Tunnello {{ $labels.protocol }} p95 stream duration above 1s"
           description: "p95 stream/request duration has exceeded 1 second for 15 minutes."
+      - alert: TunnelloHandshakePoolSaturated
+        expr: >-
+          tunnello_handshake_pool_capacity > 0
+          and tunnello_handshake_pool_in_use >= tunnello_handshake_pool_capacity
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello handshake pool is saturated; new logins get 503"
+          description: "All handshake permits are held for 2 minutes. Reconnect storm, slowloris, or a slow store holding admissions. Check tunnello_handshake_pool_rejected_total and tunnello_handshake_admission_timeouts_total; raise --ws-max-handshakes only if the storm is legitimate."
+      - alert: TunnelloHandshakeAdmissionTimeouts
+        expr: increase(tunnello_handshake_admission_timeouts_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello post-Hello admissions are timing out"
+          description: "Admissions hit the overall handshake deadline, which points at a slow or hung token store (writer lock, stalled disk) rather than pool size. Investigate the store before raising --ws-max-handshakes."

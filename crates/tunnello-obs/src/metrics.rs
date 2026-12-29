@@ -43,10 +43,12 @@ pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
 /// cert_slot_generation [`MAX_CERT_SLOT_SERIES`] (259) +
 /// quota_accounts 3 + build_info 1 +
 /// request histogram (13 buckets + sum + count) x 3 protocols 45 +
-/// handshake histogram 15 = 364. Only slots the broker actually
+/// handshake histogram 15 + handshake pool 4 (capacity/in-use
+/// gauges, rejected/admission-timeout counters; lab.24 lane A)
+/// = 368. Only slots the broker actually
 /// configured ever render; the bound is the worst case at the
 /// custom-certificate configuration cap.
-pub const MAX_SERIES: usize = 105 + MAX_CERT_SLOT_SERIES;
+pub const MAX_SERIES: usize = 109 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -384,6 +386,15 @@ pub struct Metrics {
     /// cannot be acked by another slot's swap (lab.17 lane B).
     cert_slot_generation: [AtomicI64; MAX_CERT_SLOT_SERIES],
     quota_accounts: [AtomicI64; 3],
+    /// WS handshake pool (lab.24 lane A): capacity/in-use gauges
+    /// refreshed from the broker's permit semaphore at scrape
+    /// time, plus since-start counters for peers refused 503 at
+    /// accept and post-Hello admissions that hit the overall
+    /// handshake deadline (slow/hung store). Aggregate only.
+    handshake_pool_capacity: AtomicI64,
+    handshake_pool_in_use: AtomicI64,
+    handshake_pool_rejected_total: AtomicU64,
+    handshake_admission_timeouts_total: AtomicU64,
     request_duration: [Histogram; 3],
     handshake_duration: Histogram,
 }
@@ -410,6 +421,10 @@ impl Metrics {
             cert_generation: AtomicI64::new(i64::MIN),
             cert_slot_generation: std::array::from_fn(|_| AtomicI64::new(i64::MIN)),
             quota_accounts: [AtomicI64::new(0), AtomicI64::new(0), AtomicI64::new(0)],
+            handshake_pool_capacity: AtomicI64::new(0),
+            handshake_pool_in_use: AtomicI64::new(0),
+            handshake_pool_rejected_total: AtomicU64::new(0),
+            handshake_admission_timeouts_total: AtomicU64::new(0),
             request_duration: [Histogram::new(), Histogram::new(), Histogram::new()],
             handshake_duration: Histogram::new(),
         }
@@ -503,6 +518,46 @@ impl Metrics {
         for (slot, value) in self.quota_accounts.iter().zip([ok, warning, exhausted]) {
             slot.store(value.min(i64::MAX as u64) as i64, Ordering::Relaxed);
         }
+    }
+
+    /// Handshake-pool occupancy at scrape time. In-use never
+    /// renders past a known capacity, so a caller race cannot
+    /// mint a nonsensical saturation ratio for alert rules.
+    pub fn set_handshake_pool(&self, capacity: u64, in_use: u64) {
+        let capacity = capacity.min(i64::MAX as u64);
+        let in_use = if capacity > 0 {
+            in_use.min(capacity)
+        } else {
+            in_use.min(i64::MAX as u64)
+        };
+        self.handshake_pool_capacity
+            .store(capacity as i64, Ordering::Relaxed);
+        self.handshake_pool_in_use
+            .store(in_use as i64, Ordering::Relaxed);
+    }
+
+    /// One peer refused 503 at accept because the handshake pool
+    /// was exhausted (reconnect storm / slowloris saturation).
+    pub fn inc_handshake_pool_rejected(&self) {
+        self.handshake_pool_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One post-Hello admission refused at the overall handshake
+    /// deadline (admission gate queue or blocking store work did
+    /// not finish in budget; fail-closed, client retries).
+    pub fn inc_handshake_admission_timeout(&self) {
+        self.handshake_admission_timeouts_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn handshake_pool_rejected_total(&self) -> u64 {
+        self.handshake_pool_rejected_total.load(Ordering::Relaxed)
+    }
+
+    pub fn handshake_admission_timeouts_total(&self) -> u64 {
+        self.handshake_admission_timeouts_total
+            .load(Ordering::Relaxed)
     }
 
     pub fn observe_request_duration(&self, protocol: Protocol, seconds: f64) {
@@ -622,6 +677,34 @@ impl Metrics {
                 self.active_streams[protocol.idx()].load(Ordering::Relaxed)
             ));
         }
+
+        out.push_str("# HELP tunnello_handshake_pool_capacity Concurrent WebSocket handshakes admitted by the pool.\n");
+        out.push_str("# TYPE tunnello_handshake_pool_capacity gauge\n");
+        out.push_str(&format!(
+            "tunnello_handshake_pool_capacity {}\n",
+            self.handshake_pool_capacity.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP tunnello_handshake_pool_in_use Handshake pool permits currently held.\n",
+        );
+        out.push_str("# TYPE tunnello_handshake_pool_in_use gauge\n");
+        out.push_str(&format!(
+            "tunnello_handshake_pool_in_use {}\n",
+            self.handshake_pool_in_use.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_handshake_pool_rejected_total Peers refused 503 at accept because the handshake pool was exhausted.\n");
+        out.push_str("# TYPE tunnello_handshake_pool_rejected_total counter\n");
+        out.push_str(&format!(
+            "tunnello_handshake_pool_rejected_total {}\n",
+            self.handshake_pool_rejected_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_handshake_admission_timeouts_total Post-Hello admissions refused at the overall handshake deadline.\n");
+        out.push_str("# TYPE tunnello_handshake_admission_timeouts_total counter\n");
+        out.push_str(&format!(
+            "tunnello_handshake_admission_timeouts_total {}\n",
+            self.handshake_admission_timeouts_total
+                .load(Ordering::Relaxed)
+        ));
 
         let cert = self.cert_expiry_seconds.load(Ordering::Relaxed);
         if cert != i64::MIN {
@@ -784,6 +867,14 @@ impl Metrics {
                 .load(Ordering::Relaxed),
             quota_accounts_exhausted: self.quota_accounts[QuotaState::Exhausted.idx()]
                 .load(Ordering::Relaxed),
+            handshake_pool_capacity: self.handshake_pool_capacity.load(Ordering::Relaxed),
+            handshake_pool_in_use: self.handshake_pool_in_use.load(Ordering::Relaxed),
+            handshake_pool_rejected_total: self
+                .handshake_pool_rejected_total
+                .load(Ordering::Relaxed),
+            handshake_admission_timeouts_total: self
+                .handshake_admission_timeouts_total
+                .load(Ordering::Relaxed),
         }
     }
 }
@@ -838,6 +929,12 @@ pub struct MetricsSnapshot {
     pub quota_accounts_ok: i64,
     pub quota_accounts_warning: i64,
     pub quota_accounts_exhausted: i64,
+    /// WS handshake pool occupancy + storm counters (lab.24
+    /// lane A). Aggregate only, no tenant identity.
+    pub handshake_pool_capacity: i64,
+    pub handshake_pool_in_use: i64,
+    pub handshake_pool_rejected_total: u64,
+    pub handshake_admission_timeouts_total: u64,
 }
 
 #[cfg(test)]
@@ -934,6 +1031,38 @@ mod tests {
             m.snapshot().cert_slot_generations.len(),
             MAX_CERT_SLOT_SERIES
         );
+    }
+
+    #[test]
+    fn handshake_pool_series_render_and_clamp() {
+        let m = Metrics::new(Component::Broker, "0.1.0");
+        m.set_handshake_pool(256, 300);
+        m.inc_handshake_pool_rejected();
+        m.inc_handshake_pool_rejected();
+        m.inc_handshake_admission_timeout();
+        let text = m.render_prometheus();
+        assert!(
+            text.contains("tunnello_handshake_pool_capacity 256\n"),
+            "{text}"
+        );
+        // In-use clamps to capacity: saturation ratio stays <= 1.
+        assert!(
+            text.contains("tunnello_handshake_pool_in_use 256\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_handshake_pool_rejected_total 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_handshake_admission_timeouts_total 1\n"),
+            "{text}"
+        );
+        let snap = m.snapshot();
+        assert_eq!(snap.handshake_pool_capacity, 256);
+        assert_eq!(snap.handshake_pool_in_use, 256);
+        assert_eq!(snap.handshake_pool_rejected_total, 2);
+        assert_eq!(snap.handshake_admission_timeouts_total, 1);
     }
 
     #[test]
