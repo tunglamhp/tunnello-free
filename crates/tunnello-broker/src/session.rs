@@ -33,7 +33,7 @@ use tunnello_proto::{
 };
 
 use crate::quota::{Direction, TokenRuntime};
-use crate::udp::{DatagramRateLimiter, UdpMappings};
+use crate::udp::{DatagramRateLimiter, UdpLimits, UdpMappings};
 use crate::{now_unix_secs, BrokerError, StatsInner};
 
 /// Bounded outbound frame queue per session. At most this many frames wait
@@ -109,13 +109,24 @@ struct StreamEntry {
 /// flips only when the client registers its fixed local target and
 /// the public socket is bound; before that no datagram is forwarded
 /// in either direction.
-#[derive(Default)]
 struct UdpShared {
     registered: bool,
     port: Option<u16>,
     mappings: UdpMappings,
     limiter: DatagramRateLimiter,
     reply_tx: Option<mpsc::Sender<(u32, Vec<u8>)>>,
+}
+
+impl UdpShared {
+    fn new(limits: UdpLimits) -> Self {
+        Self {
+            registered: false,
+            port: None,
+            mappings: UdpMappings::default(),
+            limiter: DatagramRateLimiter::new(limits),
+            reply_tx: None,
+        }
+    }
 }
 
 /// Outcome of one client->public datagram (see
@@ -156,6 +167,7 @@ pub(crate) struct SessionHandle {
     /// the idle lifetime of one source mapping.
     udp_bind_ip: IpAddr,
     udp_idle_timeout: Duration,
+    udp_limits: UdpLimits,
     udp: Mutex<UdpShared>,
     streams: Mutex<HashMap<u32, StreamEntry>>,
     allocator: Mutex<StreamIdAllocator>,
@@ -180,6 +192,7 @@ impl SessionHandle {
         quota: Arc<TokenRuntime>,
         udp_bind_ip: IpAddr,
         udp_idle_timeout: Duration,
+        udp_limits: UdpLimits,
         outbound_tx: mpsc::Sender<Outbound>,
         shutdown_tx: watch::Sender<bool>,
         force_close_tx: watch::Sender<bool>,
@@ -200,7 +213,8 @@ impl SessionHandle {
             outbound_tx,
             udp_bind_ip,
             udp_idle_timeout,
-            udp: Mutex::new(UdpShared::default()),
+            udp_limits,
+            udp: Mutex::new(UdpShared::new(udp_limits)),
             streams: Mutex::new(HashMap::new()),
             allocator: Mutex::new(StreamIdAllocator::new(PeerRole::Broker)),
             session_window: Mutex::new(SessionWindow::new()),
@@ -352,9 +366,10 @@ impl SessionHandle {
             if !shared.registered {
                 return UdpReplyOutcome::NotRegistered;
             }
-            let Some(source) = shared
-                .mappings
-                .check_reply(id, len, now, self.udp_idle_timeout)
+            let Some(source) =
+                shared
+                    .mappings
+                    .check_reply(id, len, now, self.udp_idle_timeout, &self.udp_limits)
             else {
                 self.anomalous_frames.fetch_add(1, Ordering::Relaxed);
                 return UdpReplyOutcome::Dropped;
@@ -856,6 +871,7 @@ async fn udp_relay_loop(
                         0,
                         std::time::Instant::now(),
                         session.udp_idle_timeout,
+                        &session.udp_limits,
                     )
                 };
                 match source {
@@ -1261,6 +1277,14 @@ mod udp_session_tests {
         limits: Limits,
         idle: Duration,
     ) -> (Arc<SessionHandle>, mpsc::Receiver<Outbound>) {
+        make_session_with_udp_limits(limits, idle, UdpLimits::default())
+    }
+
+    fn make_session_with_udp_limits(
+        limits: Limits,
+        idle: Duration,
+        udp_limits: UdpLimits,
+    ) -> (Arc<SessionHandle>, mpsc::Receiver<Outbound>) {
         let record = TokenRecord {
             id: "tok-udp-test".to_string(),
             scopes: vec![TunnelKind::Udp],
@@ -1293,6 +1317,7 @@ mod udp_session_tests {
             quota,
             "127.0.0.1".parse().unwrap(),
             idle,
+            udp_limits,
             outbound_tx,
             shutdown_tx,
             force_close_tx,
@@ -1447,6 +1472,47 @@ mod udp_session_tests {
         assert!(matches!(
             session.forward_client_datagram(id, vec![9u8; 4_000]),
             UdpReplyOutcome::Queued
+        ));
+        session.request_close();
+    }
+    #[tokio::test]
+    async fn operator_udp_limits_bind_rate_and_reply_budget() {
+        // Tightened per-source packet cap: 1/s admits one inbound
+        // datagram, drops the second inside the same window.
+        let tight = UdpLimits {
+            rate_source_packets: 1,
+            rate_session_packets: 10,
+            ..UdpLimits::default()
+        };
+        let (session, mut rx) =
+            make_session_with_udp_limits(limits(), Duration::from_secs(30), tight);
+        session.register_udp().unwrap();
+        handle_public_datagram(&session, source(50007), b"one".to_vec());
+        assert!(next_frame(&mut rx).is_some());
+        handle_public_datagram(&session, source(50007), b"two".to_vec());
+        assert!(next_frame(&mut rx).is_none(), "configured rate cap binds");
+        session.request_close();
+
+        // Loosened reply budget within the hard ceiling: factor 16,
+        // no allowance. 1000 in buys 16000 out (the lab.18 default
+        // budget 4x+4096=8096 would drop it); 1 more byte is refused.
+        let loose = UdpLimits {
+            reply_factor: 16,
+            reply_allowance_bytes: 0,
+            ..UdpLimits::default()
+        };
+        let (session, mut rx) =
+            make_session_with_udp_limits(limits(), Duration::from_secs(30), loose);
+        session.register_udp().unwrap();
+        handle_public_datagram(&session, source(50008), vec![1u8; 1000]);
+        let id = next_frame(&mut rx).expect("datagram frame").stream_id;
+        assert!(matches!(
+            session.forward_client_datagram(id, vec![2u8; 16_000]),
+            UdpReplyOutcome::Queued
+        ));
+        assert!(matches!(
+            session.forward_client_datagram(id, vec![2u8; 1]),
+            UdpReplyOutcome::Dropped
         ));
         session.request_close();
     }

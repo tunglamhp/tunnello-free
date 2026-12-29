@@ -108,20 +108,32 @@ evidence in the claim register):
    local service go out only to a source that sent into a live
    session; packets belonging to no session are dropped and
    never create a new outbound path.
-3. **Reply-ratio cap.** Total bytes sent back to one source over
-   a mapping's life are at most 4x the bytes that source sent in
-   plus 4,096 bytes. A service answering larger than that budget
+3. **Reply-ratio cap.** By default, total bytes sent back to
+   one source over a mapping's life are at most 4x the bytes
+   that source sent in plus 4,096 bytes. Since lab.19 the
+   operator can configure `--udp-reply-factor` +
+   `--udp-reply-allowance-bytes` inside hard ceilings (factor
+   1..=16, allowance 0..=65,507 bytes) — out-of-range, zero
+   factor, or a mistyped flag name refuses startup instead of
+   silently keeping the default, and there is no unlimited
+   value. A service answering larger than that budget
    (for example large DNS TXT answers) will have reply datagrams
    dropped. Services that naturally answer much larger than the
    request (some public DNS/NTP services) are classic
    amplification candidates — do not expose them over a UDP
    tunnel to the Internet.
 4. **Rate limits.** Fixed 1-second windows, both directions
-   combined: 1,000 packets + 4 MiB per source address, 4,000
-   packets + 32 MiB per session, at most 4,096 tracked sources —
-   excess packets are dropped (fail-closed) instead of memory
-   growing with the attacker. These are lab.18 constants, not
-   yet operator-configurable. Existing token/account quota
+   combined, defaults: 1,000 packets + 4 MiB per source
+   address, 4,000 packets + 32 MiB per session, at most 4,096
+   tracked sources — excess packets are dropped (fail-closed)
+   instead of memory growing with the attacker. Since lab.19
+   the operator can configure `--udp-rate-source-packets`/
+   `--udp-rate-source-bytes`/`--udp-rate-session-packets`/
+   `--udp-rate-session-bytes` inside hard ceilings (source
+   at most 10,000 packets/64 MiB, session at most 40,000
+   packets/256 MiB, session must be >= source; 0 is never
+   unlimited). The 4,096 tracked-source cap is a memory bound
+   and is not configurable. Existing token/account quota
    still applies as in section 5.
 5. **Quota counts both directions.** Inbound and outbound bytes
    both count against token/account quota (section 5); counting
@@ -164,7 +176,9 @@ traffic through their own broker; this page is not legal advice.
       session caps; hosted accounts have a total allowance.
 - [ ] Fixed local destination, not a classic amplification
       service, not an admin port.
-- [ ] You understand the lab.18 constant rate limits, session
+- [ ] You understand the rate limits (lab.18 defaults,
+      operator-configurable inside hard ceilings since lab.19),
+      session
       cap, and idle timeout (sections 3-4) and have tested past
       the cap with your service (packets dropped, broker memory
       flat); `--udp-bind-ip` is public only when you really want

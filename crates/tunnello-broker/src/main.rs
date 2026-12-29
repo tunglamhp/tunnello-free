@@ -20,8 +20,8 @@ use tunnello_broker::{
     utc_period, validate_fixed_slug_policy, AccountStatus, BrokerConfig, CustomDomainTlsConfig,
     DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig, PortalWebauthnConfig,
     PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord,
-    TokenStore, TotpConfig, TunnelKind, DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_SLUG_FREEZE,
-    MAX_SECRET_FILE_BYTES,
+    TokenStore, TotpConfig, TunnelKind, UdpLimits, DEFAULT_AUDIT_RETENTION_DAYS,
+    DEFAULT_SLUG_FREEZE, MAX_SECRET_FILE_BYTES,
 };
 
 fn usage() -> &'static str {
@@ -82,6 +82,9 @@ fn usage() -> &'static str {
      \x20 tunnello-broker admin user-password --db <sqlite> <username>\n\
      \x20 tunnello-broker serve (--db <sqlite> | --store <json>) [--ws-bind <addr>]\n\
      \x20     [--http-bind <addr>] [--tcp-bind-ip <ip>] [--udp-bind-ip <ip>]\n\
+     \x20     [--udp-rate-source-packets <n>] [--udp-rate-source-bytes <n>]\n\
+     \x20     [--udp-rate-session-packets <n>] [--udp-rate-session-bytes <n>]\n\
+     \x20     [--udp-reply-factor <n>] [--udp-reply-allowance-bytes <n>]\n\
      \x20     [--base-domain <domain>]\n\
      \x20     [--tls-cert <cert.pem> --tls-key <key.pem>\n\
      \x20      [--tls-expected-name <host>]...] [--allow-plain-dev]\n\
@@ -121,6 +124,16 @@ fn usage() -> &'static str {
      (default 90, accepted 1..=3650; no keep-forever value): serve\n\
      prunes older rows at startup and daily, `audit prune` prunes now. Revoke/rotate against a running broker takes\n\
      effect on its next store reload (<=0.5s) and closes live sessions.\n\
+     \n\
+     UDP caps (defaults are the lab.18 constants): --udp-rate-source-\n\
+     packets/bytes and --udp-rate-session-packets/bytes bound datagrams\n\
+     per second, both directions combined; --udp-reply-factor and\n\
+     --udp-reply-allowance-bytes bound total reply bytes per mapping\n\
+     (factor x inbound + allowance). Values are validated fail-closed\n\
+     against hard ceilings (source 10000 packets/64MiB, session 40000/\n\
+     256MiB, factor 16, allowance 65507; session must be >= source);\n\
+     0 is never unlimited, a repeated or unknown --udp-* flag refuses\n\
+     startup instead of silently keeping the default.\n\
      \n\
      `admin set-password` reads the new admin password from stdin (never\n\
      argv) and writes only its Argon2id hash to the password file (mode\n\
@@ -1879,6 +1892,71 @@ fn admin_totp_enroll(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Apply the lab.19 operator UDP cap flags to `limits`.
+/// Fail-closed throughout: an unknown `--udp-*` flag (a typo must
+/// never silently keep the default), a repeated flag, or a
+/// non-numeric/negative/overflowing value all refuse startup.
+/// Range/coherence validation itself lives in
+/// [`UdpLimits::validate`], run by `start_broker`.
+fn apply_udp_limit_flags(args: &Args, limits: &mut UdpLimits) -> Result<(), String> {
+    const KNOWN: [&str; 7] = [
+        "udp-bind-ip",
+        "udp-rate-source-packets",
+        "udp-rate-source-bytes",
+        "udp-rate-session-packets",
+        "udp-rate-session-bytes",
+        "udp-reply-factor",
+        "udp-reply-allowance-bytes",
+    ];
+    for (name, _) in &args.flags {
+        if name.starts_with("udp-") && !KNOWN.contains(&name.as_str()) {
+            return Err(format!(
+                "unknown flag --{name} (expected one of {})",
+                KNOWN
+                    .iter()
+                    .map(|k| format!("--{k}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    fn one(args: &Args, name: &str) -> Result<Option<u64>, String> {
+        let values = args.get_all(name);
+        match values.len() {
+            0 => Ok(None),
+            1 => values[0]
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|e| format!("invalid --{name} {:?}: {e}", values[0])),
+            _ => Err(format!("--{name} given more than once")),
+        }
+    }
+    fn packets(args: &Args, name: &str) -> Result<Option<u32>, String> {
+        one(args, name)?
+            .map(|v| u32::try_from(v).map_err(|_| format!("--{name} is too large")))
+            .transpose()
+    }
+    if let Some(v) = packets(args, "udp-rate-source-packets")? {
+        limits.rate_source_packets = v;
+    }
+    if let Some(v) = one(args, "udp-rate-source-bytes")? {
+        limits.rate_source_bytes = v;
+    }
+    if let Some(v) = packets(args, "udp-rate-session-packets")? {
+        limits.rate_session_packets = v;
+    }
+    if let Some(v) = one(args, "udp-rate-session-bytes")? {
+        limits.rate_session_bytes = v;
+    }
+    if let Some(v) = one(args, "udp-reply-factor")? {
+        limits.reply_factor = v;
+    }
+    if let Some(v) = one(args, "udp-reply-allowance-bytes")? {
+        limits.reply_allowance_bytes = v;
+    }
+    limits.validate()
+}
+
 async fn serve(args: &Args) -> Result<(), String> {
     // SIGHUP = reload TLS certificates now (lab.14): the export hook
     // signals after both renames instead of waiting for the 30 s file
@@ -1939,6 +2017,7 @@ async fn serve(args: &Args) -> Result<(), String> {
             .parse::<IpAddr>()
             .map_err(|e| format!("invalid --udp-bind-ip {v:?}: {e}"))?;
     }
+    apply_udp_limit_flags(args, &mut config.udp_limits)?;
     if let Some(v) = args.get("base-domain") {
         config.base_domain = v.to_string();
     }
@@ -2467,6 +2546,66 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("tunnello-broker: error: {e}");
             ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod udp_limit_flag_tests {
+    use super::*;
+
+    fn args(raw: &[&str]) -> Args {
+        parse_args(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>()).expect("parse args")
+    }
+
+    #[test]
+    fn udp_flags_default_and_apply() {
+        let mut limits = UdpLimits::default();
+        apply_udp_limit_flags(&args(&[]), &mut limits).unwrap();
+        assert_eq!(limits, UdpLimits::default());
+        apply_udp_limit_flags(
+            &args(&[
+                "--udp-rate-source-packets",
+                "2000",
+                "--udp-rate-session-packets",
+                "8000",
+                "--udp-reply-factor",
+                "8",
+                "--udp-reply-allowance-bytes",
+                "0",
+            ]),
+            &mut limits,
+        )
+        .unwrap();
+        assert_eq!(limits.rate_source_packets, 2000);
+        assert_eq!(limits.rate_session_packets, 8000);
+        assert_eq!(limits.reply_factor, 8);
+        assert_eq!(limits.reply_allowance_bytes, 0);
+        // Untouched fields keep the lab.18 defaults.
+        assert_eq!(limits.rate_source_bytes, 4 * 1024 * 1024);
+        assert_eq!(limits.rate_session_bytes, 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn udp_flags_fail_closed() {
+        let cases: &[&[&str]] = &[
+            &["--udp-rate-source-packet", "2000"], // typo: unknown
+            &["--udp-reply-factor", "8", "--udp-reply-factor", "4"],
+            &["--udp-reply-factor", "0"],
+            &["--udp-reply-factor", "17"],
+            &["--udp-reply-factor", "-1"],
+            &["--udp-reply-factor", "eight"],
+            &["--udp-rate-source-packets", "4294967296"],
+            &["--udp-rate-source-packets", "5000"], // session default 4000 < source
+            &["--udp-rate-source-bytes", "99999999999999999999"],
+        ];
+        assert_eq!(cases.len(), 9);
+        for (i, raw) in cases.iter().enumerate() {
+            let mut limits = UdpLimits::default();
+            assert!(
+                apply_udp_limit_flags(&args(raw), &mut limits).is_err(),
+                "case {i} must refuse: {raw:?}"
+            );
         }
     }
 }

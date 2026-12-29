@@ -98,19 +98,31 @@ bằng chứng test ở claim-register):
 2. **Chỉ trả lời khi có phiên hợp lệ.** Gói trả lời từ dịch vụ
    local chỉ đi ra cho nguồn đã gửi vào trong phiên còn sống;
    gói không thuộc phiên nào bị bỏ, không tự tạo đường ra mới.
-3. **Trần tỷ lệ trả lời.** Tổng byte gửi về một nguồn trong
-   đời một mapping ≤ 4× byte nguồn đó đã gửi vào + 4.096 byte.
-   Dịch vụ trả lời lớn hơn ngân sách này (ví dụ DNS TXT lớn) sẽ
-   bị bỏ datagram trả lời. Dịch vụ vốn trả lời lớn hơn yêu cầu
+3. **Trần tỷ lệ trả lời.** Mặc định tổng byte gửi về một nguồn
+   trong đời một mapping ≤ 4× byte nguồn đó đã gửi vào + 4.096
+   byte. Từ lab.19 operator cấu hình được bằng
+   `--udp-reply-factor` + `--udp-reply-allowance-bytes` trong
+   trần cứng (factor 1..=16, phụ cấp 0..=65.507 byte) — đặt
+   ngoài trần, bằng 0 (factor) hoặc gõ sai tên flag đều bị từ
+   chối khởi động, không âm thầm giữ mặc định, và không có giá
+   trị "không giới hạn". Dịch vụ trả lời lớn hơn ngân sách này
+   (ví dụ DNS TXT lớn) sẽ bị bỏ datagram trả lời; nới factor là
+   tự nhận thêm rủi ro khuếch đại trong trần cứng. Dịch vụ vốn trả lời lớn hơn yêu cầu
    nhiều lần (một số dịch vụ DNS/NTP công khai) là ứng viên
    khuếch đại kinh điển — không expose chúng qua UDP tunnel ra
    Internet.
 4. **Giới hạn tốc độ.** Cửa sổ cố định 1 giây, hai chiều cộng
-   chung: 1.000 gói + 4 MiB cho mỗi địa chỉ nguồn, 4.000 gói +
-   32 MiB cho mỗi session, tối đa 4.096 nguồn được theo dõi —
-   vượt thì bỏ gói (fail-closed), không phình bộ nhớ theo kẻ
-   tấn công. Đây là hằng số lab.18, chưa cấu hình theo operator.
-   Quota token/tài khoản hiện có vẫn áp dụng như mục 5.
+   chung, mặc định: 1.000 gói + 4 MiB cho mỗi địa chỉ nguồn,
+   4.000 gói + 32 MiB cho mỗi session, tối đa 4.096 nguồn được
+   theo dõi — vượt thì bỏ gói (fail-closed), không phình bộ nhớ
+   theo kẻ tấn công. Từ lab.19 operator cấu hình được bằng
+   `--udp-rate-source-packets`/`--udp-rate-source-bytes`/
+   `--udp-rate-session-packets`/`--udp-rate-session-bytes`
+   trong trần cứng (nguồn ≤10.000 gói/64 MiB, session ≤40.000
+   gói/256 MiB, session phải ≥ nguồn; 0 không phải không giới
+   hạn). Trần 4.096 nguồn theo dõi là trần bộ nhớ, không cấu
+   hình được. Quota token/tài khoản hiện có vẫn áp dụng như
+   mục 5.
 5. **Quota tính cả hai chiều.** Byte vào và byte ra đều tính vào
    quota token/tài khoản (mục 5); chỉ tính chiều vào là mời gọi
    khuếch đại miễn phí.
@@ -149,8 +161,9 @@ pháp lý.
       phiên; tài khoản hosted có hạn mức tổng.
 - [ ] Đích local cố định, không phải dịch vụ khuếch đại kinh
       điển, không phải cổng quản trị.
-- [ ] Đã hiểu giới hạn tốc độ/trần phiên/idle timeout hằng số
-      lab.18 (mục 3–4) và thử vượt trần với dịch vụ của bạn
+- [ ] Đã hiểu giới hạn tốc độ/trần phiên/idle timeout (mặc định
+      lab.18, cấu hình operator trong trần cứng từ lab.19, mục
+      3–4) và thử vượt trần với dịch vụ của bạn
       (gói bị bỏ, broker không phình bộ nhớ); `--udp-bind-ip` chỉ
       đặt công khai khi thật sự muốn nhận gói từ Internet.
 - [ ] Đã thử thu hồi token khi phiên UDP đang sống: phiên đóng.
