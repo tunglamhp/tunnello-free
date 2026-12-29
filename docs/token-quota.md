@@ -224,6 +224,15 @@ hoặc dùng `create_token_record` / `TokenStore::create_token`.
   không tính vào quota.
 - Reload kho của `serve` là poll 0,5 giây: revoke/rotate qua CLI đóng
   phiên trong tối đa một chu kỳ poll, không phải tức thì tuyệt đối
-  (qua `BrokerHandle` thì ngay).
+  (qua `BrokerHandle` thì ngay). Riêng xác thực: token vừa tạo/xoay
+  bằng CLI dùng được ngay — khi xác thực trượt, broker nạp lại kho
+  một lần nếu kho đã đổi kể từ lần nạp trước (chặn theo phiên bản
+  kho + một luồng duy nhất, đoán token hàng loạt không ép được
+  broker đọc kho liên tục; kho hỏng thì giữ tập cũ và thử lại có
+  giãn cách). Token tìm thấy sau nạp lại không bị tính là một lần
+  xác thực thất bại của bộ chống brute-force; token sai vẫn 401 và
+  vẫn bị khoá như cũ. Cờ lạ hoặc cờ lặp (trừ các cờ lặp được ghi
+  trong `--help`) bị từ chối ở mọi lệnh broker, trước mọi tác dụng
+  phụ.
 - Chưa có giao diện dashboard trong track này; mục 6 là hợp đồng API
   để track dashboard nối vào.

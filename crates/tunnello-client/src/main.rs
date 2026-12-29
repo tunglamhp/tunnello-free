@@ -93,6 +93,17 @@ fn split_flag(arg: &str) -> (String, Option<String>) {
     }
 }
 
+/// Duplicate-flag guard (lab.20 lane C): returns false when `flag`
+/// was already seen. Repeatable flags are exempted by the caller.
+fn first_seen(seen: &mut Vec<String>, flag: &str) -> bool {
+    if seen.iter().any(|f| f == flag) {
+        false
+    } else {
+        seen.push(flag.to_string());
+        true
+    }
+}
+
 fn take_value(
     iter: &mut std::slice::Iter<'_, String>,
     flag: &str,
@@ -115,8 +126,17 @@ async fn cmd_connect(args: &[String]) -> i32 {
     let mut dry_run = false;
     let mut code_arg: Option<String> = None;
     let mut iter = args.iter();
+    let mut seen: Vec<String> = Vec::new();
     while let Some(arg) = iter.next() {
         let (flag, inline) = split_flag(arg);
+        if !matches!(flag.as_str(), "-h" | "--help") && !first_seen(&mut seen, &flag) {
+            eprintln!("tunnello-client connect: cờ {flag} lặp lại (xem --help)");
+            return 2;
+        }
+        if matches!(flag.as_str(), "--yes" | "--dry-run") && inline.is_some() {
+            eprintln!("tunnello-client connect: cờ {flag} không nhận giá trị (xem --help)");
+            return 2;
+        }
         match flag.as_str() {
             "-h" | "--help" => {
                 print!("{CONNECT_HELP}");
@@ -331,8 +351,21 @@ async fn cmd_doctor(args: &[String]) -> i32 {
         ..DoctorOptions::default()
     };
     let mut iter = args.iter();
+    let mut seen: Vec<String> = Vec::new();
     while let Some(arg) = iter.next() {
         let (flag, inline) = split_flag(arg);
+        if !matches!(flag.as_str(), "-h" | "--help") && !first_seen(&mut seen, &flag) {
+            eprintln!("tunnello-client doctor: cờ {flag} lặp lại (xem --help)");
+            return 2;
+        }
+        if matches!(
+            flag.as_str(),
+            "--fix" | "--yes" | "--online" | "--token-stdin"
+        ) && inline.is_some()
+        {
+            eprintln!("tunnello-client doctor: cờ {flag} không nhận giá trị (xem --help)");
+            return 2;
+        }
         let value =
             |iter: &mut std::slice::Iter<'_, String>| take_value(iter, &flag, inline.clone());
         match flag.as_str() {
@@ -514,8 +547,23 @@ fn cmd_code(args: &[String]) -> i32 {
     let mut as_link = false;
     let mut token_stdin = false;
     let mut iter = args.iter();
+    let mut seen: Vec<String> = Vec::new();
     while let Some(arg) = iter.next() {
         let (flag, inline) = split_flag(arg);
+        if !matches!(flag.as_str(), "-h" | "--help" | "--fallback-server")
+            && !first_seen(&mut seen, &flag)
+        {
+            eprintln!("tunnello-client code: cờ {flag} lặp lại (xem --help)");
+            return 2;
+        }
+        if matches!(
+            flag.as_str(),
+            "--allow-private-target" | "--link" | "--token-stdin"
+        ) && inline.is_some()
+        {
+            eprintln!("tunnello-client code: cờ {flag} không nhận giá trị (xem --help)");
+            return 2;
+        }
         let value =
             |iter: &mut std::slice::Iter<'_, String>| take_value(iter, &flag, inline.clone());
         match flag.as_str() {

@@ -246,6 +246,11 @@ fn usage() -> &'static str {
      (custom slots numbered by --custom-domain-tls order, never by\n\
      domain); tunnello_cert_generation remains the sum over slots.\n\
      \n\
+     Unknown or repeated flags refuse every command (fail-closed; a\n\
+     typo must never silently keep a default or drop a restriction).\n\
+     Only --tls-expected-name, --admin-tls-expected-name,\n\
+     --custom-domain-tls and --admin-oidc-allowed-subject repeat.\n\
+     \n\
      The raw token is printed once by `token create`/`token rotate`; only\n\
      its SHA-256 hash is stored. Plain WebSocket on a non-loopback bind\n\
      is refused without TLS unless --allow-plain-dev is given\n\
@@ -287,6 +292,10 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                 flags.push((flag.to_string(), Some(value.clone())));
                 i += 2;
             }
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            // Single-dash flags are not part of this CLI; treating
+            // one as a positional would silently swallow a typo.
+            return Err(format!("unknown flag {arg:?} (flags use --name)"));
         } else {
             positional.push(arg.clone());
             i += 1;
@@ -332,6 +341,266 @@ impl Args {
             Backend::Json(_) => Err("this command needs --db <sqlite>".into()),
         }
     }
+}
+
+/// Allowlist for one broker CLI command (lab.20 lane C): every flag
+/// the command actually reads, split by kind, plus its exact
+/// positional count. Anything else — an unknown flag, a flag from
+/// another command, a repeat of a non-repeatable flag, or an extra
+/// positional — refuses before the handler runs, so a typo can
+/// never silently keep a default, drop a restriction, or create a
+/// token / open a store the operator did not ask for. Validation
+/// runs before `backend()`, so a refused command has no side
+/// effects (no DB open/migration, no token created).
+struct CommandSpec {
+    value: &'static [&'static str],
+    boolean: &'static [&'static str],
+    repeatable: &'static [&'static str],
+    positional: usize,
+}
+
+const fn spec(
+    value: &'static [&'static str],
+    boolean: &'static [&'static str],
+    repeatable: &'static [&'static str],
+    positional: usize,
+) -> CommandSpec {
+    CommandSpec {
+        value,
+        boolean,
+        repeatable,
+        positional,
+    }
+}
+
+fn command_spec(command: &str, sub: Option<&str>) -> Option<CommandSpec> {
+    Some(match (command, sub) {
+        ("token", Some("create")) => spec(
+            &[
+                "db",
+                "store",
+                "slug",
+                "scope",
+                "tenant",
+                "ttl",
+                "bandwidth-bps",
+                "monthly-bytes",
+                "max-sessions",
+                "max-streams",
+                "max-tunnels",
+                "account",
+                "blocked-slug-file",
+                "allowed-slug-file",
+            ],
+            &[],
+            &[],
+            0,
+        ),
+        ("token", Some("list")) => spec(&["db", "store"], &["include-revoked", "json"], &[], 0),
+        // slug-freeze-days is read by freeze_revoked_slug.
+        ("token", Some("revoke")) => spec(&["db", "store", "slug-freeze-days"], &[], &[], 1),
+        ("token", Some("rotate")) => spec(&["db", "store"], &[], &[], 1),
+        ("quota", Some("show")) => spec(&["db", "token"], &["json"], &[], 0),
+        ("quota", Some("set")) => spec(
+            &[
+                "db",
+                "store",
+                "bandwidth-bps",
+                "monthly-bytes",
+                "max-sessions",
+                "max-streams",
+                "max-tunnels",
+            ],
+            &[],
+            &[],
+            1,
+        ),
+        ("audit", Some("list")) => spec(&["db", "limit"], &["json"], &[], 0),
+        ("audit", Some("prune")) => spec(&["db", "retention-days"], &[], &[], 0),
+        ("store", Some("import-legacy")) => spec(&["db", "from"], &[], &[], 0),
+        ("store", Some("info")) => spec(&["db"], &[], &[], 0),
+        ("store", Some("backup")) => spec(&["db", "to"], &[], &[], 0),
+        ("store", Some("restore")) => spec(&["db", "from"], &["force"], &[], 0),
+        ("ha", Some("status")) => spec(&["db"], &["json"], &[], 0),
+        ("domain", Some("add")) => spec(&["db", "token", "method", "base-domain"], &[], &[], 1),
+        ("domain", Some("list")) => spec(
+            &["db", "token", "base-domain"],
+            &["include-revoked", "json"],
+            &[],
+            0,
+        ),
+        ("domain", Some("verify")) => {
+            spec(&["db", "token", "base-domain", "dns-server"], &[], &[], 1)
+        }
+        ("domain", Some("remove" | "revoke")) => spec(&["db", "token", "base-domain"], &[], &[], 1),
+        ("domain", Some("reverify-due")) => spec(
+            &["db", "base-domain", "dns-server", "limit"],
+            &["json"],
+            &[],
+            0,
+        ),
+        ("domain", Some("acme-begin")) => spec(
+            &["db", "token", "base-domain", "challenge"],
+            &["mock"],
+            &[],
+            1,
+        ),
+        ("domain", Some("acme-complete")) => spec(
+            &["db", "token", "base-domain", "dns-server"],
+            &["mock"],
+            &[],
+            1,
+        ),
+        ("account", Some("create")) => {
+            spec(&["db", "monthly-bytes", "max-sessions"], &["json"], &[], 1)
+        }
+        ("account", Some("list")) => spec(&["db"], &["json"], &[], 0),
+        ("account", Some("suspend")) => spec(&["db", "reason"], &[], &[], 1),
+        ("account", Some("reactivate")) => spec(&["db"], &[], &[], 1),
+        ("account", Some("assign")) => spec(&["db", "token", "account"], &[], &[], 0),
+        ("abuse", Some("report")) => spec(
+            &["db", "kind", "target", "category", "detail"],
+            &["json"],
+            &[],
+            0,
+        ),
+        ("abuse", Some("list")) => spec(&["db", "limit"], &["open", "json"], &[], 0),
+        ("abuse", Some("takedown")) => spec(
+            &["db", "kind", "target", "reason", "report"],
+            &["json"],
+            &[],
+            0,
+        ),
+        ("abuse", Some("dismiss")) => spec(&["db"], &[], &[], 1),
+        ("admin", Some("set-password")) => spec(&["admin-password-file"], &[], &[], 0),
+        ("admin", Some("totp-enroll")) => spec(
+            &["admin-totp-file", "admin-totp-key-file"],
+            &["force"],
+            &[],
+            0,
+        ),
+        ("admin", Some("portal-mfa-keygen")) => spec(&["portal-mfa-key-file"], &[], &[], 0),
+        ("admin", Some("user-add" | "user-role")) => spec(&["db", "role"], &[], &[], 1),
+        ("admin", Some("user-list")) => spec(&["db"], &["json"], &[], 0),
+        ("admin", Some("user-disable" | "user-enable" | "user-password")) => {
+            spec(&["db"], &[], &[], 1)
+        }
+        ("serve", None) => spec(
+            &[
+                "db",
+                "store",
+                "ws-bind",
+                "http-bind",
+                "tcp-bind-ip",
+                "udp-bind-ip",
+                "udp-rate-source-packets",
+                "udp-rate-source-bytes",
+                "udp-rate-session-packets",
+                "udp-rate-session-bytes",
+                "udp-reply-factor",
+                "udp-reply-allowance-bytes",
+                "max-tunnels-per-session",
+                "base-domain",
+                "tls-cert",
+                "tls-key",
+                "https-bind",
+                "https-tls-cert",
+                "https-tls-key",
+                "broker-id",
+                "ha-heartbeat-secs",
+                "ha-stale-secs",
+                "ha-lease-ttl-secs",
+                "blocked-slug-file",
+                "allowed-slug-file",
+                "max-sessions",
+                "audit-retention-days",
+                "domain-reverify-tick-secs",
+                "slug-freeze-days",
+                "admin-bind",
+                "admin-password-file",
+                "portal-mfa-key-file",
+                "portal-webauthn-rp-id",
+                "portal-webauthn-origin",
+                "portal-mail-outbox",
+                "admin-totp-file",
+                "admin-totp-key-file",
+                "admin-oidc-issuer",
+                "admin-oidc-client-id",
+                "admin-oidc-redirect-uri",
+                "admin-oidc-client-secret-file",
+                "admin-oidc-ca-file",
+                "admin-tls-cert",
+                "admin-tls-key",
+            ],
+            &[
+                "allow-plain-dev",
+                "no-domain-reverify",
+                "admin-secure-cookie",
+                "admin-demo-label",
+                "portal",
+            ],
+            &[
+                "tls-expected-name",
+                "custom-domain-tls",
+                "admin-tls-expected-name",
+                "admin-oidc-allowed-subject",
+            ],
+            0,
+        ),
+        _ => return None,
+    })
+}
+
+fn validate_args(command: &str, sub: Option<&str>, args: &Args) -> Result<(), String> {
+    let label = match sub {
+        Some(sub) => format!("{command} {sub}"),
+        None => command.to_string(),
+    };
+    let Some(spec) = command_spec(command, sub) else {
+        // Unknown subcommand: the handler's own error names the
+        // expected set; it refuses either way, with no side effects.
+        return Ok(());
+    };
+    for (name, value) in &args.flags {
+        if spec.repeatable.contains(&name.as_str()) {
+            if value.is_none() {
+                return Err(format!("flag --{name} needs a value"));
+            }
+            continue;
+        }
+        if spec.value.contains(&name.as_str()) {
+            if value.is_none() {
+                return Err(format!("flag --{name} needs a value"));
+            }
+        } else if spec.boolean.contains(&name.as_str()) {
+            if value.is_some() {
+                return Err(format!("flag --{name} takes no value"));
+            }
+        } else {
+            return Err(format!(
+                "unknown flag --{name} for {label} (see --help; unknown flags                  refuse instead of being ignored)"
+            ));
+        }
+        if args.flags.iter().filter(|(n, _)| n == name).count() > 1 {
+            return Err(format!("flag --{name} given more than once for {label}"));
+        }
+    }
+    if args.positional.len() != spec.positional {
+        return Err(format!(
+            "{label} takes {} positional argument(s), got {}: {:?}",
+            spec.positional,
+            args.positional.len(),
+            args.positional
+        ));
+    }
+    Ok(())
+}
+
+/// Parse + allowlist-validate one command's arguments.
+fn checked_args(command: &str, sub: Option<&str>, raw: &[String]) -> Result<Args, String> {
+    let args = parse_args(raw)?;
+    validate_args(command, sub, &args)?;
+    Ok(args)
 }
 
 enum Backend {
@@ -2040,6 +2309,13 @@ async fn serve(args: &Args) -> Result<(), String> {
     let mut config = BrokerConfig {
         tokens,
         store,
+        // JSON backend: reload-on-auth-miss reads this file, so a
+        // token just created by the CLI authenticates immediately
+        // instead of 401 until the 0.5s poll (lab.20 lane C).
+        token_store_file: match &backend {
+            Backend::Json(path) => Some(path.clone()),
+            Backend::Db(_) => None,
+        },
         ..BrokerConfig::default()
     };
     if let Some(v) = args.get("ws-bind") {
@@ -2464,7 +2740,7 @@ fn main() -> ExitCode {
             if raw.len() < 2 {
                 Err("token subcommand required: create|list|revoke|rotate".to_string())
             } else {
-                match parse_args(&raw[2..]) {
+                match checked_args("token", Some(&raw[1]), &raw[2..]) {
                     Ok(args) => match raw[1].as_str() {
                         "create" => token_create(&args),
                         "list" => token_list(&args),
@@ -2480,7 +2756,7 @@ fn main() -> ExitCode {
             if raw.len() < 2 {
                 Err("quota subcommand required: show|set".to_string())
             } else {
-                match parse_args(&raw[2..]) {
+                match checked_args("quota", Some(&raw[1]), &raw[2..]) {
                     Ok(args) => match raw[1].as_str() {
                         "show" => quota_show(&args),
                         "set" => quota_set(&args),
@@ -2494,7 +2770,7 @@ fn main() -> ExitCode {
             if raw.len() < 2 {
                 Err("audit subcommand required: list|prune".to_string())
             } else {
-                match parse_args(&raw[2..]) {
+                match checked_args("audit", Some(&raw[1]), &raw[2..]) {
                     Ok(args) => match raw[1].as_str() {
                         "list" => audit_list(&args),
                         "prune" => audit_prune(&args),
@@ -2508,7 +2784,7 @@ fn main() -> ExitCode {
             if raw.len() < 2 {
                 Err("store subcommand required: import-legacy|info|backup|restore".to_string())
             } else {
-                match parse_args(&raw[2..]) {
+                match checked_args("store", Some(&raw[1]), &raw[2..]) {
                     Ok(args) => store_cmd(&raw[1], &args),
                     Err(e) => Err(e),
                 }
@@ -2518,7 +2794,7 @@ fn main() -> ExitCode {
             if raw.len() < 2 {
                 Err("ha subcommand required: status".to_string())
             } else {
-                match parse_args(&raw[2..]) {
+                match checked_args("ha", Some(&raw[1]), &raw[2..]) {
                     Ok(args) => ha_cmd(&raw[1], &args),
                     Err(e) => Err(e),
                 }
@@ -2531,7 +2807,7 @@ fn main() -> ExitCode {
                         .to_string(),
                 )
             } else {
-                match parse_args(&raw[2..]) {
+                match checked_args("domain", Some(&raw[1]), &raw[2..]) {
                     Ok(args) => domain_cmd(&raw[1], &args),
                     Err(e) => Err(e),
                 }
@@ -2544,7 +2820,7 @@ fn main() -> ExitCode {
                         .to_string(),
                 )
             } else {
-                match parse_args(&raw[2..]) {
+                match checked_args("account", Some(&raw[1]), &raw[2..]) {
                     Ok(args) => account_cmd(&raw[1], &args),
                     Err(e) => Err(e),
                 }
@@ -2554,7 +2830,7 @@ fn main() -> ExitCode {
             if raw.len() < 2 {
                 Err("abuse subcommand required: report|list|takedown|dismiss".to_string())
             } else {
-                match parse_args(&raw[2..]) {
+                match checked_args("abuse", Some(&raw[1]), &raw[2..]) {
                     Ok(args) => abuse_cmd(&raw[1], &args),
                     Err(e) => Err(e),
                 }
@@ -2564,7 +2840,7 @@ fn main() -> ExitCode {
             if raw.len() < 2 {
                 Err("admin subcommand required: set-password|totp-enroll|portal-mfa-keygen|user-add|user-list|user-role|user-disable|user-enable|user-password".to_string())
             } else {
-                match parse_args(&raw[2..]) {
+                match checked_args("admin", Some(&raw[1]), &raw[2..]) {
                     Ok(args) => match raw[1].as_str() {
                         "set-password" => admin_set_password(&args),
                         "totp-enroll" => admin_totp_enroll(&args),
@@ -2577,7 +2853,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "serve" => match parse_args(&raw[1..]) {
+        "serve" => match checked_args("serve", None, &raw[1..]) {
             Ok(args) => {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
@@ -2721,6 +2997,139 @@ mod max_tunnels_flag_tests {
                 apply_max_tunnels_flag(&args(raw), &mut limits).is_err(),
                 "case {i} must refuse: {raw:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_allowlist_tests {
+    use super::*;
+
+    fn checked(command: &str, sub: Option<&str>, raw: &[&str]) -> Result<Args, String> {
+        checked_args(
+            command,
+            sub,
+            &raw.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+    }
+
+    /// Every command in the CLI: an unknown flag and a duplicated
+    /// flag both refuse. Positional placeholders keep the count
+    /// valid so only the flag under test can refuse.
+    #[test]
+    fn every_command_refuses_unknown_and_duplicate_flags() {
+        let commands: &[(&str, Option<&str>, &[&str])] = &[
+            ("token", Some("create"), &[]),
+            ("token", Some("list"), &[]),
+            ("token", Some("revoke"), &["id1"]),
+            ("token", Some("rotate"), &["id1"]),
+            ("quota", Some("show"), &[]),
+            ("quota", Some("set"), &["id1"]),
+            ("audit", Some("list"), &[]),
+            ("audit", Some("prune"), &[]),
+            ("store", Some("import-legacy"), &[]),
+            ("store", Some("info"), &[]),
+            ("store", Some("backup"), &[]),
+            ("store", Some("restore"), &[]),
+            ("ha", Some("status"), &[]),
+            ("domain", Some("add"), &["example.com"]),
+            ("domain", Some("list"), &[]),
+            ("domain", Some("verify"), &["example.com"]),
+            ("domain", Some("remove"), &["example.com"]),
+            ("domain", Some("reverify-due"), &[]),
+            ("domain", Some("acme-begin"), &["example.com"]),
+            ("domain", Some("acme-complete"), &["example.com"]),
+            ("account", Some("create"), &["label"]),
+            ("account", Some("list"), &[]),
+            ("account", Some("suspend"), &["id1"]),
+            ("account", Some("reactivate"), &["id1"]),
+            ("account", Some("assign"), &[]),
+            ("abuse", Some("report"), &[]),
+            ("abuse", Some("list"), &[]),
+            ("abuse", Some("takedown"), &[]),
+            ("abuse", Some("dismiss"), &["id1"]),
+            ("admin", Some("set-password"), &[]),
+            ("admin", Some("totp-enroll"), &[]),
+            ("admin", Some("portal-mfa-keygen"), &[]),
+            ("admin", Some("user-add"), &["user1"]),
+            ("admin", Some("user-list"), &[]),
+            ("admin", Some("user-role"), &["user1"]),
+            ("admin", Some("user-disable"), &["user1"]),
+            ("admin", Some("user-enable"), &["user1"]),
+            ("admin", Some("user-password"), &["user1"]),
+            ("serve", None, &[]),
+        ];
+        assert_eq!(commands.len(), 39);
+        for (command, sub, positional) in commands {
+            let mut unknown: Vec<&str> = positional.to_vec();
+            unknown.extend(["--bogus-flag", "1"]);
+            assert!(
+                checked(command, *sub, &unknown).is_err(),
+                "{command} {sub:?} must refuse an unknown flag"
+            );
+            // --db is a value flag on most commands; where it is not
+            // allowed at all the unknown-flag refusal also satisfies
+            // fail-closed, so assert refusal either way.
+            let mut dup: Vec<&str> = positional.to_vec();
+            dup.extend(["--db", "a.db", "--db", "b.db"]);
+            assert!(
+                checked(command, *sub, &dup).is_err(),
+                "{command} {sub:?} must refuse a duplicated flag"
+            );
+            // The bare positional shape itself validates.
+            assert!(
+                checked(command, *sub, positional).is_ok(),
+                "{command} {sub:?} bare shape must validate"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_allowlist_shape() {
+        // Documented serve flags validate, repeatables repeat.
+        checked(
+            "serve",
+            None,
+            &[
+                "--db",
+                "a.db",
+                "--ws-bind",
+                "127.0.0.1:8443",
+                "--portal",
+                "--tls-expected-name",
+                "a.example",
+                "--tls-expected-name",
+                "b.example",
+                "--custom-domain-tls",
+                "x.example=c.pem:k.pem",
+                "--custom-domain-tls",
+                "y.example=c.pem:k.pem",
+                "--admin-oidc-allowed-subject",
+                "sub1",
+                "--admin-oidc-allowed-subject",
+                "sub2",
+                "--max-tunnels-per-session",
+                "3",
+            ],
+        )
+        .unwrap();
+        for raw in [
+            &[
+                "--db",
+                "a.db",
+                "--ws-bind",
+                "127.0.0.1:1",
+                "--ws-bind",
+                "127.0.0.1:2",
+            ][..],
+            &["--db", "a.db", "--allow-plain-dev", "--allow-plain-dev"][..],
+            &["--db", "a.db", "extra-positional"][..],
+            &["--db", "a.db", "--max-tunnels", "5"][..],
+            &["--db", "a.db", "--json"][..],
+            &["--db=a.db"][..],
+            &["-x"][..],
+        ] {
+            assert!(checked("serve", None, raw).is_err(), "must refuse: {raw:?}");
         }
     }
 }
