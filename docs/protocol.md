@@ -308,7 +308,13 @@ Mỗi chiều của mỗi stream có cửa sổ credit riêng:
   vô hạn, và một stream chậm không chặn các stream khác (không
   head-of-line blocking ở tầng protocol; đội broker/client vẫn phải tránh
   hàng đợi dùng chung không giới hạn).
-- `Limits` dùng chung broker/client: `max_streams` (≤ 2048),
+- `Limits` dùng chung broker/client: `max_streams` (≤ 2048;
+  từ lab.21 broker thực thi giá trị hẹp hơn giữa trần operator
+  `serve --max-streams-per-session` 1..=2048, mặc định 2048,
+  và cap `--max-streams` của token, mặc định token 128 — operator
+  chỉ hạ được mức token đã nâng; phiên toàn broker
+  `serve --max-sessions` mặc định 1024, trần cứng 1..=65536,
+  0 không bao giờ là không giới hạn),
   `max_tunnels` (1..=16, trần cứng `MAX_TUNNELS`; broker thực thi giá
   trị hẹp hơn giữa trần operator `serve --max-tunnels-per-session`
   mặc định 2 và cap của token),

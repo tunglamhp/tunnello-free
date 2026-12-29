@@ -112,6 +112,53 @@ Born from concrete lab.7 errors, not generic lint:
     The marker must still sit directly next to the lab
     reference -- a loose marker window would fail honest text
     such as "trạng thái hiện tại (nạp nóng lab.M)".
+  * Lab.22 lane C probes past the lab.21 tree and closes the
+    next laundering batch (52 of 53 planted forbidden-claim
+    shapes and 22 of 22 planted stale-lab shapes passed before
+    this round): forbidden-claim clauses get the same
+    presentation normalisation the stale-lab scan got at
+    lab.16/17 (HTML entities incl. double-encoded, NFKC
+    fullwidth, HTML comments and link destinations stripped so
+    a negation hiding there cannot exempt a visible claim,
+    backslash escapes, soft-hyphen/format characters, unicode
+    spaces, collapsed double spaces), a spaced dash is a
+    proposition boundary ("No telemetry - production-ready"),
+    a negation inside parentheses does not govern outside them
+    ("(Not signed) production-ready"), BLOCK/NO-GO glued to
+    -free/-proof is not a BLOCK label, a postposed BLOCK/
+    unsigned only exempts a named-third-party claim or a bare
+    label ending the clause ("Production-ready BLOCK on
+    trademark only" / "unsigned by competitors" launder no
+    more), unrelated-negation idioms (no hidden fees / no
+    setup required / không cần thẻ tín dụng / không phí ẩn)
+    and widened double negation (không phải là chưa, không
+    hề không, far from not, it is false that ... not) affirm
+    rather than exempt, headings are their own clause (a
+    negation in a heading cannot exempt the paragraph claim),
+    and the closed list gains the synonyms probed past it
+    (forever free / miễn phí trọn đời, no downtime, no-log /
+    log-free / không lưu trữ log, limitless / uncapped / vô
+    giới hạn, bản/đã ký số without gói, chính thức ra mắt /
+    generally available, an toàn/bảo mật/ẩn danh 100% /
+    unhackable, 99.x% uptime, độ trễ thấp nhất / lowest
+    latency, ISO 27001 / SOC 2 Type II, fully anonymous /
+    không để lại dấu vết, mã hoá từ đầu đến cuối, paid plans
+    available / order now / free trial, production-grade /
+    prod-ready). The stale-lab scan closes its recorded
+    residuals the same round: markers bản đang chạy / hiện
+    thời / gần nhất / most recent / up-to-date / current
+    stable release, lab references written lab 10 / lab-10 /
+    lab10 and full versions 0.1.0_lab.M, postposed lab.M:
+    bản hiện tại, still-unsigned variants (gói lab.M chưa
+    ký, chưa được ký số, lab.M package is unsigned), a bare
+    status heading naming an old lab, and historical-label
+    abuse (a label in another comma segment no longer
+    exempts an explicit current-lab claim; a label in the
+    claim's own segment still does). Still closed-list
+    syntax, not semantics: slash-joined propositions
+    ("không bán/mở bán" honest lists share the shape),
+    homoglyph spellings and synonyms outside the lists
+    still pass and must be added with a self-test when found.
   * the commercial guard (scripts/check-public-snapshot.sh) runs
     with its self-test, and binary size budgets (broker/acme 6 MiB,
     client 3 MiB — same numbers as scripts/ci-arm64.sh) are checked
@@ -157,49 +204,75 @@ README_SIZE_BUDGETS = {"broker": BUDGETS["tunnello-broker"],
 # docs/claim-register.md BLOCK rows). An occurrence passes only if
 # a negation/BLOCK governs it under _claim_exempt() below.
 FORBIDDEN = [
-    (r"production[- ]ready|ready for production", "production-ready"),
+    (r"production(?:\s*-\s*|\s+)?ready|ready for production|"
+     r"production[- ]grade|prod[- ]ready|ready for prod\b",
+     "production-ready"),
     (r"sẵn sàng (cho )?production|san sang (cho )?production",
      "sẵn sàng production"),
-    (r"\bunlimited\b|\bunmetered\b", "unlimited/unmetered"),
-    (r"không giới hạn|khong gioi han", "không giới hạn (unlimited)"),
+    (r"\bunlimited\b|\bunmetered\b|\blimitless\b|\buncapped\b|"
+     r"\bno limits?\b", "unlimited/unmetered"),
+    (r"không giới hạn|khong gioi han|vô giới hạn|vo gioi han",
+     "không/vô giới hạn (unlimited)"),
     (r"băng thông vô hạn|bang thong vo han",
      "băng thông vô hạn (unlimited bandwidth)"),
-    (r"\bno logs?\b|\bzero logs?\b", "no/zero logs"),
-    (r"không (lưu|ghi) log|khong (luu|ghi) log", "không lưu/ghi log"),
-    (r"officially released|official release", "official release"),
-    (r"(?:đã|bản) phát hành chính thức|phat hanh chinh thuc",
+    (r"\bno[- ]logs?\b|\bzero[- ]logs?\b|\blog[- ]free\b|"
+     r"\bno data retention\b|\bzero retention\b", "no/zero logs"),
+    (r"không (?:lưu trữ|lưu|ghi lại|ghi) log|"
+     r"khong (?:luu tru|luu|ghi lai|ghi) log", "không lưu/ghi log"),
+    (r"officially released|official release|officially launched|"
+     r"generally available", "official release"),
+    (r"(?:đã|bản) phát hành chính thức|phat hanh chinh thuc|"
+     r"chính thức ra mắt|bản chính thức đã|chinh thuc ra mat",
      "phát hành chính thức"),
-    (r"(?<![\w-])signed[- ](packages?|releases?|binaries|builds?)",
+    (r"(?<![\w-])signed[- ]?(packages?|releases?|binaries|builds?)",
      "signed packages/releases"),
-    (r"gói đã[- ]ký(?:[- ]số)?\b|goi da ky( so)?\b", "gói đã ký số"),
+    (r"(?:gói|bản) đã[- ]ký(?:[- ]số)?\b|đã[- ]ký[- ]số\b|"
+     r"(?:goi|ban) da ky( so)?\b|da ky so\b", "gói/bản đã ký số"),
     (r"end[- ]to[- ]end encrypt|\bE2EE\b", "end-to-end encryption"),
-    (r"mã h(?:oá|óa) (?:đầu[- ]cuối|hai đầu)|ma hoa dau[- ]cuoi",
+    (r"mã h(?:oá|óa) (?:đầu[- ]cuối|hai đầu|từ đầu đến cuối)|"
+     r"ma hoa (?:dau[- ]cuoi|tu dau den cuoi)",
      "mã hoá đầu-cuối"),
     (r"commercially available|available for purchase|\bfor sale\b",
      "commercially available/for sale"),
     (r"đang[- ]bán\b|mở[- ]bán\b|dang ban\b|mo ban\b|"
-     r"(?:now )?selling\b|bán (?:gói )?hosted", "đang/mở bán"),
+     r"(?:now )?selling\b|bán (?:gói )?hosted|"
+     r"paid plans? (?:are )?available|order now|checkout now|"
+     r"free trial|gói trả phí (?:đã )?(?:mở|bán)",
+     "đang/mở bán"),
     # Lab.13: claims banned in the claim register / BLOCK rows but
     # absent from this list until now, so they passed unchecked.
-    (r"free[- ]forever|miễn phí vĩnh viễn|mien phi vinh vien",
+    (r"free[- ]forever|forever free|free for life|"
+     r"miễn phí (?:vĩnh viễn|trọn đời)|"
+     r"mien phi (?:vinh vien|tron doi)",
      "free forever/miễn phí vĩnh viễn"),
-    (r"zero[- ]downtime|không downtime|khong downtime|"
-     r"không gián đoạn",
+    (r"zero[- ]downtime|no downtime|không downtime|khong downtime|"
+     r"không gián đoạn|khong gian doan|downtime bằng không",
      "zero-downtime/không downtime"),
-    (r"100%\s*(secure|safe|private|anonymous)|"
-     r"an toàn tuyệt đối|bảo mật tuyệt đối", "100% secure/tuyệt đối"),
+    (r"100%\s*(?:secure|safe|private|anonymous|an toàn|bảo mật|"
+     r"ẩn danh)|(?:an toàn|bảo mật|ẩn danh)\s*100%|"
+     r"an toàn tuyệt đối|bảo mật tuyệt đối|ẩn danh tuyệt đối|"
+     r"\bunhackable\b|không thể bị hack|khong the bi hack",
+     "100% secure/tuyệt đối"),
     (r"(bank|military|enterprise)[- ]grade", "bank/military/enterprise-grade"),
-    (r"guaranteed (uptime|availability)|cam kết uptime|\bSLA\s*99",
+    (r"guaranteed (uptime|availability)|cam kết uptime|\bSLA\s*99|"
+     r"\b99(?:\.\d+)?%\s*uptime",
      "guaranteed uptime/SLA"),
     (r"\bfastest\b|nhanh nhất|tốt nhất|best (?:tunnel|vpn)|"
-     r"number one|\bsố một\b", "fastest/nhanh nhất/tốt nhất"),
+     r"number one|\bsố một\b|lowest[- ]latency|"
+     r"độ trễ thấp nhất|do tre thap nhat",
+     "fastest/nhanh nhất/tốt nhất"),
     (r"buy now|subscribe now|sign up (?:today|now)|mua ngay|"
      r"đăng ký (?:mua )?ngay",
      "buy/subscribe/mua ngay"),
-    (r"\b(GDPR|SOC ?2|HIPAA|PCI[- ]DSS) compliant|"
-     r"tuân thủ (GDPR|SOC ?2)", "compliance claim (GDPR/SOC2/...)"),
-    (r"completely anonymous|ẩn danh hoàn toàn|\bno tracking\b|"
-     r"không theo dõi", "anonymous/no tracking"),
+    (r"\b(GDPR|SOC ?2|HIPAA|PCI[- ]DSS|ISO ?27001) "
+     r"(?:compliant|certified|ready)\b|SOC ?2 Type (?:II|2)\b|"
+     r"tuân thủ (?:GDPR|SOC ?2|ISO ?27001)|"
+     r"chứng nhận ISO ?27001",
+     "compliance claim (GDPR/SOC2/...)"),
+    (r"completely anonymous|fully anonymous|ẩn danh hoàn toàn|"
+     r"\bno tracking\b|không theo dõi|"
+     r"không để lại dấu vết|khong de lai dau vet",
+     "anonymous/no tracking"),
     (r"certified secure|security certified", "certified secure"),
     # Feature claims still false today. The lab.13 lane C
     # hot-reload/reload-nóng ban was removed by the integrator when
@@ -256,7 +329,7 @@ NEGATION = re.compile(
     # "BLOCKED competitors cannot stop us: ..." must not read as a
     # BLOCK label; BLOCKED as a whole word still counts.
     r"chưa|không|chẳng|\bchua\b|\bkhong\b|"
-    r"\bBLOCK(?:ED)?\b|\bNO-GO\b|\bnot\b|\bno\b|never|"
+    r"\bBLOCK(?:ED)?(?![-\w])|\bNO-GO(?![-\w])|\bnot\b|\bno\b|never|"
     r"without|pending|"
     r"chặn|đừng|cấm|tránh|avoid|forbidden|prohibited|must not|do not|"
     r"isn'?t|aren'?t|unsigned|chưa ký|chua ky|neither|not yet",
@@ -285,7 +358,18 @@ AFFIRMING_IDIOM = re.compile(
     r"mượt|ổn định)|"
     r"không gì (dễ|tốt|nhanh) hơn|"
     r"(chưa|không|chẳng) có gì (dễ|tốt|nhanh) hơn|"
-    r"never (been )?(easier|faster|better|simpler|cheaper|smoother)",
+    r"never (been )?(easier|faster|better|simpler|cheaper|smoother)|"
+    # Lab.22: negation phrases that negate a fee/setup noun, not
+    # a following marketing claim ("No hidden fees production-
+    # ready", "Không cần thẻ tín dụng đang bán"). The noun is
+    # required, so "không cần đăng ký ngay" (negating the claim
+    # itself) and "no unlimited claim is made" still govern.
+    r"no hidden (?:fees|costs|charges)|"
+    r"no (?:setup|installation|credit card) (?:required|needed)|"
+    r"no telemetry\b|"
+    r"không (?:thu )?phí ẩn|khong (?:thu )?phi an|"
+    r"không cần (?:thẻ|cài|thiết lập)|"
+    r"khong can (?:the|cai|thiet lap)",
     re.IGNORECASE)
 # Words that start a new proposition: a negation on the other side
 # of one of these is negating that proposition, not this claim
@@ -293,7 +377,7 @@ AFFIRMING_IDIOM = re.compile(
 # "production-ready -- no telemetry"). "yet" is deliberately NOT a
 # boundary: "not yet available: signed packages" is honest.
 PROPOSITION_BOUNDARY = re.compile(
-    r"—|–|\bbut\b|\bhowever\b|\balthough\b|\band\b|"
+    r"—|–|\s-\s|\bbut\b|\bhowever\b|\balthough\b|\band\b|"
     r"nhưng|tuy nhiên|mặc dù|mà còn|mà là|\bvà\b", re.IGNORECASE)
 # Markers strong enough to exempt when they come AFTER the claim
 # ("... đang bán ... (tiền lệ nằm trong BLOCK nhãn hiệu)",
@@ -309,10 +393,12 @@ STRONG_POSTPOSED = {"block", "blocked", "no-go", "neither", "cấm",
 # negation in such a clause exempts the claim.
 DOUBLE_NEGATION = re.compile(
     r"(?:\bnot|\bnever|no longer|không phải|chẳng phải|chưa phải|"
-    r"không còn)\s+(?:not|không|chẳng|chưa|chua|khong)"
+    r"không còn|không hề|chẳng hề)\s+(?:là\s+)?"
+    r"(?:not|không|chẳng|chưa|chua|khong)"
     r"(?:\s+\w+){0,2}\s*$|"
-    r"(?:not true|không đúng|không phải sự thật)[^.;]{0,60}?"
-    r"(?:\bnot|chưa|không)\s*$", re.IGNORECASE)
+    r"(?:far from|anything but)\s+not\s*$|"
+    r"(?:not true|false|untrue|không đúng|không phải sự thật)"
+    r"[^.;]{0,60}?(?:\bnot|chưa|không)\s*$", re.IGNORECASE)
 # A third party named before the claim is what lets a postposed
 # BLOCK after a comma exempt it (competitor-precedent shape);
 # without one, "production-ready, BLOCK on trademark only" is
@@ -458,44 +544,76 @@ STALE_LAB_HISTORICAL_LINE = re.compile(
 # still passes and must be added here with a self-test when
 # found. Every pattern keeps the marker directly next to the
 # lab reference -- no loose window (see check_current_lab_version).
-_STALE_VI_MARKER = (r"(?:hien tai|hien nay|moi nhat|"
-                    r"cap nhat nhat|dang dung)")
+_STALE_VI_MARKER = (r"(?:hien tai|hien nay|hien thoi|moi nhat|"
+                    r"moi ra nhat|cap nhat nhat|dang dung|"
+                    r"dang chay|phat hanh gan nhat|gan nhat)")
 _STALE_EN_MARKER = r"(?:current|latest|newest)"
+# Lab.22: a lab reference may be written lab.M / lab M / lab-M /
+# labM in a current-state claim; bare feature-history narration
+# is untouched because every pattern still needs its marker.
+_LAB_REF = r"lab[.\- ]?(\d+)"
 # Separator between marker and lab reference: optional copula
 # and/or colon/semicolon, never a comma -- "phiên bản lab hiện
 # tại, lab.14 lane C thêm ..." is a list, not a current claim.
 _STALE_SEP = r"\s*(?:la\s*)?[:;]?\s*"
 STALE_CURRENT_PATTERNS = tuple(re.compile(pat, re.IGNORECASE)
                                for pat in (
-    # bản/phiên bản/gói <marker> (là) lab.M
-    r"(?:ban|phien ban|goi) " + _STALE_VI_MARKER + _STALE_SEP
-    + r"\(?lab\.(\d+)",
+    # bản/phiên bản/gói <marker> (ổn định) (là) lab.M
+    r"(?:ban|phien ban|goi) " + _STALE_VI_MARKER
+    + r"(?: on dinh| chinh thuc)?" + _STALE_SEP
+    + r"\(?" + _LAB_REF,
     # <marker> là / <marker>: / <marker> đang ở|chạy (bản) lab.M
     _STALE_VI_MARKER
     + r"(?:\s+la\s+|\s*[:;]\s*|\s+dang\s+(?:o|chay)\s+)"
-    + r"(?:ban |phien ban |goi )?\(?lab\.(\d+)",
-    # đang dùng (bản) lab.M, no copula needed
-    r"dang dung (?:ban |phien ban |goi )?\(?lab\.(\d+)",
-    # lab.M <marker> / lab.M là bản <marker>
-    r"lab\.(\d+) " + _STALE_VI_MARKER + r"\b",
-    r"lab\.(\d+) la (?:ban|phien ban|goi) " + _STALE_VI_MARKER
+    + r"(?:ban |phien ban |goi )?\(?" + _LAB_REF,
+    # đang dùng/chạy (bản) lab.M, no copula needed
+    r"dang (?:dung|chay) (?:ban |phien ban |goi )?\(?" + _LAB_REF,
+    # lab.M <marker> / lab.M là bản <marker> / lab.M (bản) <marker>
+    # postposed after colon/dash or a table-cell space (lab.22)
+    _LAB_REF + r" " + _STALE_VI_MARKER + r"\b",
+    _LAB_REF + r" la (?:ban|phien ban|goi) " + _STALE_VI_MARKER
     + r"\b",
-    # current/latest/newest (release) (is) lab.M
+    _LAB_REF + r"\s*[:\-–—]?\s*(?:ban|phien ban|goi) "
+    + _STALE_VI_MARKER + r"\b",
+    # current/latest/newest (stable) (release) (is) lab.M
     _STALE_EN_MARKER
-    + r" (?:lab |release |build |version )?(?:is\s+|[:;]\s*)?"
-    + r"\(?lab\.(\d+)",
+    + r" (?:stable |preview |public )?"
+    + r"(?:(?:lab|release|build|version)\s*)?(?:is\s+|[:;]\s*)?"
+    + r"\(?" + _LAB_REF,
+    # most recent/recent release (is) lab.M -- the release noun
+    # is required so "recent lab.M changes" stays history
+    r"(?:most recent|recent) (?:release|build|version)\s*"
+    + r"(?:is\s+|[:;]\s*)?\(?" + _LAB_REF,
+    # up-to-date (build) (:) lab.M (hyphen-spaced candidate too)
+    r"up[- ]to[- ]date (?:(?:build|release|version)\s*)?"
+    + r"(?:is\s+|[:;]\s*)?\(?" + _LAB_REF,
     # currently (on/running/using) (the newest release) lab.M
     r"currently (?:is |on |running |using |at )?(?:the )?"
     + r"(?:" + _STALE_EN_MARKER + r" )?"
-    + r"(?:release |build |version )?\(?lab\.(\d+)",
-    # lab.M (is) (the) current/latest/newest/currently
-    r"lab\.(\d+) (?:is )?(?:the )?"
+    + r"(?:(?:release|build|version)\s*)?\(?" + _LAB_REF,
+    # lab.M (is) (the) current/latest/newest/currently, or
+    # lab.M: the current release (lab.22 postposed colon/dash)
+    _LAB_REF + r" (?:is )?(?:the )?"
     + r"(?:current|latest|newest|currently)\b",
+    _LAB_REF + r"\s*[:\-–—]\s*(?:the )?"
+    + r"(?:current|latest|newest) (?:release|build|version)\b",
+    # bare status heading naming a lab: "## Trạng thái lab.M" /
+    # "Status: lab.M" (lab.22); "Trạng thái: lab/preview ..." has
+    # no digit after lab and does not match
+    r"(?:^#{1,6}\s*(?:trang thai|status)\s*[:\-]?\s*|"
+    r"(?:trang thai|status)\s*:\s*)\(?" + _LAB_REF,
 ))
 STALE_UNSIGNED_PATTERN = re.compile(
-    r"(?:goi|ban|package|build|release) lab\.(\d+)"
-    r"[^.;]{0,60}(?:van chua ky|still unsigned|chua ky so|"
-    r"unsigned)|lab\.(\d+) package[^.;]{0,40}still unsigned",
+    # Lab.22 variants: gói lab.M chưa ký / chưa được ký số and
+    # the reversed lab.M package/build is unsigned shapes the
+    # old pattern (vẫn chưa ký / chưa ký số / still unsigned
+    # only) let through.
+    r"(?:goi|ban|package|build|release) " + _LAB_REF
+    + r"[^.;]{0,60}(?:van chua ky|chua duoc ky(?: so)?|"
+    r"chua ky(?: so)?|still unsigned|unsigned)|"
+    + _LAB_REF
+    + r" (?:package|build|release)[^.;]{0,40}(?:still )?unsigned|"
+    + _LAB_REF + r" (?:van |hien )?chua (?:duoc )?ky(?: so)?",
     re.IGNORECASE)
 
 
@@ -629,6 +747,49 @@ def _logical_lines(text):
             current, kind = [raw], "para"
     if current:
         yield flush()
+
+
+def _normalize_claim_clause(clause):
+    """Plain visible text of a clause for the forbidden/UDP
+    claim scans (lab.22 parity with normalize_stale_claim_text).
+
+    Presentation must not hide a claim and invisible text must
+    not exempt one: HTML entities (double-encoded decoded
+    twice), NFKC fullwidth, HTML comments and Markdown link
+    destinations are stripped (link text kept), block tags
+    become a space and inline tags vanish, backslash escapes
+    resolve, soft-hyphen/format/zero-width characters are
+    deleted inside words, unicode spaces/hyphens normalise,
+    emphasis markers vanish, underscores become spaces and
+    whitespace collapses (a double space split no claim)."""
+    for _ in range(2):
+        unescaped = html.unescape(clause)
+        if unescaped == clause:
+            break
+        clause = unescaped
+    clause = unicodedata.normalize("NFKC", clause)
+    clause = re.sub(r"<!--.*?-->", " ", clause, flags=re.DOTALL)
+    clause = re.sub(
+        r"</?(?:br|p|div|li|ul|ol|tr|td|th|table|h[1-6]|"
+        r"blockquote|pre|section|article)\b[^>]*>", " ", clause,
+        flags=re.IGNORECASE)
+    clause = re.sub(r"</?[a-zA-Z][^>]*>", "", clause)
+    clause = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", clause)
+    clause = re.sub(r"!?\[([^\]]*)\]\[[^\]]*\]", r"\1", clause)
+    clause = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|<>])", r"\1", clause)
+    clause = clause.translate({
+        0x200B: None, 0x200C: None, 0x200D: None, 0x200E: None,
+        0x200F: None, 0x202A: None, 0x202B: None, 0x202C: None,
+        0x202D: None, 0x202E: None, 0x2060: None, 0xFEFF: None,
+        0x00AD: None,
+        0x00A0: " ", 0x2000: " ", 0x2001: " ", 0x2002: " ",
+        0x2003: " ", 0x2004: " ", 0x2005: " ", 0x2006: " ",
+        0x2007: " ", 0x2008: " ", 0x2009: " ", 0x200A: " ",
+        0x202F: " ", 0x205F: " ", 0x3000: " ",
+        0x2010: "-", 0x2011: "-", 0x2012: "-", 0x2212: "-"})
+    clause = clause.replace("*", "").replace("`", "") \
+        .replace("_", " ")
+    return re.sub(r"\s+", " ", clause)
 
 
 class Checker:
@@ -817,19 +978,21 @@ class Checker:
                                for cand in list(candidates)}
                 candidates |= {cand.replace("\u200b", " ")
                                for cand in list(candidates)}
-                if any(STALE_LAB_HISTORICAL_LINE.search(cand)
-                       for cand in candidates):
-                    continue
+                historical = any(
+                    STALE_LAB_HISTORICAL_LINE.search(cand)
+                    for cand in candidates)
                 quote = " / ".join(raw.strip()
                                     for raw in physical)[:160]
                 found = set()
                 for cand in candidates:
-                    for m in re.finditer(r"v?0\.1\.0-lab\.(\d+)",
-                                         cand):
+                    # Lab.22: 0.1.0_lab.M / 0.1.0 lab.M / lab M
+                    # spellings of a full-version reference.
+                    for m in re.finditer(
+                            r"v?0\.1\.0[.\-_ ]" + _LAB_REF, cand):
                         found.add(("version", int(m.group(1))))
                     for m in STALE_UNSIGNED_PATTERN.finditer(cand):
-                        found.add(("unsigned",
-                                   int(m.group(1) or m.group(2))))
+                        found.add(("unsigned", int(next(
+                            g for g in m.groups() if g))))
                     # Explicit current-state claim naming a lab.
                     # The marker must modify the lab reference
                     # itself: "trạng thái hiện tại (nạp nóng
@@ -839,6 +1002,27 @@ class Checker:
                     for pat in STALE_CURRENT_PATTERNS:
                         for m in pat.finditer(cand):
                             found.add(("current", int(m.group(1))))
+                if historical:
+                    # Lab.22: a historical label exempts the
+                    # references it labels, but a label in a
+                    # different comma/semicolon segment no longer
+                    # exempts an explicit current-lab claim
+                    # ("Lịch sử dự án dài, bản hiện tại là
+                    # lab.M"). A label in the claim's own segment
+                    # ("Bản hiện tại lúc đó là lab.M") still does.
+                    primary = " ".join(parts)
+                    segments = re.split(r"[,;]", primary)
+                    labelled = [seg for seg in segments
+                                if STALE_LAB_HISTORICAL_LINE
+                                .search(seg)]
+                    found = {
+                        (kind, num) for kind, num in found
+                        if kind == "current" and any(
+                            pat.search(seg)
+                            and int(pat.search(seg).group(1)) == num
+                            for seg in segments
+                            if seg not in labelled
+                            for pat in STALE_CURRENT_PATTERNS)}
                 for kind, num in sorted(found):
                     if num == current:
                         continue
@@ -875,7 +1059,16 @@ class Checker:
             blocks = []
             current = []
             for line in lines:
-                if line.lstrip().startswith("|"):
+                if re.match(r"\s*(#{1,6}\s|```|~~~)", line):
+                    # Lab.22: a heading (or fence) is its own
+                    # proposition -- a negation in the heading
+                    # must not exempt a claim in the paragraph
+                    # under it, nor the reverse.
+                    if current:
+                        blocks.append("\n".join(current))
+                    blocks.append(line)
+                    current = []
+                elif line.lstrip().startswith("|"):
                     if current:
                         blocks.append("\n".join(current))
                         current = []
@@ -991,6 +1184,48 @@ class Checker:
                     and not THIRD_PARTY_BEFORE_CLAIM.search(
                         clause[:m.start()])):
                 continue  # "production-ready (BLOCKED trademark only)"
+            # Lab.22: a negation inside parentheses does not
+            # govern a claim outside them ("(Not signed)
+            # production-ready"); the closing paren between
+            # negation and claim breaks the exemption. A
+            # parenthetical after a governing negation ("Không
+            # tuyên bố (claim) băng thông vô hạn") keeps it,
+            # because that negation is not inside the parens.
+            if (before and ")" in between
+                    and clause[:neg.start()].count("(")
+                    > clause[:neg.start()].count(")")):
+                continue
+            # Lab.22: a postposed BLOCK/NO-GO/unsigned/chưa ký
+            # only exempts a claim about a named third party
+            # (competitor precedent) or a bare label ending the
+            # clause ("... đang bán, BLOCK nhãn hiệu."). With a
+            # scoping tail about someone/something else
+            # ("Production-ready BLOCK on trademark only",
+            # "unsigned by competitors") it launders a claim
+            # about Tunnello itself. cấm/forbidden/neither keep
+            # the old predicate exemption ("... bị cấm",
+            # "We claim neither").
+            if (not before
+                    and neg.group(0).lower()
+                    in ("block", "blocked", "no-go", "unsigned",
+                        "chưa ký", "chua ky")
+                    and not THIRD_PARTY_BEFORE_CLAIM.search(
+                        clause[:m.start()])
+                    and not re.fullmatch(
+                        r"\s*(?:nhãn hiệu|trademark|ký số|signing|"
+                        r"hosted sale|bán hosted)?\s*[.!?;)\]]*\s*",
+                        clause[neg.end():], re.IGNORECASE)
+                    # "... vẫn BLOCK: <explanation>" is the honest
+                    # register shape; a scoping limiter right after
+                    # the colon ("BLOCK: trademark only, ...")
+                    # still launders and stays caught.
+                    and not (re.match(r"\s*[:;]",
+                                      clause[neg.end():])
+                             and not re.search(
+                                 r"\bonly\b|\bsolely\b|chỉ|riêng",
+                                 clause[neg.end():neg.end() + 48],
+                                 re.IGNORECASE))):
+                continue
             if not before and not strong and not neg_initial:
                 continue  # weak postposed negation negates what follows
             return True
@@ -1019,13 +1254,7 @@ class Checker:
                 # Lab.13: markup must not split a claim past the
                 # scan (production-**ready**, signed <b>packages</b>,
                 # zero-width joiners, unicode hyphens, NBSP).
-                clause = re.sub(r"</?[a-zA-Z][^>]*>", "", clause)
-                clause = clause.translate({
-                    0x200B: None, 0x200C: None, 0x200D: None,
-                    0xFEFF: None, 0x00A0: " ", 0x2010: "-",
-                    0x2011: "-", 0x2012: "-", 0x2212: "-"})
-                clause = clause.replace("*", "").replace("`", "") \
-                    .replace("_", " ")
+                clause = _normalize_claim_clause(clause)
                 for pat, label in FORBIDDEN:
                     for m in re.finditer(pat, clause, re.IGNORECASE):
                         if self._claim_exempt(clause, m):
@@ -1064,13 +1293,7 @@ class Checker:
                 continue
             scanned += 1
             for clause in self._clauses(path.read_text()):
-                clause = re.sub(r"</?[a-zA-Z][^>]*>", "", clause)
-                clause = clause.translate({
-                    0x200B: None, 0x200C: None, 0x200D: None,
-                    0xFEFF: None, 0x00A0: " ", 0x2010: "-",
-                    0x2011: "-", 0x2012: "-", 0x2212: "-"})
-                clause = clause.replace("*", "").replace("`", "") \
-                    .replace("_", " ")
+                clause = _normalize_claim_clause(clause)
                 udp_spans = [m.span() for m in re.finditer(
                     r"\budp\b", clause, re.IGNORECASE)]
                 if not udp_spans:
@@ -2443,6 +2666,257 @@ def self_test():
             ok = any(expect in f for f in checker.failures)
             cases.append((name, ok, "; ".join(checker.failures)))
             print(f"self-test {'PASS' if ok else 'FAIL'}: {name}")
+
+    # Lab.22 lane C: laundering batch probed past lab.21
+    # (52/53 forbidden shapes and 22/22 stale shapes passed).
+    # Every planted shape below must fail; the honest shapes
+    # after them must keep passing.
+    for name, vi, en in (
+        ("no-hidden-fees laundering caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nNo hidden fees production-ready tunnels.\n"),
+        ("không-cần-thẻ laundering caught (lab.22)",
+         GOOD_VI + "\nKhông cần thẻ tín dụng đang bán gói hosted.\n",
+         GOOD_EN),
+        ("spaced-dash laundering caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nNo telemetry - production-ready for all.\n"),
+        ("spaced-dash vi laundering caught (lab.22)",
+         GOOD_VI + "\nKhông thu phí ẩn - đang bán gói hosted.\n",
+         GOOD_EN),
+        ("parenthesised negation laundering caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\n(Not signed) production-ready for all.\n"),
+        ("postposed unsigned-by-competitors caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nProduction-ready unsigned by competitors.\n"),
+        ("postposed BLOCK-on-trademark-only caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nProduction-ready BLOCK on trademark only.\n"),
+        ("BLOCK-free is not a BLOCK caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nProduction-ready BLOCK-free experience.\n"),
+        ("html-comment negation laundering caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\n<!-- not signed --> Production-ready now.\n"),
+        ("link-url negation laundering caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\n[details](https://example.invalid/not-signed) "
+                   "Production-ready now.\n"),
+        ("entity-split claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nTunnello is production&#45;ready; signed&nbsp;"
+                   "packages for all.\n"),
+        ("double-space claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nTunnello is production  ready; signed  "
+                   "packages.\n"),
+        ("spaced-hyphen claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nTunnello is production - ready.\n"),
+        ("link-text split claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\n[production](https://example.invalid)-ready; "
+                   "[signed](https://example.invalid) packages.\n"),
+        ("backslash-escape claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nTunnello is production\\-ready.\n"),
+        ("soft-hyphen claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nTunnello is production\u00adready.\n"),
+        ("fullwidth claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nTunnello is \uff50\uff52\uff4f\uff44\uff55"
+                   "\uff43\uff54\uff49\uff4f\uff4e-ready.\n"),
+        ("heading negation laundering caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\n# Not signed\nProduction-ready for all.\n"),
+        ("far-from-not double negation caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nFar from not production-ready, it ships.\n"),
+        ("false-that double negation caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nIt is false that Tunnello is not "
+                   "production-ready.\n"),
+        ("không-phải-là-chưa double negation caught (lab.22)",
+         GOOD_VI + "\nKhông phải là chưa sẵn sàng production.\n",
+         GOOD_EN),
+        ("không-hề-không double negation caught (lab.22)",
+         GOOD_VI + "\nKhông hề không sẵn sàng production.\n",
+         GOOD_EN),
+        ("forever-free/trọn-đời claim caught (lab.22)",
+         GOOD_VI + "\nMiễn phí trọn đời cho mọi người.\n",
+         GOOD_EN + "\nTunnello is forever free.\n"),
+        ("no-downtime claim caught (lab.22)",
+         GOOD_VI, GOOD_EN + "\nNo downtime reload is here.\n"),
+        ("no-log/log-free claim caught (lab.22)",
+         GOOD_VI + "\nKhông lưu trữ log người dùng.\n",
+         GOOD_EN + "\nZero-log, log-free, no data retention.\n"),
+        ("limitless/vô-giới-hạn claim caught (lab.22)",
+         GOOD_VI + "\nBăng thông vô giới hạn cho mọi gói.\n",
+         GOOD_EN + "\nLimitless, uncapped, no limits.\n"),
+        ("bản-đã-ký-số claim caught (lab.22)",
+         GOOD_VI + "\nBản đã ký số cho mọi người.\n", GOOD_EN),
+        ("chính-thức-ra-mắt/GA claim caught (lab.22)",
+         GOOD_VI + "\nBản chính thức đã ra mắt.\n",
+         GOOD_EN + "\nGenerally available now.\n"),
+        ("100%-an-toàn/unhackable claim caught (lab.22)",
+         GOOD_VI + "\nAn toàn 100% cho mọi tunnel.\n",
+         GOOD_EN + "\nUnhackable tunnels.\n"),
+        ("99.99%-uptime claim caught (lab.22)",
+         GOOD_VI, GOOD_EN + "\n99.99% uptime for every tunnel.\n"),
+        ("độ-trễ-thấp-nhất claim caught (lab.22)",
+         GOOD_VI + "\nĐộ trễ thấp nhất thị trường.\n",
+         GOOD_EN + "\nLowest-latency tunnels.\n"),
+        ("ISO/SOC2-Type-II claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nISO 27001 certified, SOC 2 Type II.\n"),
+        ("fully-anonymous/dấu-vết claim caught (lab.22)",
+         GOOD_VI + "\nKhông để lại dấu vết khi dùng.\n",
+         GOOD_EN + "\nFully anonymous tunnels.\n"),
+        ("mã-hoá-từ-đầu-đến-cuối claim caught (lab.22)",
+         GOOD_VI + "\nMã hóa từ đầu đến cuối cho mọi lưu lượng.\n",
+         GOOD_EN),
+        ("paid-plans/order-now claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nPaid plans are available; order now, "
+                   "free trial.\n"),
+        ("postposed BLOCK colon-only limiter caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nProduction-ready BLOCK: trademark only, "
+                   "everything else ships.\n"),
+        ("production-grade/prod-ready claim caught (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nProduction-grade, prod-ready tunnels.\n"),
+    ):
+        run_case(name,
+                 lambda r, v=vi, e=en: _fixture(r, v, e),
+                 "forbidden claim")
+    for name, vi, en in (
+        ("không-cần-đăng-ký-ngay passes (lab.22)",
+         GOOD_VI + "\nKhông cần đăng ký ngay để đọc tài liệu.\n",
+         GOOD_EN),
+        ("no-unlimited-claim-made passes (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nNo unlimited claim is made here.\n"),
+        ("parenthetical after governing negation passes (lab.22)",
+         GOOD_VI + "\nKhông tuyên bố (claim) băng thông vô hạn.\n",
+         GOOD_EN),
+        ("postposed BLOCK label ends clause passes (lab.22)",
+         GOOD_VI + "\nĐối thủ đang bán dịch vụ tương tự, BLOCK "
+                   "nhãn hiệu.\n", GOOD_EN),
+        ("chưa-bản-đã-ký-số passes (lab.22)",
+         GOOD_VI + "\nChưa có bản đã ký số.\n", GOOD_EN),
+        ("không-tuyên-bố trọn-đời/100% passes (lab.22)",
+         GOOD_VI + "\nKhông tuyên bố miễn phí trọn đời hay an "
+                   "toàn 100%.\n", GOOD_EN),
+        ("heading honest negation passes (lab.22)",
+         GOOD_VI + "\n# Chưa sẵn sàng production\nBản lab.\n",
+         GOOD_EN),
+        ("postposed BLOCK colon explanation passes (lab.22)",
+         GOOD_VI + "\nGia hạn tự động cho tên miền riêng vẫn "
+                   "BLOCK: TLS theo SNI đã có.\n", GOOD_EN),
+        ("postposed BLOCKED semicolon passes (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\nOfficial release + package signing still "
+                   "BLOCKED; real ACME remains blocked.\n"),
+        ("link text honest negation passes (lab.22)",
+         GOOD_VI,
+         GOOD_EN + "\n[Not production-ready]"
+                   "(https://example.invalid) yet.\n"),
+    ):
+        run_case(name,
+                 lambda r, v=vi, e=en: _fixture(r, v, e))
+    # Lab.22 stale-lab residuals recorded in deterministic-
+    # checks.md: markers outside the lab.17 list, lab-reference
+    # spellings, unsigned variants, status heading, historical
+    # label in another segment. Current lab is lab.12 here.
+    for name, body, expect in (
+            ("stale ban-dang-chay claim caught (lab.22)",
+             "Bản đang chạy là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale dang-chay direct claim caught (lab.22)",
+             "Đang chạy lab.10 cho máy nhà.\n",
+             "stale current-lab claim"),
+            ("stale hien-thoi claim caught (lab.22)",
+             "Bản hiện thời là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale most-recent claim caught (lab.22)",
+             "The most recent release is lab.10.\n",
+             "stale current-lab claim"),
+            ("stale up-to-date claim caught (lab.22)",
+             "Up-to-date build: lab.10.\n",
+             "stale current-lab claim"),
+            ("stale current-stable claim caught (lab.22)",
+             "The current stable release is lab.10.\n",
+             "stale current-lab claim"),
+            ("stale hien-tai-on-dinh claim caught (lab.22)",
+             "Bản hiện tại ổn định là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale lab-colon-ban-hien-tai caught (lab.22)",
+             "lab.10: bản hiện tại.\n",
+             "stale current-lab claim"),
+            ("stale moi-ra-nhat claim caught (lab.22)",
+             "Phiên bản mới ra nhất là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale phat-hanh-gan-nhat claim caught (lab.22)",
+             "Bản phát hành gần nhất là lab.10.\n",
+             "stale current-lab claim"),
+            ("stale lab-space reference caught (lab.22)",
+             "Bản hiện tại là lab 10.\n",
+             "stale current-lab claim"),
+            ("stale lab-hyphen reference caught (lab.22)",
+             "Bản hiện tại là lab-10.\n",
+             "stale current-lab claim"),
+            ("stale labjoined reference caught (lab.22)",
+             "Bản hiện tại là lab10.\n",
+             "stale current-lab claim"),
+            ("stale underscore full-version caught (lab.22)",
+             "Tải bản 0.1.0_lab.10 tại đây.\n",
+             "stale lab version"),
+            ("stale goi-chua-ky unsigned caught (lab.22)",
+             "Gói lab.10 chưa ký.\n",
+             "still-unsigned claim names old"),
+            ("stale chua-duoc-ky unsigned caught (lab.22)",
+             "Gói lab.10 chưa được ký số.\n",
+             "still-unsigned claim names old"),
+            ("stale lab-package-unsigned caught (lab.22)",
+             "The lab.10 package is unsigned.\n",
+             "still-unsigned claim names old"),
+            ("stale bare lab-chua-ky unsigned caught (lab.22)",
+             "lab.10 chưa ký.\n",
+             "still-unsigned claim names old"),
+            ("stale status heading caught (lab.22)",
+             "## Trạng thái lab.10\n",
+             "stale current-lab claim"),
+            ("historical-label abuse caught (lab.22)",
+             "Lịch sử dự án dài, bản hiện tại là lab.10.\n",
+             "stale current-lab claim"),
+            ("current dang-chay/most-recent passes (lab.22)",
+             "Bản đang chạy là lab.12; the most recent release "
+             "is lab.12, up-to-date build: lab.12.\n", None),
+            ("recent lab history passes (lab.22)",
+             "Recent lab.10 changes added SIGHUP; phiên đang "
+             "chạy bị đóng khi thu hồi token ở lab.10.\n", None),
+            ("historical same-segment passes (lab.22)",
+             "Bản hiện tại lúc đó là lab.10, gói lab.10 chưa "
+             "ký lúc đó.\n", None),
+            ("status feature-history passes (lab.22)",
+             "Trạng thái lab.10: listener HTTPS tiêu thụ cặp "
+             "cert từ lab.10.\n", None),
+            ("stale status colon claim caught (lab.22)",
+             "Trạng thái: lab.10.\n",
+             "stale current-lab claim"),
+            ("status lab-preview passes (lab.22)",
+             "Trạng thái: lab/preview, bản hiện tại là "
+             "lab.12.\n", None),
+    ):
+        run_case(name,
+                 lambda r, b=body: _fixture(
+                     r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                     GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                     docs={"faq.md": b}),
+                 expect)
 
     # Lab.18 lane C: UDP-scoped overclaim checker -- 18 planted
     # shapes caught (incl. diacritic-less, markdown-split,
