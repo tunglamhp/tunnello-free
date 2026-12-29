@@ -5,9 +5,14 @@
 //! in-memory `Arc<CertifiedKey>` behind a lock, plus the validity
 //! window parsed from the leaf. A background watcher polls the
 //! operator-supplied PEM files (hash of cert+key bytes; a candidate
-//! must be stable across two polls before it is attempted, so the
-//! export hook replacing cert and key in two renames is never read
-//! as a mismatched pair) and validates the candidate *before*
+//! must be sighted unchanged on at least two polls spanning
+//! [`MIN_CANDIDATE_STABLE`] before it is attempted, so the export
+//! hook replacing cert and key in two renames is not read as a
+//! mismatched pair — lab.23: two polls alone were not enough when
+//! the poll interval was compressed far below the production 30 s,
+//! because a scheduling stall between the two renames could make
+//! the intermediate cert-new/key-old pair look "stable" and count
+//! a spurious rejection) and validates the candidate *before*
 //! swapping:
 //!
 //! - PEM parses, chain is non-empty, every certificate parses as X.509;
@@ -73,7 +78,7 @@
 //! `tunnello_cert_generation` gauge + `tunnello_cert_reloads_total`
 //! counter in metrics, and one ack log line per signal. The signal
 //! is the operator asserting the export hook finished both renames,
-//! so an immediate attempt skips the two-poll stability wait; every
+//! so an immediate attempt skips the stability wait; every
 //! other validation is identical and fail-closed. An explicit signal
 //! always gets a terminal outcome per slot (unchanged / reloaded /
 //! rejected) and a rejected candidate is counted per signal, while
@@ -104,6 +109,7 @@
 
 use crate::capped_file::{read_capped, CappedReadError};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tunnello_obs::{CertSlotLabel, CertWindow};
@@ -117,6 +123,59 @@ pub const CERT_FAIL_DAYS: i64 = 14;
 pub const CERT_CRITICAL_DAYS: i64 = 3;
 
 const DAY_SECONDS: i64 = 86_400;
+
+/// Minimum wall-clock span a poll-path candidate (a changed pair, or
+/// a read error such as a file briefly missing mid-rotation) must be
+/// sighted unchanged — on at least two polls — before the watcher
+/// attempts it and counts the outcome. Two polls alone only prove
+/// stability for one poll interval: at the production 30 s interval
+/// that already exceeds this floor (so production reload latency is
+/// unchanged), but a fast poll interval must not shrink the proof
+/// below the time an export hook can plausibly stall between its
+/// two renames. The SIGHUP path is exempt: the signal asserts the
+/// hook finished.
+const MIN_CANDIDATE_STABLE: Duration = Duration::from_secs(2);
+
+/// A changed candidate awaiting its stability proof (see
+/// [`MIN_CANDIDATE_STABLE`]). `key` is the pair hash, or a hash of
+/// the read-error category when the files cannot be read at all.
+struct PendingCandidate {
+    key: [u8; 32],
+    first_seen: Instant,
+    sightings: u32,
+}
+
+impl PendingCandidate {
+    /// Record one poll sighting of `key`; true once the same key has
+    /// been sighted at least twice spanning [`MIN_CANDIDATE_STABLE`].
+    /// A different key restarts the proof from this sighting.
+    fn observe(pending: &mut Option<Self>, key: [u8; 32], now: Instant) -> bool {
+        match pending {
+            Some(candidate) if candidate.key == key => {
+                candidate.sightings += 1;
+                candidate.sightings >= 2
+                    && now.saturating_duration_since(candidate.first_seen) >= MIN_CANDIDATE_STABLE
+            }
+            _ => {
+                *pending = Some(Self {
+                    key,
+                    first_seen: now,
+                    sightings: 1,
+                });
+                false
+            }
+        }
+    }
+}
+
+/// Candidate key for a read error, domain-separated from pair hashes
+/// so a missing-file sighting can never alias a real pair.
+fn read_error_key(error: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tunnello-cert-read-error\0");
+    hasher.update(error.as_bytes());
+    hasher.finalize().into()
+}
 
 /// Which warning tier a serving certificate is in at `now_unix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -230,9 +289,9 @@ struct SlotState {
     /// files are not re-logged/re-counted every poll. A not-yet-valid
     /// candidate is retried silently (it may become valid untouched).
     last_rejected: Option<([u8; 32], String, bool)>,
-    /// Candidate hash seen on the previous poll, awaiting a second
-    /// identical sighting before the reload attempt (stable pair).
-    pending: Option<[u8; 32]>,
+    /// Changed candidate awaiting its stability proof (two sightings
+    /// spanning `MIN_CANDIDATE_STABLE`) before the reload attempt.
+    pending: Option<PendingCandidate>,
     generation: u64,
     reloads_ok: u64,
     reloads_failed: u64,
@@ -493,7 +552,7 @@ impl CertSlot {
     }
 
     /// Explicit reload now (SIGHUP): terminal outcome for the ack,
-    /// no two-poll stability wait — the signal means the export hook
+    /// no stability wait — the signal means the export hook
     /// finished. Validation and fail-closed behaviour are identical
     /// to the poll path.
     pub(crate) fn reload_now(&self, now_unix: i64) -> CertReloadSlotReport {
@@ -550,9 +609,10 @@ impl CertSlot {
 
     fn try_reload_once(&self, now_unix: i64, immediate: bool) -> Attempt {
         // Cheap change check first: hash the raw files. A read error
-        // (files briefly missing mid-rotation) is a rejected
-        // candidate, counted/logged once per distinct error on the
-        // poll path and once per explicit signal.
+        // (files missing mid-rotation) is a candidate like any other:
+        // counted/logged once per distinct error on the poll path
+        // (after the stability proof below) and once per explicit
+        // signal.
         // Capped reads here too: this hash check runs every poll, so
         // an oversized file must be rejected from the bounded read
         // alone, never hashed whole. Kind/limit only, never the
@@ -564,13 +624,18 @@ impl CertSlot {
                 Ok(key) => Ok(hash_pair(&cert, &key)),
             },
         };
-        let candidate_hash = match raw {
-            Ok(hash) => hash,
-            Err(error) => return self.reject([0u8; 32], error, false, immediate, now_unix),
+        // A read error is a candidate too, keyed by its category: it
+        // goes through the same stability proof on the poll path, so
+        // a file briefly missing mid-rotation is not counted as a
+        // rejection, while a persistently missing file still is
+        // (once). The immediate path counts it at once, as before.
+        let candidate_key = match &raw {
+            Ok(hash) => *hash,
+            Err(error) => read_error_key(error),
         };
         {
             let mut state = self.state.write().unwrap();
-            if candidate_hash == state.source_hash {
+            if raw.as_ref().is_ok_and(|hash| *hash == state.source_hash) {
                 // Files are back to exactly what is serving (e.g. a
                 // bad rotation was rolled back): clear the error.
                 state.last_rejected = None;
@@ -583,18 +648,21 @@ impl CertSlot {
             }
             if !immediate {
                 if let Some((hash, _, retryable)) = &state.last_rejected {
-                    if *hash == candidate_hash && !retryable {
+                    if *hash == candidate_key && !retryable {
                         state.pending = None;
                         return Attempt::Duplicate;
                     }
                 }
-                if state.pending != Some(candidate_hash) {
-                    state.pending = Some(candidate_hash);
+                if !PendingCandidate::observe(&mut state.pending, candidate_key, Instant::now()) {
                     return Attempt::Pending;
                 }
             }
             state.pending = None;
         }
+        let candidate_hash = match raw {
+            Ok(hash) => hash,
+            Err(error) => return self.reject(candidate_key, error, false, immediate, now_unix),
+        };
         let loaded = match load_pair(&self.label, &self.tls) {
             Ok(loaded) => loaded,
             Err(e) => {
@@ -1225,5 +1293,62 @@ mod tests {
         assert!(!err.contains("privkey"), "path leaked: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lab.23: the poll-path stability proof is two sightings
+    /// spanning `MIN_CANDIDATE_STABLE`, not merely two polls — with a
+    /// compressed poll interval a stall between the export hook's
+    /// two renames must not make the intermediate pair attemptable.
+    #[test]
+    fn pending_candidate_requires_two_sightings_spanning_min_stable() {
+        let t0 = Instant::now();
+        let key = [7u8; 32];
+        let mut pending = None;
+        assert!(!PendingCandidate::observe(&mut pending, key, t0));
+        // Second sighting one fast poll later: not yet stable.
+        assert!(!PendingCandidate::observe(
+            &mut pending,
+            key,
+            t0 + Duration::from_millis(50)
+        ));
+        assert!(!PendingCandidate::observe(
+            &mut pending,
+            key,
+            t0 + MIN_CANDIDATE_STABLE - Duration::from_millis(1)
+        ));
+        assert!(PendingCandidate::observe(
+            &mut pending,
+            key,
+            t0 + MIN_CANDIDATE_STABLE
+        ));
+        // A different candidate restarts the proof, however late.
+        let other = [9u8; 32];
+        assert!(!PendingCandidate::observe(
+            &mut pending,
+            other,
+            t0 + Duration::from_secs(3600)
+        ));
+        assert!(!PendingCandidate::observe(
+            &mut pending,
+            other,
+            t0 + Duration::from_secs(3600) + Duration::from_millis(50)
+        ));
+        assert!(PendingCandidate::observe(
+            &mut pending,
+            other,
+            t0 + Duration::from_secs(3600) + MIN_CANDIDATE_STABLE
+        ));
+    }
+
+    #[test]
+    fn read_error_keys_are_stable_and_distinct() {
+        assert_eq!(
+            read_error_key("cannot read cert file"),
+            read_error_key("cannot read cert file")
+        );
+        assert_ne!(
+            read_error_key("cannot read cert file"),
+            read_error_key("cannot read key file")
+        );
     }
 }
