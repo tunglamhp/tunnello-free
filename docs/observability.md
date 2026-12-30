@@ -28,7 +28,7 @@ crate `tunnello-obs` và cách broker/dashboard đã gắn nó: `/metrics`,
 Định dạng text exposition của Prometheus (0.0.4), render bằng
 `Metrics::render_prometheus()`. Mọi giá trị label lấy từ enum đóng
 trong code — không có API nhận label tự do — nên số series bị chặn cứng
-ở `MAX_SERIES = 373` bất kể số tenant/phiên. Label duy nhất không phải
+ở `MAX_SERIES = 378` bất kể số tenant/phiên. Label duy nhất không phải
 enum là `version` trên `tunnello_build_info`, lấy từ hằng số biên dịch
 và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. Label
 `slot` của gauge generation theo slot (lab.17 lane B) cũng là enum đóng:
@@ -36,7 +36,7 @@ và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. L
 `https-custom-<chỉ số>` theo thứ tự cấu hình của operator (không bao
 giờ là tên miền khách), chỉ số bị chặn cứng 256 ngay trong module
 metrics — setter từ chối chỉ số từ 256 trở lên và không tạo series —
-nên trần 373 = 114 series cố định (gồm nhãn protocol `udp` lab.18, 4 series pool bắt tay lab.24 và 5 series cổng store lab.25) + tối đa 259 series slot (3 cố định + 256
+nên trần 378 = 119 series cố định (gồm nhãn protocol `udp` lab.18, 4 series pool bắt tay lab.24, 5 series cổng store lab.25 và 5 series pool relay công khai lab.27) + tối đa 259 series slot (3 cố định + 256
 tên miền riêng, khớp trần cấu hình cert tên miền riêng của broker); chỉ
 slot đã cấu hình mới render.
 
@@ -67,6 +67,11 @@ slot đã cấu hình mới render.
 | `tunnello_auth_reload_deferred_total` | counter | — | Reload token khi auth hụt bị hoãn vì store đang contended (upgrade từ chối 401 đồng nhất ngay, reload nền dưới cổng bắt kịp cho retry/poll kế), từ lúc khởi động |
 | `tunnello_quota_stale_total` | counter | — | Lượt đọc quota metrics/doctor phục vụ cache cũ vì store contended (scrape không xếp hàng sau store treo; doctor nêu stale), từ lúc khởi động |
 | `tunnello_store_task_failures_total` | counter | — | Task store blocking (admission/cleanup/auth-reload/quota/audit) bị panic, từ lúc khởi động; caller fail-closed hoặc ghi log + đếm, không mất việc lặng lẽ |
+| `tunnello_public_pool_capacity` | gauge | — | Permit pool relay công khai HTTP/HTTPS/TCP (`--public-max-connections`, mặc định 4096, trần cứng 16384) |
+| `tunnello_public_pool_in_use` | gauge | — | Permit pool công khai đang giữ (accept → relay kết thúc); bằng capacity = bão hoà, khách mới bị từ chối |
+| `tunnello_public_pool_rejected_total` | counter | — | Khách công khai bị từ chối vì pool đầy (HTTP 503, HTTPS/TCP đóng ngay), từ lúc khởi động; chỉ đếm tổng, không ghi IP nguồn |
+| `tunnello_public_per_ip_rejected_total` | counter | — | Khách bị từ chối vì IP nguồn đã giữ đủ trần đồng thời theo IP (`--public-max-per-ip`, mặc định 256; HTTP 429, HTTPS/TCP đóng ngay), từ lúc khởi động; chỉ đếm tổng, không ghi IP nguồn |
+| `tunnello_public_idle_timeouts_total` | counter | — | Relay công khai bị đóng bởi deadline idle (`--public-idle-timeout-secs`, mặc định 900 giây không byte hai chiều; ghi/credit chờ quá deadline cũng đóng), từ lúc khởi động |
 
 Dashboard dùng `Metrics::snapshot()` (JSON tổng hợp, cùng hợp đồng
 không-danh-tính) thay vì parse exposition.
@@ -76,6 +81,7 @@ không-danh-tính) thay vì parse exposition.
 `crates/tunnello-obs/alerts/prometheus-rules.yml`: not-ready, metrics
 vắng mặt, pool bắt tay bão hoà / admission timeout (store chậm),
 cổng store bão hoà / bounded-wait defer-stale-failure (lab.25),
+pool relay công khai bão hoà / từ chối theo IP-pool-idle (lab.27),
 cert hết hạn <45 ngày (warn) / <14 ngày (critical) /
 <3 ngày (last-chance) / nạp nóng bị từ chối / không báo cáo, quota cạn / sắp cạn, tỉ lệ lỗi stream >5%, auth failure
 >1/giây, p95 thời lượng >1 giây. Annotation không chứa danh tính
