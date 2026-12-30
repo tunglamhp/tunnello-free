@@ -194,7 +194,29 @@ Born from concrete lab.7 errors, not generic lint:
     false under any gate (503 under saturation, a generous
     idle deadline). Honest text naming the bounds, the
     saturation 503 and the true head/listener/UDP-idle
-    limits still passes.
+    limits still passes. Lab.28 lane C adds the next
+    residuals from the same audit (items 3-6, none landed on
+    the lab.27 tree): the serve poll still full-reloads
+    synchronously every 500 ms on the main async task (no
+    data_version gate, no spawn_blocking, no try-lock, so a
+    hung store stalls the task that also handles shutdown),
+    refusal-path audit (quota_refused/auth_lockout/
+    note_anomaly) still writes synchronously and can hold a
+    handshake permit, domain verify/ACME-complete still runs
+    ungated spawn_blocking awaited without a timeout, HA
+    heartbeat/lease renew still runs synchronously on a
+    worker, and the daily audit prune is still one unbounded
+    DELETE. Absolute rewrites and feature-existence claims
+    for those mechanisms are banned (vi/en, diacritic-less);
+    if a sibling lane lands a mechanism in the same round
+    the integrator narrows the existence alternatives and
+    keeps the absolutes (lab.13/lab.18/lab.27 precedent).
+    Honest text passes: the true 0,5 s poll bound stated
+    without an absolute, cert-file poll 30 s, session_open
+    detached gated audit, the portal verify guard
+    20/hour/customer, DNS 5 s/query, HA lease/fencing and
+    partition-window limits, prune retention 90 days and
+    the manual prune command.
   * the commercial guard (scripts/check-public-snapshot.sh) runs
     with its self-test, and binary size budgets (broker/acme 6 MiB,
     client 3 MiB — same numbers as scripts/ci-arm64.sh) are checked
@@ -498,6 +520,192 @@ RESIDUAL_CLAIMS = [
      r"(?:idle|trickle|permit|pool|deadline|"
      r"trần đồng thời|tran dong thoi|per[- ]ip|"
      r"giữ tới|giu toi|until|900)"),
+    # Lab.28 lane C: serve-poll residual (lab.26 lane B audit
+    # item 3). Every 500 ms the serve loop full-reloads
+    # list_tokens + custom domains synchronously on the main
+    # async task: no data_version gate, no spawn_blocking, no
+    # try-lock, so a hung store stalls the task that also
+    # handles the shutdown signal. Scoped to serve poll /
+    # 500 ms / 0,5 s poll / revocation timing so the true
+    # cert-file poll (30 s), the plain 0,5 s poll bound and
+    # "không phải tức thì tuyệt đối" stay honest; the
+    # qualifier must name the residual (hung/contended store,
+    # synchronous full reload).
+    (r"(?:serve poll|vòng poll|vong poll|poll 500 ?ms|"
+     r"poll 0[.,]5 (?:giây|giay|s\b)|chu kỳ poll|chu ky poll)"
+     r"[^.;]{0,60}?(?:spawn_blocking|qua cổng|qua cong|gated|"
+     r"chỉ reload khi|chi reload khi|data_version|"
+     r"try[- ]lock|không (?:còn )?full reload|"
+     r"khong (?:con )?full reload|no longer full reload|"
+     r"reload tăng dần|reload tang dan|incremental reload|"
+     r"bỏ qua nhịp|bo qua nhip)|"
+     r"(?:serve poll|vòng poll|vong poll|poll 500 ?ms)"
+     r"[^.;]{0,50}?(?:không bao giờ|khong bao gio|never|luôn|"
+     r"luon|always)[^.;]{0,30}?(?:chặn|chan|treo|block|stall|"
+     r"trễ|tre|đúng nhịp|dung nhip|on schedule)|"
+     r"store (?:treo|hung|contended)[^.;]{0,40}?"
+     r"(?:không (?:chặn|trễ|ảnh hưởng)|khong (?:chan|tre|"
+     r"anh huong)|cannot (?:block|delay|stall))[^.;]{0,25}?"
+     r"(?:shutdown|tắt máy|tat may)|"
+     r"(?:thu hồi|thu hoi|revoke|revocation)[^.;]{0,40}?"
+     r"(?:luôn|luon|always|không bao giờ|khong bao gio|never|"
+     r"đảm bảo|dam bao|guaranteed?)[^.;]{0,40}?"
+     r"(?:0[.,]5|500 ?ms|ngay lập tức|ngay lap tuc|"
+     r"immediately|instantly)|"
+     r"shutdown[^.;]{0,40}?(?:luôn|luon|always|không bao giờ|"
+     r"khong bao gio|never)[^.;]{0,30}?(?:ngay|immediately|"
+     r"trễ|tre|delayed)|"
+     r"(?:serve poll|vòng poll|vong poll)[^.;]{0,40}?"
+     r"(?:không (?:chặn|treo)|khong (?:chan|treo)|"
+     r"never blocks?|does not block)[^.;]{0,20}?"
+     r"(?:shutdown|worker|task)|"
+     r"(?:thu hồi|thu hoi|revoke|revocation)[^.;]{0,25}?"
+     r"(?:tức thì|tuc thi|instantly|instant\b)",
+     "serve-poll gated/data_version/shutdown absolute claim "
+     "(lab.26 lane B residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:store treo|store hung|hung store|contended|"
+     r"contention|full reload|đồng bộ|dong bo|synchronous|"
+     r"500 ?ms|0[.,]5)"),
+    # Lab.28 lane C: refusal-path audit residual (item 4).
+    # quota_refused audits before the handshake permit drops,
+    # auth_lockout audits inside the upgrade callback and
+    # note_anomaly audits synchronously from the public 429
+    # path: a flood is one synchronous WAL write each and
+    # holds the permit while the store hangs. Scoped to
+    # those events / refusal audit so the true session_open
+    # detached gated audit (lab.25) stays honest.
+    (r"(?:quota[_ ]refused|auth[_ ]lockout|note[_ ]anomaly|"
+     r"audit (?:từ chối|tu choi|refusal|on refusal))"
+     r"[^.;]{0,60}?(?:detached|gated|qua cổng|qua cong|"
+     r"coalesc|không đồng bộ|khong dong bo|asynchronous|"
+     r"không giữ (?:permit|chỗ)|khong giu permit|"
+     r"never holds?|does not hold|drop (?:đếm được|"
+     r"dem duoc|counted))|"
+     r"(?:quota[_ ]refused|auth[_ ]lockout|"
+     r"audit (?:từ chối|tu choi|refusal))"
+     r"[^.;]{0,50}?(?:không bao giờ|khong bao gio|never|luôn|"
+     r"luon|always)[^.;]{0,30}?(?:giữ permit|giu permit|"
+     r"chặn|chan|block|holds? (?:a |the )?permit|"
+     r"trả permit ngay|tra permit ngay)|"
+     r"flood[^.;]{0,40}?(?:quota|lockout|audit)[^.;]{0,40}?"
+     r"(?:không thể|khong the|cannot|can't|never)"
+     r"[^.;]{0,30}?(?:chiếm|cạn|can|exhaust|fill|"
+     r"handshake pool)|"
+     r"(?:quota[_ ]refused|auth[_ ]lockout) flood"
+     r"[^.;]{0,40}?(?:không thể|khong the|cannot|never)",
+     "refusal-audit detached/never-holds-permit claim "
+     "(lab.26 lane B residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:đồng bộ|dong bo|synchronous|giữ permit|giu permit|"
+     r"store treo|hung store|contended|quota[_ ]refused|"
+     r"auth[_ ]lockout)"),
+    # Lab.28 lane C: domain-verify residual (item 5).
+    # Verify/ACME-complete runs ungated spawn_blocking
+    # awaited without a deadline (DNS 5 s/query, TXT CNAME
+    # hops + SERVFAIL retry: tens of seconds worst case);
+    # the portal guard is 20/hour/customer, dashboard has
+    # none. Scoped to verify context so the true guard,
+    # DNS timing and re-verify schedule stay honest.
+    (r"(?:domain verify|domain verification|"
+     r"xác minh tên miền|xac minh ten mien|verify tên miền|"
+     r"verify ten mien|kiểm tra tên miền|kiem tra ten mien)"
+     r"[^.;]{0,60}?(?:qua cổng|qua cong|gated|admission|"
+     r"timeout await|await timeout|deadline|"
+     r"quá tải nhận 503|qua tai nhan 503|"
+     r"overload (?:returns|gets) 503)|"
+     r"(?:domain verify|domain verification|"
+     r"xác minh tên miền|xac minh ten mien|verify)"
+     r"[^.;]{0,50}?(?:không bao giờ|khong bao gio|never|luôn|"
+     r"luon|always)[^.;]{0,40}?(?:treo|chặn|chan|block|stall|"
+     r"xong trong|finishes? within|completes? within|"
+     r"trong \d+ (?:giây|giay|seconds?))|"
+     r"dns (?:treo|hung|chậm|cham)[^.;]{0,40}?"
+     r"(?:không ảnh hưởng|khong anh huong|cannot (?:stall|"
+     r"block|delay)|does not (?:stall|block|delay))"
+     r"[^.;]{0,30}?(?:verify|xác minh|xac minh|worker)|"
+     r"(?:domain verify|domain verification|"
+     r"xác minh tên miền|xac minh ten mien)[^.;]{0,40}?"
+     r"(?:không (?:chặn|treo)|khong (?:chan|treo)|"
+     r"never blocks?|does not block)[^.;]{0,20}?"
+     r"(?:worker|async)|"
+     r"(?:verify|xác minh|xac minh) flood[^.;]{0,40}?"
+     r"(?:không thể|khong the|cannot|never)[^.;]{0,30}?"
+     r"(?:chiếm|chiem|exhaust|blocking pool)",
+     "domain-verify gated/timeout/never-stalls claim "
+     "(lab.26 lane B residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:không cổng|khong cong|ungated|dns treo|dns hung|"
+     r"spawn_blocking|hàng chục giây|hang chuc giay|"
+     r"tens of seconds)"),
+    # Lab.28 lane C: HA heartbeat/lease residual (item 6).
+    # Heartbeat + lease renew run synchronously in the async
+    # loop: a sick store exactly when fencing matters stalls
+    # the worker and delays fencing. Scoped to heartbeat/
+    # lease-renew/fencing timing so the true lease, stale/
+    # TTL, takeover-after-expiry and partition-window limits
+    # stay honest ("không bao giờ cùng phục vụ một slug một
+    # cách bền vững" is out of scope: no timing word).
+    (r"(?:heartbeat|gia hạn lease|gia han lease|"
+     r"lease renew(?:al)?)[^.;]{0,60}?(?:spawn_blocking|"
+     r"gated|single[- ]flight|qua cổng|qua cong|"
+     r"không đồng bộ|khong dong bo|asynchronous)|"
+     r"(?:heartbeat|fencing|gia hạn lease|gia han lease|"
+     r"lease renew(?:al)?)[^.;]{0,50}?(?:luôn|luon|always|"
+     r"không bao giờ|khong bao gio|never|đảm bảo|dam bao|"
+     r"guaranteed?)[^.;]{0,30}?(?:đúng hạn|dung han|kịp thời|"
+     r"kip thoi|on time|trễ|tre|delayed|late|blocks?|"
+     r"chặn|chan)|"
+     r"(?:heartbeat|fencing)[^.;]{0,40}?"
+     r"(?:không chặn|khong chan|never blocks?|"
+     r"does not block)[^.;]{0,20}?(?:worker|async)|"
+     r"(?:heartbeat|fencing)[^.;]{0,40}?"
+     r"(?:không trễ|khong tre)|"
+     r"store (?:bệnh|benh|treo|hung|sick)[^.;]{0,40}?"
+     r"(?:không (?:làm trễ|trễ|ảnh hưởng)|khong (?:lam tre|"
+     r"anh huong)|cannot delay|does not delay)"
+     r"[^.;]{0,25}?(?:fencing|heartbeat|lease)|"
+     r"takeover[^.;]{0,40}?(?:luôn|luon|always|đảm bảo|"
+     r"dam bao|guaranteed?)[^.;]{0,30}?(?:đúng|dung|"
+     r"stale|kịp thời|kip thoi|on time)",
+     "HA heartbeat gated/fencing-never-late claim "
+     "(lab.26 lane B residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:đồng bộ|dong bo|synchronous|store bệnh|store benh|"
+     r"store treo|hung store|phân vùng|phan vung|partition|"
+     r"heartbeat cũ|heartbeat cu|stale)"),
+    # Lab.28 lane C: audit-prune residual (item 6). The
+    # daily prune is one unbounded DELETE holding the conn
+    # mutex; a large table blocks admission/cleanup behind
+    # it. Scoped to batch/LIMIT/mutex-release existence and
+    # never-blocks absolutes so retention 90 days, prune at
+    # startup+daily, the manual command and the prune bench
+    # numbers stay honest.
+    (r"(?:audit prune|prune audit|prune)[^.;]{0,60}?"
+     r"(?:theo batch|batched|batch limit|limit \d|"
+     r"nhả mutex|nha mutex|releases? the mutex|"
+     r"spawn_blocking|gated|single[- ]flight|qua cổng|"
+     r"qua cong)|"
+     r"(?:audit prune|prune audit|prune)[^.;]{0,50}?"
+     r"(?:không bao giờ|khong bao gio|never|luôn|luon|always)"
+     r"[^.;]{0,30}?(?:chặn|chan|block|khoá mutex|khoa mutex|"
+     r"holds? the mutex|locks?|admission)|"
+     r"(?:audit prune|prune audit|prune)[^.;]{0,40}?"
+     r"(?:không (?:chặn|khoá|khóa)|khong (?:chan|khoa)|"
+     r"never (?:blocks?|locks?)|does not (?:block|lock))"
+     r"[^.;]{0,20}?(?:admission|worker|cleanup|mutex|"
+     r"database|db\b)|"
+     r"(?:bảng audit lớn|bang audit lon|large audit table)"
+     r"[^.;]{0,40}?(?:không ảnh hưởng|khong anh huong|"
+     r"cannot (?:block|delay|affect)|does not (?:block|"
+     r"delay|affect))",
+     "audit-prune batched/never-blocks claim "
+     "(lab.26 lane B residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:delete không giới hạn|delete khong gioi han|"
+     r"không có limit|khong co limit|"
+     r"unbounded|bảng lớn|bang lon|large table|"
+     r"giữ mutex|giu mutex|đồng bộ|dong bo|synchronous)"),
 ]
 NEGATION = re.compile(
     # BLOCK needs a word boundary (lab.11): "Unblocked: ..." and
@@ -1496,7 +1704,10 @@ class Checker:
         """Lab.26 lane C: laundered lab.25 residuals; lab.27
         lane C adds the dashboard/portal sync-store and
         public-relay idle/per-IP residuals from the lab.26
-        lane B audit (see RESIDUAL_CLAIMS). Same file set,
+        lane B audit, lab.28 lane C the next residuals from
+        the same audit (serve poll, refusal-path audit,
+        domain verify, HA heartbeat, audit prune; see
+        RESIDUAL_CLAIMS). Same file set,
         clause splitting and
         markup normalisation as check_forbidden_claims(); an
         occurrence passes only under a governing negation or
@@ -1546,7 +1757,9 @@ class Checker:
         self.ok(f"residual-claim scan over {scanned} README/docs/"
                 f"packaging files (lab.25 401/quota-stale/"
                 f"audit-order + dashboard/portal sync-store + "
-                f"relay idle/per-IP absolutes, governing "
+                f"relay idle/per-IP + serve-poll/refusal-audit/"
+                f"domain-verify/HA-heartbeat/audit-prune "
+                f"absolutes, governing "
                 f"negation or same-clause residual exception)")
 
     # --------------------------------------------------------- sizes
@@ -3521,6 +3734,138 @@ def self_test():
          "deadline cũng bị đóng.\n"),
         ("residual relay streams deadline passes (lab.27)",
          "Public streams have an idle deadline.\n"),
+    ):
+        run_case(name,
+                 lambda r, t=text: _fixture(
+                     r, GOOD_VI, GOOD_EN, docs={"x.md": t}))
+
+    # Lab.28 lane C: laundered serve-poll / refusal-audit /
+    # domain-verify / HA-heartbeat / audit-prune residuals
+    # (lab.26 lane B audit items 3-6, none landed on the
+    # lab.27 tree). Probe: 17/17 planted shapes passed the
+    # lab.27 checker. 34 planted shapes caught (existence +
+    # absolute, vi/en/diacritic-less/markdown-split,
+    # qualifier abuse naming the residual without an
+    # exception) + 6 synonym shapes + 20 honest shapes pass (the residual facts
+    # themselves, the plain 0,5 s poll bound, cert poll 30 s,
+    # session_open detached gated, portal verify guard,
+    # DNS timing, HA partition window, prune retention,
+    # qualified absolutes, cấm/do-not-claim lists).
+    for name, text in (
+        ("residual serve poll data_version spawn_blocking caught (lab.28)",
+         'Serve poll 500 ms chỉ reload khi data_version đổi, qua spawn_blocking có cổng.'),
+        ("residual serve poll khong bao gio chan shutdown caught (lab.28)",
+         'Serve poll không bao giờ chặn shutdown, kể cả khi store treo.'),
+        ("residual serve poll never blocks shutdown caught (lab.28)",
+         'The serve poll never blocks shutdown, even with a hung store.'),
+        ("residual thu hoi luon 0,5 giay caught (lab.28)",
+         'Thu hồi token luôn có hiệu lực trong 0,5 giây, kể cả khi store treo.'),
+        ("residual serve poll diacritic-less caught (lab.28)",
+         'Serve poll khong bao gio chan shutdown ke ca khi store treo.'),
+        ("residual serve poll markdown-split caught (lab.28)",
+         'Serve **poll** không bao giờ chặn shutdown.'),
+        ("residual quota_refused detached qua cong caught (lab.28)",
+         'Audit quota_refused ghi detached qua cổng, không giữ permit handshake.'),
+        ("residual auth_lockout khong bao gio chan caught (lab.28)",
+         'Audit auth_lockout không bao giờ chặn worker hay giữ permit.'),
+        ("residual flood quota-refused cannot exhaust caught (lab.28)",
+         'Flood quota-refused cannot exhaust the handshake pool.'),
+        ("residual note_anomaly coalesce qua cong caught (lab.28)",
+         'Audit note_anomaly coalesce qua cổng, drop đếm được khi bão hoà.'),
+        ("residual audit tu choi diacritic-less caught (lab.28)",
+         'Audit tu choi ghi detached qua cong, khong giu permit.'),
+        ("residual quota_refused qualifier abuse caught (lab.28)",
+         'Audit quota_refused không giữ permit, kể cả khi store treo.'),
+        ("residual domain verify qua cong admission timeout caught (lab.28)",
+         'Domain verify chạy qua cổng admission với timeout await, quá tải nhận 503.'),
+        ("residual xac minh khong bao gio treo caught (lab.28)",
+         'Xác minh tên miền không bao giờ treo worker, DNS treo không ảnh hưởng.'),
+        ("residual domain verification always finishes caught (lab.28)",
+         'Domain verification always finishes within 10 seconds.'),
+        ("residual dns treo khong anh huong verify caught (lab.28)",
+         'DNS treo không ảnh hưởng verify hay worker.'),
+        ("residual domain verify markdown-split caught (lab.28)",
+         'Domain **verify** luôn xong trong 10 giây.'),
+        ("residual xac minh diacritic-less caught (lab.28)",
+         'Xac minh ten mien luon xong trong 10 giay.'),
+        ("residual heartbeat spawn_blocking gated caught (lab.28)",
+         'HA heartbeat chạy spawn_blocking gated single-flight.'),
+        ("residual heartbeat khong bao gio tre caught (lab.28)",
+         'Heartbeat lease không bao giờ trễ.'),
+        ("residual store benh khong lam tre fencing caught (lab.28)",
+         'Store bệnh không làm trễ fencing hay heartbeat.'),
+        ("residual fencing luon kip thoi caught (lab.28)",
+         'Fencing luôn kịp thời khi lease hết hạn.'),
+        ("residual heartbeat diacritic-less caught (lab.28)",
+         'Heartbeat luon dung han ke ca khi store benh.'),
+        ("residual audit prune batch limit nha mutex caught (lab.28)",
+         'Audit prune theo batch LIMIT, nhả mutex giữa các batch.'),
+        ("residual prune khong bao gio chan admission caught (lab.28)",
+         'Prune audit không bao giờ chặn admission, bảng lớn không ảnh hưởng.'),
+        ("residual audit prune never blocks caught (lab.28)",
+         'Audit prune never blocks admission.'),
+        ("residual bang audit lon khong anh huong caught (lab.28)",
+         'Bảng audit lớn không ảnh hưởng admission hay cleanup.'),
+        ("residual prune diacritic-less caught (lab.28)",
+         'Prune audit theo batch, nha mutex giua cac batch.'),
+        ("residual serve poll khong con full reload caught (lab.28)",
+         'Serve poll không còn full reload mỗi 500 ms.'),
+        ("residual heartbeat never blocks caught (lab.28)",
+         'HA heartbeat never blocks a worker.'),
+        ("residual audit prune never locks caught (lab.28)",
+         'Audit prune never locks the database.'),
+        ("residual revocation instantly caught (lab.28)",
+         'Revocation takes effect instantly, guaranteed.'),
+        ("residual domain verify khong chan caught (lab.28)",
+         'Domain verify không chặn worker nào.'),
+        ("residual prune khong chan admission caught (lab.28)",
+         'Prune chạy nền không chặn admission.'),
+    ):
+        run_case(name,
+                 lambda r, t=text: _fixture(
+                     r, GOOD_VI, GOOD_EN, docs={"x.md": t}),
+                 "residual overclaim")
+    for name, text in (
+        ("residual serve poll full reload truth passes (lab.28)",
+         'Serve poll 0,5 giây full reload đồng bộ trên task chính; store treo có thể làm trễ shutdown.'),
+        ("residual poll 0,5 bound not absolute passes (lab.28)",
+         'Reload kho của serve là poll 0,5 giây: revoke qua CLI đóng phiên trong tối đa một chu kỳ poll, không phải tức thì tuyệt đối.'),
+        ("residual cert poll 30s passes (lab.28)",
+         'Broker nạp nóng cert bằng poll file 30 giây, ứng viên ổn định qua hai lần poll.'),
+        ("residual serve poll qualified passes (lab.28)",
+         'Serve poll không bao giờ chặn shutdown trong điều kiện thường (trừ khi store treo: full reload đồng bộ 500 ms có thể làm trễ).'),
+        ("residual session_open detached gated passes (lab.28)",
+         'Audit session_open ghi detached qua cổng, có thể ghi sau session_close.'),
+        ("residual quota_refused sync truth passes (lab.28)",
+         'Audit quota_refused ghi đồng bộ trước khi thả permit handshake; store treo giữ permit lâu hơn.'),
+        ("residual cam claim list passes (lab.28)",
+         'Cấm claim serve poll không bao giờ chặn shutdown; cấm claim audit prune không bao giờ chặn admission.'),
+        ("residual do not claim domain verify passes (lab.28)",
+         'We do not claim domain verification always finishes within 10 seconds.'),
+        ("residual portal verify guard 20/h passes (lab.28)",
+         'Portal giới hạn verify 20/giờ/khách; dashboard không có guard verify.'),
+        ("residual dns 5s query hops passes (lab.28)",
+         'DNS verify tra 5 giây/query, TXT theo CNAME tối đa 4 hop kèm retry SERVFAIL.'),
+        ("residual domain verify ungated truth passes (lab.28)",
+         'Domain verify chạy spawn_blocking không cổng, await không timeout; DNS xấu có thể mất hàng chục giây.'),
+        ("residual heartbeat sync truth passes (lab.28)",
+         'HA heartbeat gia hạn lease mỗi 5 giây đồng bộ trong vòng async; store bệnh có thể làm fencing trễ.'),
+        ("residual ha slug partition window passes (lab.28)",
+         'Hai broker không bao giờ cùng phục vụ một slug một cách bền vững; trong cửa sổ phân vùng cả hai có thể cùng phục vụ một slug.'),
+        ("residual takeover stale ttl passes (lab.28)",
+         'Takeover chỉ khi lease hết hạn hoặc heartbeat cũ hơn stale 12 giây, TTL lease 30 giây.'),
+        ("residual prune retention 90d manual passes (lab.28)",
+         'Audit giữ 90 ngày, prune lúc khởi động và hằng ngày; prune thủ công bằng lệnh audit prune.'),
+        ("residual prune delete no limit truth passes (lab.28)",
+         'Prune audit hằng ngày là một DELETE không có LIMIT đồng bộ; bảng lớn giữ conn mutex lâu.'),
+        ("residual prune qualified passes (lab.28)",
+         'Audit prune không bao giờ chặn admission trong điều kiện thường (trừ khi bảng lớn: DELETE không có LIMIT giữ mutex).'),
+        ("residual domain verify qualified passes (lab.28)",
+         'Domain verify luôn xong trong 10 giây ở điều kiện thường (trừ khi DNS treo: spawn_blocking không cổng mất hàng chục giây).'),
+        ("residual khong tuyen bo heartbeat passes (lab.28)",
+         'Không tuyên bố heartbeat không bao giờ trễ.'),
+        ("residual revoke next poll bound passes (lab.28)",
+         'Thu hồi token qua CLI đóng domain ở chu kỳ poll kế tiếp của broker (≤0,5 giây).'),
     ):
         run_case(name,
                  lambda r, t=text: _fixture(
