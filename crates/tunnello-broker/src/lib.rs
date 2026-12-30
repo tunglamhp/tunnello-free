@@ -1685,8 +1685,11 @@ impl BrokerState {
     }
 
     /// Non-queueing marker read (lab.25): outer `None` = the
-    /// store connection mutex is contended by a hung store user;
-    /// inner value is the marker as in [`Self::token_store_marker`].
+    /// snapshot read is contended (lab.26: writer-mutex
+    /// contention alone no longer contends it — the WAL snapshot
+    /// reader stays readable; only snapshot-mutex contention or
+    /// SQLite BUSY defers); inner value is the
+    /// marker as in [`Self::token_store_marker`].
     fn token_store_marker_try(&self) -> Option<Option<TokenStoreMarker>> {
         if let Some(store) = &self.store {
             return store
@@ -1696,20 +1699,23 @@ impl BrokerState {
         Some(self.token_store_marker())
     }
 
-    /// Bounded reload-on-auth-miss (lab.25). This runs inside the
-    /// synchronous WS upgrade callback on an async task, where
-    /// the overall handshake deadline cannot cancel it: queueing
-    /// on the single-flight lock or the store connection mutex
-    /// behind a hung admission/cleanup held the handshake permit
-    /// and an async worker for whole busy-timeout rounds
-    /// (measured 4.8 s). Now the inline reload only runs when
-    /// both locks are immediately available (try-lock, no
-    /// queueing); on contention the miss is refused uniformly
-    /// (401, fail-closed), counted as deferred, and one gated
+    /// Bounded reload-on-auth-miss (lab.25, snapshot reader
+    /// lab.26). This runs inside the synchronous WS upgrade
+    /// callback on an async task, where the overall handshake
+    /// deadline cannot cancel it: queueing on the single-flight
+    /// lock or the store writer mutex behind a hung
+    /// admission/cleanup held the handshake permit and an async
+    /// worker for whole busy-timeout rounds (measured 4.8 s).
+    /// The inline reload only runs when both locks are
+    /// immediately available (try-lock, no queueing); since
+    /// lab.26 the store side is a read-only WAL snapshot, so a
+    /// just-created token authenticates on the first attempt
+    /// even while the writer is hung. Only when the snapshot
+    /// itself cannot be read (SQLite BUSY, or no
+    /// snapshot connection) is the miss refused uniformly (401,
+    /// fail-closed), counted as deferred, and one gated
     /// background reload picks the change up for the next retry
-    /// or the serve poll. A just-created token arriving exactly
-    /// while the store is contended therefore gets one 401 —
-    /// the named trade for never holding a permit/worker hostage.
+    /// or the serve poll.
     fn reload_tokens_on_auth_miss(self: &Arc<Self>) {
         if self.store.is_none() && self.token_store_file.is_none() {
             return;
@@ -2163,13 +2169,16 @@ impl BrokerState {
     }
 
     /// Quota usage for a metrics/doctor scrape (lab.25 bounded
-    /// wait): fresh cache (<1 s) as-is; older cache refreshes
-    /// inline only by try-read; on store contention the scrape
-    /// serves the stale cache (counted, doctor names it) and one
-    /// gated background refresh catches up. A scrape therefore
+    /// wait, snapshot reader lab.26): fresh cache (<1 s) as-is;
+    /// older cache refreshes inline only by try-read — through
+    /// the WAL snapshot, so committed usage (including a newly
+    /// exhausted account) shows even while the writer is hung.
+    /// Only when the snapshot cannot be read does the scrape
+    /// serve the stale cache (counted, doctor names it) with one
+    /// gated background refresh to catch up. A scrape therefore
     /// never queues behind a hung store (measured 9.6 s before).
-    /// With no cache yet and a contended store it returns an
-    /// empty stale result rather than inventing numbers.
+    /// With no cache yet and an unreadable snapshot it returns
+    /// an empty stale result rather than inventing numbers.
     fn quota_usage_cached(self: &Arc<Self>) -> (Vec<QuotaUsage>, bool) {
         const QUOTA_CACHE_TTL: Duration = Duration::from_secs(1);
         {
