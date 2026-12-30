@@ -188,8 +188,9 @@ fn usage() -> &'static str {
      --public-max-per-ip caps how many of those one source IP\n\
      may hold at once (default 256, accepted 1..=4096), on top\n\
      of the per-IP new-connection rate limit, so one source\n\
-     cannot accumulate idle relays until it holds the whole\n\
-     pool; excess HTTP visitors get 429 (per-IP) or 503 (pool)\n\
+     is bounded to its allowance instead of accumulating idle\n\
+     relays without limit; excess HTTP visitors get 429\n\
+     (per-IP) or 503 (pool)\n\
      at accept time, HTTPS/TCP excess is dropped.\n\
      --public-idle-timeout-secs closes a public relay with no\n\
      bytes in either direction for that long (default 900,\n\

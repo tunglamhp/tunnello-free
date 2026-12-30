@@ -669,6 +669,8 @@ impl Metrics {
 
     pub fn admin_gate_rejected_total(&self) -> u64 {
         self.admin_gate_rejected_total.load(Ordering::Relaxed)
+    }
+
     /// Public relay pool occupancy at scrape time (lab.27).
     /// In-use clamps to a known capacity, like the handshake pool.
     pub fn set_public_pool(&self, capacity: u64, in_use: u64) {
@@ -902,6 +904,7 @@ impl Metrics {
         out.push_str(&format!(
             "tunnello_admin_gate_rejected_total {}\n",
             self.admin_gate_rejected_total.load(Ordering::Relaxed)
+        ));
         out.push_str("# HELP tunnello_public_pool_capacity Concurrent public visitor connections admitted by the relay pool.\n");
         out.push_str("# TYPE tunnello_public_pool_capacity gauge\n");
         out.push_str(&format!(
@@ -1348,6 +1351,8 @@ mod tests {
         );
         assert!(
             text.contains("tunnello_admin_gate_rejected_total 2\n"),
+            "{text}"
+        );
         // Lab.27 public relay pool series render and clamp.
         m.set_public_pool(4096, 9999);
         m.inc_public_pool_rejected();
