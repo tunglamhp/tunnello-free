@@ -3667,18 +3667,35 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(24 * 60 * 60)) => {
-                        match store.prune_audit(retention_days, now_unix_secs()) {
-                            Ok(removed) if removed > 0 => {
-                                eprintln!(
-                                    "tunnello-broker: pruned {removed} audit entr(ies) older than {retention_days} day(s)"
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                eprintln!("tunnello-broker: WARNING cannot prune audit log: {e}");
-                            }
-                        }
+                    _ = tokio::time::sleep(Duration::from_secs(24 * 60 * 60)) => {}
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+                // Lab.28: the prune itself (batched in the store)
+                // runs on a blocking thread, single-flight because
+                // this loop awaits each run — at most one prune
+                // thread exists, and a hung store cannot occupy an
+                // async worker. Shutdown aborts this task and drops
+                // the join; a detached prune only ever deletes
+                // retention-expired rows.
+                let prune_store = store.clone();
+                let joined = tokio::task::spawn_blocking(move || {
+                    prune_store.prune_audit(retention_days, now_unix_secs())
+                })
+                .await;
+                match joined {
+                    Ok(Ok(removed)) if removed > 0 => {
+                        eprintln!(
+                            "tunnello-broker: pruned {removed} audit entr(ies) older than {retention_days} day(s)"
+                        );
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        eprintln!("tunnello-broker: WARNING cannot prune audit log: {e}");
+                    }
+                    Err(e) => {
+                        eprintln!("tunnello-broker: WARNING audit prune task failed: {e}");
                     }
                 }
             }
@@ -3773,41 +3790,30 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
                 if *shutdown.borrow() {
                     break;
                 }
-                let now = now_unix_secs();
-                if let Err(e) =
-                    store.broker_heartbeat(&state_hb.broker_id, state_hb.started_at, now)
+                // Lab.28: heartbeat + lease renewal are
+                // synchronous store work (one 5 s busy-timeout
+                // round per statement when the store is locked,
+                // queued on the connection mutex) and must not
+                // occupy an async worker — least of all when the
+                // store is sick and fencing matters. The tick
+                // runs on a blocking thread, single-flight because
+                // this loop awaits it: at most one heartbeat
+                // thread exists. It deliberately does not queue
+                // behind the admission gate — fencing must not
+                // wait behind admissions. Shutdown aborts this
+                // task and drops the join; a detached tick still
+                // only renews/fences, and sessions are already
+                // closing then.
+                let tick_state = state_hb.clone();
+                let tick_store = store.clone();
+                if tokio::task::spawn_blocking(move || {
+                    ha_heartbeat_tick(&tick_state, &tick_store);
+                })
+                .await
+                .is_err()
                 {
-                    eprintln!("tunnello-broker: WARNING ha heartbeat failed: {e}");
-                    continue;
-                }
-                let live: Vec<Arc<SessionHandle>> = state_hb
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .cloned()
-                    .collect();
-                for session in live {
-                    match store.renew_slug_lease(
-                        &session.slug,
-                        &state_hb.broker_id,
-                        session.owner,
-                        &state_hb.ha,
-                        now,
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            // No slug/session identity in logs
-                            // (metadata minimisation).
-                            eprintln!(
-                                "tunnello-broker: ha lease lost to peer broker; fencing session"
-                            );
-                            session.request_close();
-                        }
-                        Err(e) => {
-                            eprintln!("tunnello-broker: WARNING ha lease renewal failed: {e}");
-                        }
-                    }
+                    state_hb.metrics.inc_store_task_failure();
+                    eprintln!("tunnello-broker: WARNING ha heartbeat task failed");
                 }
             }
         }));
@@ -4534,29 +4540,49 @@ async fn handle_ws_conn<S>(
     // hung store delays neither the session nor its teardown;
     // a panic there is counted, never silent. The session
     // permit alone bounds the established session from here.
+    // Lab.28: cleanup awaits this task's completion signal
+    // before queueing for the gate, so it does not write
+    // `session_close` until this audit attempt has completed —
+    // not even when a pipelined close reaches cleanup before
+    // this task is
+    // first polled and would otherwise take the gate first.
     drop(handshake_permit);
     {
         let audit_state = state.clone();
         let token_id = record.id.clone();
         let detail = format!("tunnels={kinds:?}");
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        session.set_open_audit_done(done_rx);
         tokio::spawn(async move {
-            if let Ok(_gate_permit) = audit_state
+            match audit_state
                 .admission_semaphore
                 .clone()
                 .acquire_owned()
                 .await
             {
-                let blocking = audit_state.clone();
-                if tokio::task::spawn_blocking(move || {
-                    blocking.audit("session_open", Some(&token_id), &detail);
-                })
-                .await
-                .is_err()
-                {
+                Ok(_gate_permit) => {
+                    let blocking = audit_state.clone();
+                    if tokio::task::spawn_blocking(move || {
+                        blocking.audit("session_open", Some(&token_id), &detail);
+                    })
+                    .await
+                    .is_err()
+                    {
+                        audit_state.metrics.inc_store_task_failure();
+                        eprintln!("tunnello-broker: WARNING session_open audit task failed");
+                    }
+                }
+                Err(_) => {
+                    // Semaphore closed (never in practice): count
+                    // it rather than silently losing the audit row.
                     audit_state.metrics.inc_store_task_failure();
-                    eprintln!("tunnello-broker: WARNING session_open audit task failed");
+                    eprintln!("tunnello-broker: WARNING session_open audit gate closed");
                 }
             }
+            // Resolve cleanup's ordering wait on every path; if
+            // this task panics first, the dropped sender resolves
+            // it as an error and cleanup proceeds.
+            let _ = done_tx.send(());
         });
     }
     run_session(
@@ -4771,6 +4797,18 @@ async fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>)
     if release_quota {
         state.metrics.session_closed();
     }
+    // Audit order (lab.28): if the ack path spawned the gated
+    // `session_open` audit, wait for its completion signal
+    // before queueing for the gate, so the `session_close` row
+    // written below is not written before that attempt
+    // completes. No gate permit is held while waiting, so this
+    // cannot deadlock against the
+    // audit task's own gate queue; a dropped sender (audit task
+    // panicked/aborted, already counted there) also resolves
+    // the wait. Early cleanup paths never set a signal.
+    if let Some(open_done) = session.take_open_audit_done() {
+        let _ = open_done.await;
+    }
     // Queue asynchronously for a gate permit: a saturated gate
     // (hung store) queues connection tasks, never blocking
     // threads, and each queued cleanup is one already-ended
@@ -4825,6 +4863,44 @@ fn cleanup_session_blocking(
     if release_quota {
         state.quota.release_session(&session.quota);
         state.audit("session_close", Some(&session.token_id), "");
+    }
+}
+
+/// One HA heartbeat + lease-renewal tick (lab.28), synchronous
+/// store work that callers run on a blocking thread: renew this
+/// broker's heartbeat row, then every live session's slug lease.
+/// A lease that is no longer ours means a peer took the slug
+/// over after our heartbeat went stale — fence by closing that
+/// session so two brokers never serve one slug. Store errors
+/// only warn: if the store is unreachable our leases go stale
+/// and a peer may take over; the first successful renewal
+/// afterwards fences us.
+fn ha_heartbeat_tick(state: &BrokerState, store: &TokenStore) {
+    let now = now_unix_secs();
+    if let Err(e) = store.broker_heartbeat(&state.broker_id, state.started_at, now) {
+        eprintln!("tunnello-broker: WARNING ha heartbeat failed: {e}");
+        return;
+    }
+    let live: Vec<Arc<SessionHandle>> = state.sessions.lock().unwrap().values().cloned().collect();
+    for session in live {
+        match store.renew_slug_lease(
+            &session.slug,
+            &state.broker_id,
+            session.owner,
+            &state.ha,
+            now,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                // No slug/session identity in logs
+                // (metadata minimisation).
+                eprintln!("tunnello-broker: ha lease lost to peer broker; fencing session");
+                session.request_close();
+            }
+            Err(e) => {
+                eprintln!("tunnello-broker: WARNING ha lease renewal failed: {e}");
+            }
+        }
     }
 }
 
