@@ -107,8 +107,7 @@ python3 scripts/check-deterministic.py --bin-dir <thư-mục-bin-đóng-gói>
 python3 scripts/check-deterministic.py --bin-dir dist/arm64 --budget-only
 ```
 
-`--self-test` (343/343, hợp nhất lab.26 branch `lab26` chưa
-merge, gồm +37 ca rửa residual lab.25/stale download ở bảng
+`--self-test` (343/343 tại lab.26 tích hợp, gồm +37 ca rửa residual lab.25/stale download ở bảng
 trên; 306/306 tại branch lab22-c lane C chưa hợp nhất, gồm
 +73 ca rửa claim/stale ở bảng trên; 233/233 tại
 lab.21 tích hợp, gồm +33 ca claim

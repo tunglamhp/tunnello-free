@@ -19,9 +19,8 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 router, không cần IP tĩnh phía client.
 
 > **Trạng thái: lab/preview `v0.1.0-lab.26`, chưa phát hành chính
-> thức; branch `lab26` chưa merge/chưa có prerelease (lab.25 đã
-> merge PR #35 vào main `1bd1239`, CI 4/4 gồm ARM64 qemu,
-> prerelease unsigned `v0.1.0-lab.25` 7 asset).**
+> thức; đã merge PR #37 vào main `7bae731`, CI 4/4 gồm
+> ARM64 qemu, prerelease unsigned `v0.1.0-lab.26` 7 asset.**
 > Kiểm chứng nội bộ:
 > 635 test workspace (máy thật lamqt-ev vòng lab.26: 635/635;
 > lab.25 là 631 test, VM vòng đó 618 pass + 13 fail môi trường
