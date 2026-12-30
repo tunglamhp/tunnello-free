@@ -56,7 +56,7 @@ Download the installer + checksums from the lab release and **verify
 the checksum before running anything** — no blind `curl | bash`:
 
 ```bash
-# From https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.27 (once published; the link does not exist before that)
+# From https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.27
 curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.27/install.sh
 curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.27/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh must be OK

@@ -53,7 +53,7 @@ Tải installer + checksum từ bản lab, **kiểm checksum trước khi chạy
 bất kỳ thứ gì**, không `curl | bash` mù:
 
 ```bash
-# Từ https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.27 (khi phát hành; trước đó link chưa có)
+# Từ https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.27
 curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.27/install.sh
 curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.27/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh phải OK

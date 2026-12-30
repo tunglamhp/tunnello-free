@@ -17,7 +17,7 @@ claim hỗ trợ UDP kèm bằng chứng socket thật khi hợp nhất
 lab.21 và đóng đợt rửa claim/stale tiếp theo, lab.26 lane C
 (branch `lab26-c`, chưa hợp nhất/phát hành) siết dạng rửa
 residual lab.25 + stale download, lab.27 lane C (branch
-`lab27-c`, hợp nhất vào branch `lab27` chưa merge/phát hành)
+`lab27-c`, hợp nhất lab.27 đã merge PR #39/phát hành prerelease)
 siết dạng rửa residual dashboard/portal store đồng bộ + relay
 idle/per-IP, integrator thu hẹp pattern tồn tại khi lane A/B
 landing cổng/trần/deadline. Mục đích:
@@ -112,7 +112,7 @@ python3 scripts/check-deterministic.py --bin-dir <thư-mục-bin-đóng-gói>
 python3 scripts/check-deterministic.py --bin-dir dist/arm64 --budget-only
 ```
 
-`--self-test` (388/388, hợp nhất lab.27 branch `lab27` chưa merge, gồm +45 ca rửa residual dashboard/portal + relay ở bảng trên; 343/343 tại lab.26 tích hợp, gồm +37 ca rửa residual lab.25/stale download ở bảng
+`--self-test` (388/388 tại lab.27 tích hợp, gồm +45 ca rửa residual dashboard/portal + relay ở bảng trên; 343/343 tại lab.26 tích hợp, gồm +37 ca rửa residual lab.25/stale download ở bảng
 trên; 306/306 tại branch lab22-c lane C chưa hợp nhất, gồm
 +73 ca rửa claim/stale ở bảng trên; 233/233 tại
 lab.21 tích hợp, gồm +33 ca claim
