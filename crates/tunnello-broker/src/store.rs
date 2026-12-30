@@ -50,6 +50,11 @@ pub const DEFAULT_AUDIT_RETENTION_DAYS: i64 = 90;
 /// an operator who must keep audit longer sets a large explicit value
 /// and owns that decision in their own policy.
 pub const MAX_AUDIT_RETENTION_DAYS: i64 = 3650;
+/// Rows deleted per `prune_audit` batch (lab.28). The connection
+/// mutex is released between batches so a huge expired backlog
+/// cannot hold every other store user hostage for one unbounded
+/// `DELETE`; each batch is still one statement on the `ts` index.
+const AUDIT_PRUNE_BATCH: i64 = 1_000;
 
 const MIGRATION_V1: &str = "
 CREATE TABLE tokens (
@@ -2718,11 +2723,30 @@ impl TokenStore {
             )));
         }
         let cutoff = now_unix.saturating_sub(retention_days.saturating_mul(86_400));
-        let conn = self.conn.lock().unwrap();
-        let removed = conn
-            .execute("DELETE FROM audit_log WHERE ts < ?1", params![cutoff])
-            .map_err(store_err)?;
-        Ok(removed)
+        // Batched (lab.28): release the connection mutex between
+        // batches so admission/cleanup/audit writers queued on it
+        // get a turn during a huge backlog prune. The cutoff is
+        // fixed and audit inserts carry current timestamps, so
+        // the loop terminates; a mid-prune error leaves earlier
+        // batches deleted (retention-expired rows only) and is
+        // reported, never claimed as a complete prune.
+        let mut removed = 0usize;
+        loop {
+            let batch = {
+                let conn = self.conn.lock().unwrap();
+                conn.execute(
+                    "DELETE FROM audit_log WHERE id IN \
+                     (SELECT id FROM audit_log WHERE ts < ?1 \
+                      ORDER BY ts, id LIMIT ?2)",
+                    params![cutoff, AUDIT_PRUNE_BATCH],
+                )
+                .map_err(store_err)?
+            };
+            removed += batch;
+            if (batch as i64) < AUDIT_PRUNE_BATCH {
+                return Ok(removed);
+            }
+        }
     }
 
     /// Import records from a legacy JSON token store file. All-or-nothing
@@ -4418,6 +4442,59 @@ mod tests {
         assert!(store.get_token(&record.id).unwrap().is_some());
         assert_eq!(store.usage(&record.id, "2026-12").unwrap().total(), 30);
         // Pruning again is a no-op.
+        assert_eq!(
+            store
+                .prune_audit(DEFAULT_AUDIT_RETENTION_DAYS, now)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn audit_prune_batches_across_a_large_backlog() {
+        // Lab.28: prune deletes in AUDIT_PRUNE_BATCH batches,
+        // releasing the connection mutex between them. A backlog
+        // larger than one batch must still prune completely,
+        // boundary/recent rows must survive every batch, and a
+        // second prune must be a no-op.
+        let store = TokenStore::open_in_memory().unwrap();
+        let now: i64 = 1_800_000_000;
+        let old_rows = (AUDIT_PRUNE_BATCH * 2 + 17) as usize;
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for _ in 0..old_rows {
+                tx.execute(
+                    "INSERT INTO audit_log(ts, event, token_id, detail) VALUES(?1,'old_event',NULL,'')",
+                    params![now - 91 * 86_400],
+                )
+                .unwrap();
+            }
+            for (ts, event) in [
+                (now - 90 * 86_400, "boundary_event"),
+                (now - 86_400, "recent_event"),
+            ] {
+                tx.execute(
+                    "INSERT INTO audit_log(ts, event, token_id, detail) VALUES(?1,?2,NULL,'')",
+                    params![ts, event],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let removed = store
+            .prune_audit(DEFAULT_AUDIT_RETENTION_DAYS, now)
+            .unwrap();
+        assert_eq!(removed, old_rows, "every expired row pruned across batches");
+        let events: Vec<String> = store
+            .list_audit(50)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event)
+            .collect();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().any(|e| e == "boundary_event"), "{events:?}");
+        assert!(events.iter().any(|e| e == "recent_event"), "{events:?}");
         assert_eq!(
             store
                 .prune_audit(DEFAULT_AUDIT_RETENTION_DAYS, now)

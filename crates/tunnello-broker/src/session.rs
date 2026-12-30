@@ -165,6 +165,16 @@ pub(crate) struct SessionHandle {
     /// fast in-memory teardown plus the gated blocking store
     /// cleanup; losers return immediately.
     cleanup_claimed: AtomicBool,
+    /// Completion signal of the detached gated `session_open`
+    /// audit task (lab.28), set just before that task spawns.
+    /// Cleanup takes and awaits it before queueing for the gate,
+    /// so cleanup does not write `session_close` until the
+    /// `session_open` audit attempt has completed — even when a
+    /// pipelined close reaches
+    /// cleanup before the audit task is first polled. `None`
+    /// until the ack path spawns the audit (early cleanup paths
+    /// never wrote an open row and must not wait).
+    open_audit_done: Mutex<Option<oneshot::Receiver<()>>>,
     pub(crate) tcp_port: Mutex<Option<u16>>,
     outbound_tx: mpsc::Sender<Outbound>,
     /// Interface the per-session public UDP socket binds to, and
@@ -214,6 +224,7 @@ impl SessionHandle {
             quota,
             quota_released: AtomicBool::new(false),
             cleanup_claimed: AtomicBool::new(false),
+            open_audit_done: Mutex::new(None),
             tcp_port: Mutex::new(None),
             outbound_tx,
             udp_bind_ip,
@@ -241,6 +252,20 @@ impl SessionHandle {
     /// cleanup (lab.25).
     pub(crate) fn claim_cleanup(&self) -> bool {
         !self.cleanup_claimed.swap(true, Ordering::SeqCst)
+    }
+
+    /// Record the `session_open` audit completion signal (lab.28).
+    /// Called once, on the ack path, before the audit task spawns.
+    pub(crate) fn set_open_audit_done(&self, done: oneshot::Receiver<()>) {
+        *self.open_audit_done.lock().unwrap() = Some(done);
+    }
+
+    /// Take the `session_open` audit completion signal, if the
+    /// ack path set one. Cleanup awaits it (a dropped sender —
+    /// audit task panicked or was aborted — also resolves it, so
+    /// cleanup can never wait on a signal that will not come).
+    pub(crate) fn take_open_audit_done(&self) -> Option<oneshot::Receiver<()>> {
+        self.open_audit_done.lock().unwrap().take()
     }
 
     pub(crate) fn stream_count(&self) -> usize {
