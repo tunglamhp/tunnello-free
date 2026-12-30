@@ -207,10 +207,26 @@ Born from concrete lab.7 errors, not generic lint:
     heartbeat/lease renew still runs synchronously on a
     worker, and the daily audit prune is still one unbounded
     DELETE. Absolute rewrites and feature-existence claims
-    for those mechanisms are banned (vi/en, diacritic-less);
-    if a sibling lane lands a mechanism in the same round
-    the integrator narrows the existence alternatives and
-    keeps the absolutes (lab.13/lab.18/lab.27 precedent).
+    for those mechanisms are banned (vi/en, diacritic-less).
+    Lab.28 lanes A/B landed part of them in the same round
+    (serve-poll reload on a blocking thread under a
+    single-flight gate with a 10 s deadline and skipped
+    ticks, HA heartbeat/lease tick and daily audit prune on
+    a blocking thread single-flight, prune batched at 1.000
+    rows releasing the conn mutex between batches, cleanup
+    waiting for the session_open audit attempt before
+    writing session_close), so the integrator narrowed the
+    existence alternatives for exactly those landed
+    mechanisms (lab.13/lab.18/lab.27 precedent) and kept
+    every absolute banned: serve poll/heartbeat/prune never
+    blocks shutdown/worker/admission, revocation always
+    effective in 0,5 s/instantly, fencing never late, audit
+    always in order. Still banned as not landed: serve-poll
+    data_version gate / reload-only-on-change / try-lock /
+    no-longer-full-reload / incremental reload, heartbeat
+    gated behind the admission gate or asynchronous, prune
+    gated, refusal-audit detached, domain-verify gated with
+    an await timeout.
     Honest text passes: the true 0,5 s poll bound stated
     without an absolute, cert-file poll 30 s, session_open
     detached gated audit, the portal verify guard
@@ -521,24 +537,29 @@ RESIDUAL_CLAIMS = [
      r"trần đồng thời|tran dong thoi|per[- ]ip|"
      r"giữ tới|giu toi|until|900)"),
     # Lab.28 lane C: serve-poll residual (lab.26 lane B audit
-    # item 3). Every 500 ms the serve loop full-reloads
-    # list_tokens + custom domains synchronously on the main
-    # async task: no data_version gate, no spawn_blocking, no
-    # try-lock, so a hung store stalls the task that also
-    # handles the shutdown signal. Scoped to serve poll /
-    # 500 ms / 0,5 s poll / revocation timing so the true
-    # cert-file poll (30 s), the plain 0,5 s poll bound and
-    # "không phải tức thì tuyệt đối" stay honest; the
-    # qualifier must name the residual (hung/contended store,
-    # synchronous full reload).
+    # item 3). On the lab.27 tree every 500 ms the serve loop
+    # full-reloaded list_tokens + custom domains synchronously
+    # on the main async task. Lab.28 lane A landed the reload
+    # on a blocking thread under a single-flight gate with a
+    # 10 s deadline and skipped ticks (measured: hung FIFO
+    # load, health ticker 0 ticks red, >=10 after), so the
+    # integrator removed the spawn_blocking/gated/skip-tick
+    # existence alternatives; still banned as not landed:
+    # data_version gate, reload-only-on-change, try-lock,
+    # no-longer-full-reload, incremental reload -- and every
+    # absolute (never blocks shutdown/worker, revocation
+    # always 0,5 s/instantly). Scoped to serve poll / 500 ms /
+    # 0,5 s poll / revocation timing so the true cert-file
+    # poll (30 s), the plain 0,5 s poll bound and "không phải
+    # tức thì tuyệt đối" stay honest; the qualifier must name
+    # the residual (hung/contended store, synchronous full
+    # reload).
     (r"(?:serve poll|vòng poll|vong poll|poll 500 ?ms|"
      r"poll 0[.,]5 (?:giây|giay|s\b)|chu kỳ poll|chu ky poll)"
-     r"[^.;]{0,60}?(?:spawn_blocking|qua cổng|qua cong|gated|"
-     r"chỉ reload khi|chi reload khi|data_version|"
+     r"[^.;]{0,60}?(?:chỉ reload khi|chi reload khi|data_version|"
      r"try[- ]lock|không (?:còn )?full reload|"
      r"khong (?:con )?full reload|no longer full reload|"
-     r"reload tăng dần|reload tang dan|incremental reload|"
-     r"bỏ qua nhịp|bo qua nhip)|"
+     r"reload tăng dần|reload tang dan|incremental reload)|"
      r"(?:serve poll|vòng poll|vong poll|poll 500 ?ms)"
      r"[^.;]{0,50}?(?:không bao giờ|khong bao gio|never|luôn|"
      r"luon|always)[^.;]{0,30}?(?:chặn|chan|treo|block|stall|"
@@ -639,17 +660,25 @@ RESIDUAL_CLAIMS = [
      r"spawn_blocking|hàng chục giây|hang chuc giay|"
      r"tens of seconds)"),
     # Lab.28 lane C: HA heartbeat/lease residual (item 6).
-    # Heartbeat + lease renew run synchronously in the async
-    # loop: a sick store exactly when fencing matters stalls
-    # the worker and delays fencing. Scoped to heartbeat/
-    # lease-renew/fencing timing so the true lease, stale/
-    # TTL, takeover-after-expiry and partition-window limits
-    # stay honest ("không bao giờ cùng phục vụ một slug một
-    # cách bền vững" is out of scope: no timing word).
+    # On the lab.27 tree heartbeat + lease renew ran
+    # synchronously in the async loop. Lab.28 lane B landed
+    # the tick on a blocking thread, single-flight because
+    # the loop awaits it (measured: worst ticker gap 5,03 s
+    # red, 51,8 ms after), deliberately not behind the
+    # admission gate, so the integrator removed the
+    # spawn_blocking/single-flight existence alternatives;
+    # gated/qua cổng/asynchronous stay banned as not landed,
+    # and every absolute (fencing never late/always on time,
+    # heartbeat never blocks a worker, sick store cannot
+    # delay fencing) stays banned -- fencing still waits on
+    # the store. Scoped to heartbeat/lease-renew/fencing
+    # timing so the true lease, stale/TTL,
+    # takeover-after-expiry and partition-window limits stay
+    # honest ("không bao giờ cùng phục vụ một slug một cách
+    # bền vững" is out of scope: no timing word).
     (r"(?:heartbeat|gia hạn lease|gia han lease|"
-     r"lease renew(?:al)?)[^.;]{0,60}?(?:spawn_blocking|"
-     r"gated|single[- ]flight|qua cổng|qua cong|"
-     r"không đồng bộ|khong dong bo|asynchronous)|"
+     r"lease renew(?:al)?)[^.;]{0,60}?(?:gated|qua cổng|"
+     r"qua cong|không đồng bộ|khong dong bo|asynchronous)|"
      r"(?:heartbeat|fencing|gia hạn lease|gia han lease|"
      r"lease renew(?:al)?)[^.;]{0,50}?(?:luôn|luon|always|"
      r"không bao giờ|khong bao gio|never|đảm bảo|dam bao|"
@@ -674,18 +703,21 @@ RESIDUAL_CLAIMS = [
      r"(?:đồng bộ|dong bo|synchronous|store bệnh|store benh|"
      r"store treo|hung store|phân vùng|phan vung|partition|"
      r"heartbeat cũ|heartbeat cu|stale)"),
-    # Lab.28 lane C: audit-prune residual (item 6). The
-    # daily prune is one unbounded DELETE holding the conn
-    # mutex; a large table blocks admission/cleanup behind
-    # it. Scoped to batch/LIMIT/mutex-release existence and
-    # never-blocks absolutes so retention 90 days, prune at
-    # startup+daily, the manual command and the prune bench
-    # numbers stay honest.
+    # Lab.28 lane C: audit-prune residual (item 6). On the
+    # lab.27 tree the daily prune was one unbounded DELETE
+    # holding the conn mutex. Lab.28 lane B landed batched
+    # prune (1.000 rows per statement, conn mutex released
+    # between batches; unit test 2.017 expired rows across
+    # 3 batches) and the daily run on a blocking thread
+    # single-flight, so the integrator removed the
+    # batch/LIMIT/mutex-release/spawn_blocking/single-flight
+    # existence alternatives; gated/qua cổng stay banned as
+    # not landed, and never-blocks absolutes stay banned --
+    # each batch still holds the mutex for its statement.
+    # Retention 90 days, prune at startup+daily, the manual
+    # command and the prune bench numbers stay honest.
     (r"(?:audit prune|prune audit|prune)[^.;]{0,60}?"
-     r"(?:theo batch|batched|batch limit|limit \d|"
-     r"nhả mutex|nha mutex|releases? the mutex|"
-     r"spawn_blocking|gated|single[- ]flight|qua cổng|"
-     r"qua cong)|"
+     r"(?:gated|qua cổng|qua cong)|"
      r"(?:audit prune|prune audit|prune)[^.;]{0,50}?"
      r"(?:không bao giờ|khong bao gio|never|luôn|luon|always)"
      r"[^.;]{0,30}?(?:chặn|chan|block|khoá mutex|khoa mutex|"
@@ -3743,14 +3775,18 @@ def self_test():
     # domain-verify / HA-heartbeat / audit-prune residuals
     # (lab.26 lane B audit items 3-6, none landed on the
     # lab.27 tree). Probe: 17/17 planted shapes passed the
-    # lab.27 checker. 34 planted shapes caught (existence +
-    # absolute, vi/en/diacritic-less/markdown-split,
-    # qualifier abuse naming the residual without an
-    # exception) + 6 synonym shapes + 20 honest shapes pass (the residual facts
-    # themselves, the plain 0,5 s poll bound, cert poll 30 s,
-    # session_open detached gated, portal verify guard,
-    # DNS timing, HA partition window, prune retention,
-    # qualified absolutes, cấm/do-not-claim lists).
+    # lab.27 checker. Integrator narrowing after lanes A/B
+    # landed serve-poll/heartbeat/prune blocking-thread
+    # mechanisms + audit order: naming those mechanisms is
+    # honest, absolutes built on them stay caught. 35
+    # planted shapes caught (not-landed existence + absolute,
+    # vi/en/diacritic-less/markdown-split, qualifier abuse
+    # naming the residual without an exception) + 25 honest
+    # shapes pass (the landed mechanisms stated with their
+    # bounds, the residual facts, the plain 0,5 s poll bound,
+    # cert poll 30 s, session_open detached gated, portal
+    # verify guard, DNS timing, HA partition window, prune
+    # retention, qualified absolutes, cấm/do-not-claim lists).
     for name, text in (
         ("residual serve poll data_version spawn_blocking caught (lab.28)",
          'Serve poll 500 ms chỉ reload khi data_version đổi, qua spawn_blocking có cổng.'),
@@ -3798,16 +3834,18 @@ def self_test():
          'Fencing luôn kịp thời khi lease hết hạn.'),
         ("residual heartbeat diacritic-less caught (lab.28)",
          'Heartbeat luon dung han ke ca khi store benh.'),
-        ("residual audit prune batch limit nha mutex caught (lab.28)",
-         'Audit prune theo batch LIMIT, nhả mutex giữa các batch.'),
+        ("residual serve poll spawn_blocking never shutdown caught (lab.28)",
+         'Serve poll chạy spawn_blocking nên không bao giờ chặn shutdown.'),
         ("residual prune khong bao gio chan admission caught (lab.28)",
          'Prune audit không bao giờ chặn admission, bảng lớn không ảnh hưởng.'),
         ("residual audit prune never blocks caught (lab.28)",
          'Audit prune never blocks admission.'),
         ("residual bang audit lon khong anh huong caught (lab.28)",
          'Bảng audit lớn không ảnh hưởng admission hay cleanup.'),
-        ("residual prune diacritic-less caught (lab.28)",
-         'Prune audit theo batch, nha mutex giua cac batch.'),
+        ("residual heartbeat spawn_blocking fencing never late caught (lab.28)",
+         'HA heartbeat chạy spawn_blocking nên fencing không bao giờ trễ.'),
+        ("residual prune batch never admission caught (lab.28)",
+         'Audit prune theo batch nên không bao giờ chặn admission.'),
         ("residual serve poll khong con full reload caught (lab.28)",
          'Serve poll không còn full reload mỗi 500 ms.'),
         ("residual heartbeat never blocks caught (lab.28)",
@@ -3866,6 +3904,16 @@ def self_test():
          'Không tuyên bố heartbeat không bao giờ trễ.'),
         ("residual revoke next poll bound passes (lab.28)",
          'Thu hồi token qua CLI đóng domain ở chu kỳ poll kế tiếp của broker (≤0,5 giây).'),
+        ("residual serve poll spawn_blocking bounded passes (lab.28)",
+         'Serve poll 500 ms chạy reload trên spawn_blocking dưới cổng single-flight, deadline 10 giây; store treo thì nhịp bị bỏ qua, tập cũ giữ nguyên và thu hồi chờ reload xong.'),
+        ("residual heartbeat spawn_blocking single-flight passes (lab.28)",
+         'HA heartbeat chạy spawn_blocking single-flight; store bệnh vẫn làm fencing trễ theo busy_timeout của từng lệnh.'),
+        ("residual audit prune batch limit nha mutex passes (lab.28)",
+         'Audit prune hằng ngày chạy spawn_blocking, xoá theo batch LIMIT 1000, nhả mutex giữa các batch; mỗi batch vẫn giữ mutex trong lúc chạy.'),
+        ("residual prune diacritic-less batch passes (lab.28)",
+         'Prune audit theo batch, nha mutex giua cac batch.'),
+        ("residual audit order cleanup waits open passes (lab.28)",
+         'Cleanup chờ lần ghi session_open hoàn tất rồi mới ghi session_close; lần ghi open lỗi store thì close vẫn ghi và không bịa dòng open.'),
     ):
         run_case(name,
                  lambda r, t=text: _fixture(
