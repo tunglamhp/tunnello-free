@@ -44,11 +44,14 @@ pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
 /// quota_accounts 3 + build_info 1 +
 /// request histogram (13 buckets + sum + count) x 3 protocols 45 +
 /// handshake histogram 15 + handshake pool 4 (capacity/in-use
-/// gauges, rejected/admission-timeout counters; lab.24 lane A)
-/// = 368. Only slots the broker actually
+/// gauges, rejected/admission-timeout counters; lab.24 lane A) +
+/// blocking-store gate 5 (admission-gate capacity/in-use gauges,
+/// auth-reload-deferred/quota-stale/store-task-failure counters;
+/// lab.25)
+/// = 373. Only slots the broker actually
 /// configured ever render; the bound is the worst case at the
 /// custom-certificate configuration cap.
-pub const MAX_SERIES: usize = 109 + MAX_CERT_SLOT_SERIES;
+pub const MAX_SERIES: usize = 114 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -395,6 +398,19 @@ pub struct Metrics {
     handshake_pool_in_use: AtomicI64,
     handshake_pool_rejected_total: AtomicU64,
     handshake_admission_timeouts_total: AtomicU64,
+    /// Blocking-store gate (lab.25): capacity/in-use gauges for
+    /// the semaphore bounding every synchronous store task run
+    /// off async workers (admission, cleanup, auth-reload and
+    /// quota refresh background work, session-open audit), plus
+    /// since-start counters for the bounded-wait paths: auth
+    /// reloads deferred because the store was contended, quota
+    /// scrapes served stale, and blocking store tasks that
+    /// panicked. Aggregate only.
+    admission_gate_capacity: AtomicI64,
+    admission_gate_in_use: AtomicI64,
+    auth_reload_deferred_total: AtomicU64,
+    quota_stale_total: AtomicU64,
+    store_task_failures_total: AtomicU64,
     request_duration: [Histogram; 3],
     handshake_duration: Histogram,
 }
@@ -425,6 +441,11 @@ impl Metrics {
             handshake_pool_in_use: AtomicI64::new(0),
             handshake_pool_rejected_total: AtomicU64::new(0),
             handshake_admission_timeouts_total: AtomicU64::new(0),
+            admission_gate_capacity: AtomicI64::new(0),
+            admission_gate_in_use: AtomicI64::new(0),
+            auth_reload_deferred_total: AtomicU64::new(0),
+            quota_stale_total: AtomicU64::new(0),
+            store_task_failures_total: AtomicU64::new(0),
             request_duration: [Histogram::new(), Histogram::new(), Histogram::new()],
             handshake_duration: Histogram::new(),
         }
@@ -558,6 +579,57 @@ impl Metrics {
     pub fn handshake_admission_timeouts_total(&self) -> u64 {
         self.handshake_admission_timeouts_total
             .load(Ordering::Relaxed)
+    }
+
+    /// Blocking-store gate occupancy at scrape time (lab.25).
+    /// In-use clamps to a known capacity, like the handshake pool.
+    pub fn set_admission_gate(&self, capacity: u64, in_use: u64) {
+        let capacity = capacity.min(i64::MAX as u64);
+        let in_use = if capacity > 0 {
+            in_use.min(capacity)
+        } else {
+            in_use.min(i64::MAX as u64)
+        };
+        self.admission_gate_capacity
+            .store(capacity as i64, Ordering::Relaxed);
+        self.admission_gate_in_use
+            .store(in_use as i64, Ordering::Relaxed);
+    }
+
+    /// One auth reload-on-miss deferred because the store (or the
+    /// single-flight reload lock) was contended: the upgrade was
+    /// refused uniformly without queueing behind a hung store,
+    /// and a gated background reload was scheduled (lab.25).
+    pub fn inc_auth_reload_deferred(&self) {
+        self.auth_reload_deferred_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn auth_reload_deferred_total(&self) -> u64 {
+        self.auth_reload_deferred_total.load(Ordering::Relaxed)
+    }
+
+    /// One metrics/doctor quota read served from the cache
+    /// because the store was contended (lab.25): the scrape did
+    /// not queue behind a hung store.
+    pub fn inc_quota_stale(&self) {
+        self.quota_stale_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn quota_stale_total(&self) -> u64 {
+        self.quota_stale_total.load(Ordering::Relaxed)
+    }
+
+    /// One blocking store task (admission/cleanup/auth-reload/
+    /// quota/audit) panicked; the caller failed closed or logged
+    /// and counted it here instead of silently losing the work.
+    pub fn inc_store_task_failure(&self) {
+        self.store_task_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn store_task_failures_total(&self) -> u64 {
+        self.store_task_failures_total.load(Ordering::Relaxed)
     }
 
     pub fn observe_request_duration(&self, protocol: Protocol, seconds: f64) {
@@ -704,6 +776,40 @@ impl Metrics {
             "tunnello_handshake_admission_timeouts_total {}\n",
             self.handshake_admission_timeouts_total
                 .load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_admission_gate_capacity Blocking store tasks admitted concurrently by the gate.\n");
+        out.push_str("# TYPE tunnello_admission_gate_capacity gauge\n");
+        out.push_str(&format!(
+            "tunnello_admission_gate_capacity {}\n",
+            self.admission_gate_capacity.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP tunnello_admission_gate_in_use Admission gate permits currently held.\n",
+        );
+        out.push_str("# TYPE tunnello_admission_gate_in_use gauge\n");
+        out.push_str(&format!(
+            "tunnello_admission_gate_in_use {}\n",
+            self.admission_gate_in_use.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_auth_reload_deferred_total Auth reloads deferred because the store was contended.\n");
+        out.push_str("# TYPE tunnello_auth_reload_deferred_total counter\n");
+        out.push_str(&format!(
+            "tunnello_auth_reload_deferred_total {}\n",
+            self.auth_reload_deferred_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_quota_stale_total Quota reads served stale because the store was contended.\n");
+        out.push_str("# TYPE tunnello_quota_stale_total counter\n");
+        out.push_str(&format!(
+            "tunnello_quota_stale_total {}\n",
+            self.quota_stale_total.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP tunnello_store_task_failures_total Blocking store tasks that panicked.\n",
+        );
+        out.push_str("# TYPE tunnello_store_task_failures_total counter\n");
+        out.push_str(&format!(
+            "tunnello_store_task_failures_total {}\n",
+            self.store_task_failures_total.load(Ordering::Relaxed)
         ));
 
         let cert = self.cert_expiry_seconds.load(Ordering::Relaxed);
@@ -875,6 +981,11 @@ impl Metrics {
             handshake_admission_timeouts_total: self
                 .handshake_admission_timeouts_total
                 .load(Ordering::Relaxed),
+            admission_gate_capacity: self.admission_gate_capacity.load(Ordering::Relaxed),
+            admission_gate_in_use: self.admission_gate_in_use.load(Ordering::Relaxed),
+            auth_reload_deferred_total: self.auth_reload_deferred_total.load(Ordering::Relaxed),
+            quota_stale_total: self.quota_stale_total.load(Ordering::Relaxed),
+            store_task_failures_total: self.store_task_failures_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -935,6 +1046,13 @@ pub struct MetricsSnapshot {
     pub handshake_pool_in_use: i64,
     pub handshake_pool_rejected_total: u64,
     pub handshake_admission_timeouts_total: u64,
+    /// Blocking-store gate occupancy + bounded-wait counters
+    /// (lab.25). Aggregate only, no tenant identity.
+    pub admission_gate_capacity: i64,
+    pub admission_gate_in_use: i64,
+    pub auth_reload_deferred_total: u64,
+    pub quota_stale_total: u64,
+    pub store_task_failures_total: u64,
 }
 
 #[cfg(test)]
@@ -1063,6 +1181,36 @@ mod tests {
         assert_eq!(snap.handshake_pool_in_use, 256);
         assert_eq!(snap.handshake_pool_rejected_total, 2);
         assert_eq!(snap.handshake_admission_timeouts_total, 1);
+        // Lab.25 blocking-store gate series render and clamp.
+        m.set_admission_gate(32, 99);
+        m.inc_auth_reload_deferred();
+        m.inc_quota_stale();
+        m.inc_quota_stale();
+        m.inc_store_task_failure();
+        let text = m.render_prometheus();
+        assert!(
+            text.contains("tunnello_admission_gate_capacity 32\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_admission_gate_in_use 32\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_auth_reload_deferred_total 1\n"),
+            "{text}"
+        );
+        assert!(text.contains("tunnello_quota_stale_total 2\n"), "{text}");
+        assert!(
+            text.contains("tunnello_store_task_failures_total 1\n"),
+            "{text}"
+        );
+        let snap = m.snapshot();
+        assert_eq!(snap.admission_gate_capacity, 32);
+        assert_eq!(snap.admission_gate_in_use, 32);
+        assert_eq!(snap.auth_reload_deferred_total, 1);
+        assert_eq!(snap.quota_stale_total, 2);
+        assert_eq!(snap.store_task_failures_total, 1);
     }
 
     #[test]

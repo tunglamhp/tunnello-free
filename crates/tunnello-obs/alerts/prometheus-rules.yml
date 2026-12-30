@@ -143,3 +143,24 @@ groups:
         annotations:
           summary: "Tunnello post-Hello admissions are timing out"
           description: "Admissions hit the overall handshake deadline, which points at a slow or hung token store (writer lock, stalled disk) rather than pool size. Investigate the store before raising --ws-max-handshakes."
+      - alert: TunnelloAdmissionGateSaturated
+        expr: >-
+          tunnello_admission_gate_capacity > 0
+          and tunnello_admission_gate_in_use >= tunnello_admission_gate_capacity
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello blocking-store gate is saturated"
+          description: "All admission-gate permits are held for 2 minutes: admission/cleanup queue asynchronously and auth reload/quota reads defer. Investigate the token store first; raise --ws-max-admissions (hard cap 128) only if the store is healthy."
+      - alert: TunnelloStoreBoundedWait
+        expr: >-
+          increase(tunnello_auth_reload_deferred_total[10m]) > 0
+          or increase(tunnello_quota_stale_total[10m]) > 0
+          or increase(tunnello_store_task_failures_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello store bounded-wait paths are deferring work"
+          description: "Auth reloads were deferred, quota reads served stale, or a blocking store task panicked in the last 10 minutes. The broker stayed responsive by design; check store health (writer lock, stalled disk) before raising pool/gate sizes."

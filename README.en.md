@@ -18,23 +18,33 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.24`, not an official release.**
-> Internal verification: 624 workspace tests (lab.24
-> integrator on a real host: 624/624, including real UDP
-> socket round trips and client-to-local-target echo;
-> deterministic self-test 306/306; lab.23 integrated was 620
-> tests, self-test 306/306), a WebSocket handshake pool
+> **Status: lab/preview `v0.1.0-lab.25`, not an official
+> release, not merged and no prerelease yet.** Internal
+> verification: 631 workspace tests (lab.25 VM round: 618
+> pass, 13 VM UDP/DNS environment failures — 6 udp_datagram
+> + 3 doctor UDP + 2 fake-DNS resolver + 2 CLI fake-DNS, the
+> same classification as lab.24; lab.24 integrated was 624
+> tests, 624/624 on a real host), a WebSocket handshake pool
 > `serve --ws-max-handshakes` 1..=4,096 (default 256, 0
 > never unlimited; over-pool connections get an immediate
 > 503 at accept, one 10-second total deadline covers TLS +
-> upgrade + Hello + the 32-wide admission gate queue
-> (`spawn_blocking`) + post-Hello admission (quota/slug
-> claim/lease/persist) + bind + HelloAck against slowloris
-> and a hung store — expiry fails closed with `internal`,
-> releases the permit at once and rolls back a late claim;
-> pool capacity/in_use/rejected/admission-timeout metrics
-> plus a `handshake_pool` doctor check, Fail when saturated,
-> Warn at ≥80% or after any rejection/timeout),
+> upgrade + Hello + the blocking-store gate queue
+> (`spawn_blocking`, `serve --ws-max-admissions` default 32,
+> hard cap 128, 0 never unlimited) + post-Hello admission
+> (quota/slug claim/lease/persist) + bind + HelloAck against
+> slowloris and a hung store — expiry fails closed with
+> `internal`, releases the permit at once and rolls back a
+> late claim; since lab.25 session cleanup and the
+> session-open audit also run under that gate after the
+> handshake/session permits are released, and auth
+> reload-on-miss plus quota metrics/doctor use bounded waits
+> (try-lock/stale cache + deferred/stale counters + gated
+> background refresh) instead of queueing behind a hung
+> store; pool and gate capacity/in_use/rejected/
+> admission-timeout/deferred/stale/store-task-failure
+> metrics (series cap 373) plus a `handshake_pool` doctor
+> check, Fail when saturated, Warn at ≥80% or after any
+> rejection/timeout/deferred/stale, stale quota named),
 > a certificate-reload
 > flake fix (a candidate must stay unchanged for at least
 > 2 seconds across polls before it is judged, so a
@@ -192,7 +202,7 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.24)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.25)**:
   package counts in the README are recomputed from `Cargo.lock`,
   forbidden claims (lab.11: the negation must govern the claim
   within its clause, within 100 characters — an unrelated negation
@@ -223,7 +233,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.24 package itself is still unsigned
+  rejected; the lab.25 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -246,14 +256,14 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.24 binaries (packaged with
-`scripts/package.sh` on a real host, checker `--bin-dir`
-matches these numbers byte for byte): broker 5,475,024 B
-(6 MiB budget; lab.23 integrated 5,436,112 B, +38,912 B —
-post-Hello admission under the total deadline plus
-handshake-pool metrics/doctor/alerts),
-client 2,281,512 B (3 MiB budget; same as lab.23 integrated),
-acme 2,857,736 B (same as lab.23 integrated). Building needs
+reconnect 0.58 s. Stripped lab.25 binaries (packaged with
+`scripts/package.sh` on the lab.25 VM, checker `--bin-dir`
+matches these numbers byte for byte): broker 5,548,776 B
+(6 MiB budget; lab.24 integrated on a real host 5,475,024 B,
++73,752 B — cleanup/auth/quota bounded waits plus the
+configurable store gate and new series/doctor),
+client 2,283,184 B (3 MiB budget; lab.24 2,281,512 B),
+acme 2,855,488 B (lab.24 2,857,736 B). Building needs
 Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

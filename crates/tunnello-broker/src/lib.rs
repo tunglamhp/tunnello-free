@@ -217,24 +217,23 @@ pub const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 256;
 /// 0 is never unlimited.
 pub const MAX_CONCURRENT_HANDSHAKES: usize = 4096;
 
-/// Hard cap on concurrent post-Hello admissions running on
-/// blocking threads (lab.24 lane A). Admission is quota + slug
-/// claim + store lease/freeze persistence: synchronous store work
-/// that used to run on the async connection task, so a hung store
-/// (external writer lock, stalled disk under `synchronous=FULL`)
-/// held the handshake permit past the overall deadline and could
-/// block async workers. Admission now runs via `spawn_blocking`
-/// under this gate and shares the overall handshake deadline;
-/// on timeout the client is refused fail-closed (transient
-/// `internal`, retry with backoff), the handshake permit is
-/// released, and a reaper rolls back a late-completing claim.
-/// The store serialises on one connection mutex, so 32 concurrent
-/// admissions already far exceed the serialisation point — more
-/// would only queue blocking threads. Excess admissions queue
-/// asynchronously (bounded by the handshake pool) until their
-/// deadline, never as unbounded blocking tasks. Not
-/// operator-configurable in this lane.
-pub const MAX_CONCURRENT_ADMISSIONS: usize = 32;
+/// Default concurrent blocking-store tasks admitted by the gate
+/// (lab.24 lane A, operator-configurable since lab.25). The gate
+/// bounds every synchronous store task run off async workers:
+/// post-Hello admission, session cleanup, auth-reload and quota
+/// background refresh, and the session-open audit write. The store
+/// serialises on one connection mutex, so 32 already far exceed
+/// the serialisation point — more would only queue blocking
+/// threads. CLI: `serve --ws-max-admissions <n>`.
+pub const DEFAULT_MAX_CONCURRENT_ADMISSIONS: usize = 32;
+/// Hard cap on [`BrokerConfig::max_concurrent_admissions`],
+/// however configured (lab.25): no operator value can turn the
+/// blocking-store gate effectively unbounded, and 0 is never
+/// unlimited. Excess work queues asynchronously (admission and
+/// cleanup, bounded by the handshake/session pools) or defers
+/// with a counter (auth reload, quota scrape) — never as
+/// unbounded blocking tasks.
+pub const MAX_CONCURRENT_ADMISSIONS: usize = 128;
 
 /// One operator-issued token as stored by the broker: hash only, never the
 /// raw token.
@@ -428,6 +427,16 @@ pub struct BrokerConfig {
     /// `1..=MAX_CONCURRENT_HANDSHAKES`; 0 is never unlimited.
     /// CLI: `serve --ws-max-handshakes <n>`.
     pub max_concurrent_handshakes: usize,
+    /// Concurrent blocking-store tasks admitted by the gate
+    /// (lab.25): post-Hello admission, session cleanup, auth
+    /// reload-on-miss and quota background refresh, and the
+    /// session-open audit write all run synchronous store work
+    /// off async workers under this bound, so a hung store cannot
+    /// accumulate unbounded blocking threads or hold a
+    /// handshake/session permit or a scrape hostage. Must be
+    /// within `1..=MAX_CONCURRENT_ADMISSIONS`; 0 is never
+    /// unlimited. CLI: `serve --ws-max-admissions <n>`.
+    pub max_concurrent_admissions: usize,
     /// Explicit dev escape hatch: allow plain WS on a non-loopback bind.
     /// Never set this in production; a warning is logged when it takes effect.
     pub allow_plain_dev: bool,
@@ -542,6 +551,7 @@ impl std::fmt::Debug for BrokerConfig {
             .field("tokens", &self.tokens.len())
             .field("max_sessions", &self.max_sessions)
             .field("max_concurrent_handshakes", &self.max_concurrent_handshakes)
+            .field("max_concurrent_admissions", &self.max_concurrent_admissions)
             .field("store", &self.store.is_some())
             .field("dashboard", &self.dashboard.is_some())
             .field("dns_resolver", &self.dns_resolver.is_some())
@@ -569,6 +579,7 @@ impl Default for BrokerConfig {
             limits: Limits::default(),
             max_sessions: 1024,
             max_concurrent_handshakes: DEFAULT_MAX_CONCURRENT_HANDSHAKES,
+            max_concurrent_admissions: DEFAULT_MAX_CONCURRENT_ADMISSIONS,
             allow_plain_dev: false,
             ping_interval: Duration::from_secs(20),
             pong_deadline: Duration::from_secs(10),
@@ -1308,6 +1319,17 @@ pub(crate) struct BrokerState {
     /// actually finishes, so a hung store cannot accumulate
     /// unbounded blocking tasks behind released handshakes.
     admission_semaphore: Arc<Semaphore>,
+    /// Configured blocking-store gate capacity (clamped), for
+    /// metrics/doctor occupancy: in-use = capacity - available.
+    admission_gate_capacity: usize,
+    /// Last quota usage read for metrics/doctor + when (lab.25):
+    /// scrapes serve this cache and refresh only by try-read or
+    /// gated background work, never by queueing on the store.
+    quota_cache: Mutex<Option<(std::time::Instant, Vec<QuotaUsage>)>>,
+    /// One background quota refresh at a time (lab.25).
+    quota_refresh_running: AtomicBool,
+    /// One deferred background auth reload at a time (lab.25).
+    auth_reload_running: AtomicBool,
     public_semaphore: Arc<Semaphore>,
     stats: Arc<StatsInner>,
     next_owner: AtomicU64,
@@ -1642,7 +1664,7 @@ impl BrokerState {
     /// failure. Reloads are single-flight and version-gated (see
     /// [`AuthReloadState`]), so a guessing flood against an unchanged
     /// store performs no store reads beyond the first.
-    fn authenticate_with_reload(&self, presented: &Token) -> Option<TokenRecord> {
+    fn authenticate_with_reload(self: &Arc<Self>, presented: &Token) -> Option<TokenRecord> {
         if let Some(record) = self.authenticate(presented) {
             return Some(record);
         }
@@ -1662,12 +1684,77 @@ impl BrokerState {
         })
     }
 
-    fn reload_tokens_on_auth_miss(&self) {
+    /// Non-queueing marker read (lab.25): outer `None` = the
+    /// store connection mutex is contended by a hung store user;
+    /// inner value is the marker as in [`Self::token_store_marker`].
+    fn token_store_marker_try(&self) -> Option<Option<TokenStoreMarker>> {
+        if let Some(store) = &self.store {
+            return store
+                .try_data_version()
+                .map(|r| r.ok().map(TokenStoreMarker::Db));
+        }
+        Some(self.token_store_marker())
+    }
+
+    /// Bounded reload-on-auth-miss (lab.25). This runs inside the
+    /// synchronous WS upgrade callback on an async task, where
+    /// the overall handshake deadline cannot cancel it: queueing
+    /// on the single-flight lock or the store connection mutex
+    /// behind a hung admission/cleanup held the handshake permit
+    /// and an async worker for whole busy-timeout rounds
+    /// (measured 4.8 s). Now the inline reload only runs when
+    /// both locks are immediately available (try-lock, no
+    /// queueing); on contention the miss is refused uniformly
+    /// (401, fail-closed), counted as deferred, and one gated
+    /// background reload picks the change up for the next retry
+    /// or the serve poll. A just-created token arriving exactly
+    /// while the store is contended therefore gets one 401 —
+    /// the named trade for never holding a permit/worker hostage.
+    fn reload_tokens_on_auth_miss(self: &Arc<Self>) {
         if self.store.is_none() && self.token_store_file.is_none() {
             return;
         }
-        // Single-flight: concurrent misses serialise here; waiters
-        // then see the loaded version and skip their own load.
+        let Ok(mut state) = self.auth_reload.try_lock() else {
+            self.defer_auth_reload();
+            return;
+        };
+        let Some(marker) = self.token_store_marker_try() else {
+            drop(state);
+            self.defer_auth_reload();
+            return;
+        };
+        if marker.is_some() && marker == state.loaded_marker {
+            return;
+        }
+        if let Some((failed_marker, at)) = state.failed {
+            if failed_marker == marker && at.elapsed() < AUTH_RELOAD_FAILURE_THROTTLE {
+                return;
+            }
+        }
+        let loaded = match (&self.store, &self.token_store_file) {
+            (Some(store), _) => match store.try_list_tokens(false) {
+                Some(loaded) => loaded,
+                None => {
+                    drop(state);
+                    self.defer_auth_reload();
+                    return;
+                }
+            },
+            (None, Some(path)) => load_token_store(path),
+            (None, None) => return,
+        };
+        state.loads += 1;
+        self.apply_auth_reload(&mut state, marker, loaded);
+    }
+
+    /// Full blocking reload for the deferred background task
+    /// (lab.25): same single-flight/version/throttle contract,
+    /// but queueing is fine here — it runs on a blocking thread
+    /// under the admission gate, holding no permit or worker.
+    fn reload_tokens_on_auth_miss_blocking(&self) {
+        if self.store.is_none() && self.token_store_file.is_none() {
+            return;
+        }
         let mut state = self.auth_reload.lock().unwrap();
         let marker = self.token_store_marker();
         if marker.is_some() && marker == state.loaded_marker {
@@ -1684,6 +1771,15 @@ impl BrokerState {
             (None, Some(path)) => load_token_store(path),
             (None, None) => return,
         };
+        self.apply_auth_reload(&mut state, marker, loaded);
+    }
+
+    fn apply_auth_reload(
+        &self,
+        state: &mut AuthReloadState,
+        marker: Option<TokenStoreMarker>,
+        loaded: Result<Vec<TokenRecord>, BrokerError>,
+    ) {
         match loaded {
             Ok(records) => {
                 // Authoritative sync, exactly like the serve poll:
@@ -1704,6 +1800,38 @@ impl BrokerState {
                 state.failed = Some((marker, std::time::Instant::now()));
             }
         }
+    }
+
+    /// Count one deferred auth reload and schedule the single
+    /// gated background reload (lab.25). Extra deferrals while
+    /// one is already queued/running only move the counter.
+    fn defer_auth_reload(self: &Arc<Self>) {
+        self.metrics.inc_auth_reload_deferred();
+        if self.auth_reload_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.auth_reload_running.store(false, Ordering::SeqCst);
+            return;
+        };
+        let state = self.clone();
+        handle.spawn(async move {
+            // Queue asynchronously for a gate permit: bounded
+            // blocking threads even if the store never recovers.
+            if let Ok(_gate_permit) = state.admission_semaphore.clone().acquire_owned().await {
+                let blocking = state.clone();
+                if tokio::task::spawn_blocking(move || {
+                    blocking.reload_tokens_on_auth_miss_blocking();
+                })
+                .await
+                .is_err()
+                {
+                    state.metrics.inc_store_task_failure();
+                    eprintln!("tunnello-broker: WARNING deferred auth reload task failed");
+                }
+            }
+            state.auth_reload_running.store(false, Ordering::SeqCst);
+        });
     }
 
     /// Persist the freeze table if a freeze file is configured. Best
@@ -2006,22 +2134,113 @@ impl BrokerState {
             .collect()
     }
 
+    /// Non-queueing quota usage (lab.25): `None` when the store
+    /// connection mutex is contended. Limits come from the
+    /// in-memory token set (kept current by the serve poll and
+    /// auth reload); usage rows are a try-read.
+    fn quota_usage_vec_try(&self) -> Option<Vec<QuotaUsage>> {
+        let usage = match &self.store {
+            Some(store) => {
+                let period = utc_period(now_unix_secs());
+                match store.try_list_usage(&period)? {
+                    Ok(rows) => rows.into_iter().collect::<HashMap<String, Usage>>(),
+                    Err(_) => HashMap::new(),
+                }
+            }
+            None => HashMap::new(),
+        };
+        let tokens = self.tokens.read().unwrap();
+        Some(
+            tokens
+                .iter()
+                .filter(|r| !r.is_revoked())
+                .map(|r| QuotaUsage {
+                    used_bytes: usage.get(&r.id).map(|u| u.total()).unwrap_or(0),
+                    limit_bytes: r.limits.monthly_bytes,
+                })
+                .collect(),
+        )
+    }
+
+    /// Quota usage for a metrics/doctor scrape (lab.25 bounded
+    /// wait): fresh cache (<1 s) as-is; older cache refreshes
+    /// inline only by try-read; on store contention the scrape
+    /// serves the stale cache (counted, doctor names it) and one
+    /// gated background refresh catches up. A scrape therefore
+    /// never queues behind a hung store (measured 9.6 s before).
+    /// With no cache yet and a contended store it returns an
+    /// empty stale result rather than inventing numbers.
+    fn quota_usage_cached(self: &Arc<Self>) -> (Vec<QuotaUsage>, bool) {
+        const QUOTA_CACHE_TTL: Duration = Duration::from_secs(1);
+        {
+            let cache = self.quota_cache.lock().unwrap();
+            if let Some((at, usage)) = &*cache {
+                if at.elapsed() < QUOTA_CACHE_TTL {
+                    return (usage.clone(), false);
+                }
+            }
+        }
+        if let Some(usage) = self.quota_usage_vec_try() {
+            *self.quota_cache.lock().unwrap() = Some((std::time::Instant::now(), usage.clone()));
+            return (usage, false);
+        }
+        self.metrics.inc_quota_stale();
+        self.spawn_quota_refresh();
+        let cache = self.quota_cache.lock().unwrap();
+        match &*cache {
+            Some((_, usage)) => (usage.clone(), true),
+            None => (Vec::new(), true),
+        }
+    }
+
+    /// One gated background quota refresh (lab.25): a plain
+    /// thread (scrapes also arrive off-runtime, e.g. dashboard
+    /// and handle calls) holding a gate permit obtained by
+    /// try-acquire — if the gate is saturated the refresh is
+    /// skipped and the next stale scrape retries, so blocking
+    /// threads stay bounded by the gate either way.
+    fn spawn_quota_refresh(self: &Arc<Self>) {
+        if self.quota_refresh_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let state = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tunnello-quota-refresh".to_string())
+            .spawn(move || {
+                if let Ok(_gate_permit) = state.admission_semaphore.clone().try_acquire_owned() {
+                    let usage = state.quota_usage_vec();
+                    *state.quota_cache.lock().unwrap() = Some((std::time::Instant::now(), usage));
+                }
+                state.quota_refresh_running.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.quota_refresh_running.store(false, Ordering::SeqCst);
+            self.metrics.inc_store_task_failure();
+        }
+    }
+
     /// Handshake-pool occupancy + storm counters for
     /// metrics/doctor (lab.24 lane A). Atomics/semaphore only —
     /// never touches the store, so it stays readable while the
     /// store is the thing that is hung.
     pub(crate) fn handshake_pool_status(&self) -> HandshakePoolStatus {
         let available = self.handshake_semaphore.available_permits();
+        let gate_available = self.admission_semaphore.available_permits();
         HandshakePoolStatus {
             capacity: self.handshake_pool_capacity as u64,
             in_use: self.handshake_pool_capacity.saturating_sub(available) as u64,
             rejected_total: self.metrics.handshake_pool_rejected_total(),
             admission_timeouts_total: self.metrics.handshake_admission_timeouts_total(),
+            admission_gate_capacity: self.admission_gate_capacity as u64,
+            admission_gate_in_use: self.admission_gate_capacity.saturating_sub(gate_available)
+                as u64,
+            auth_reload_deferred_total: self.metrics.auth_reload_deferred_total(),
+            quota_stale_total: self.metrics.quota_stale_total(),
         }
     }
 
-    pub(crate) fn doctor_report(&self) -> DoctorReport {
-        let usage = self.quota_usage_vec();
+    pub(crate) fn doctor_report(self: &Arc<Self>) -> DoctorReport {
+        let (usage, quota_stale) = self.quota_usage_cached();
         run_doctor(&DoctorInputs {
             now_unix: now_unix_secs(),
             // Worst (soonest-expiring) serving certificate across all
@@ -2030,6 +2249,7 @@ impl BrokerState {
             cert_expected: self.tls_configured,
             cert_reload_error: self.cert_watch.any_reload_error(),
             quota: &usage,
+            quota_stale,
             store: if self.store.is_some() {
                 StoreStatus::Ok
             } else {
@@ -2044,15 +2264,21 @@ impl BrokerState {
 
     /// Refresh gauges from live state before a metrics/health render
     /// or dashboard page, so exposition can never drift from reality.
-    pub(crate) fn refresh_obs(&self) {
-        // Pool gauge first: it is semaphore/atomics only, so a
-        // scrape still records saturation even if the store-backed
-        // quota refresh below is slow (lab.24 lane A).
+    pub(crate) fn refresh_obs(self: &Arc<Self>) {
+        // Pool + gate gauges first: semaphore/atomics only, so a
+        // scrape still records saturation while the store is the
+        // thing that is hung (lab.24 lane A, lab.25 gate).
         let pool = self.handshake_pool_status();
         self.metrics.set_handshake_pool(pool.capacity, pool.in_use);
+        self.metrics
+            .set_admission_gate(pool.admission_gate_capacity, pool.admission_gate_in_use);
         let stats = self.stats_snapshot();
         self.metrics.set_active_sessions(stats.sessions as u64);
-        let counts = quota_counts(&self.quota_usage_vec(), &DoctorThresholds::default());
+        // Quota from the bounded-wait cache (lab.25): a scrape
+        // never queues behind a hung store; stale counts are
+        // served and counted until the background refresh lands.
+        let (usage, _quota_stale) = self.quota_usage_cached();
+        let counts = quota_counts(&usage, &DoctorThresholds::default());
         self.metrics
             .set_quota_accounts(counts.ok, counts.warning, counts.exhausted);
         // Certificate expiry gauge = worst serving cert; health is
@@ -2687,6 +2913,15 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
              (fail-closed, 0 is not unlimited)"
         )));
     }
+    if config.max_concurrent_admissions == 0
+        || config.max_concurrent_admissions > MAX_CONCURRENT_ADMISSIONS
+    {
+        return Err(BrokerError::Config(format!(
+            "max_concurrent_admissions must be within \
+             1..={MAX_CONCURRENT_ADMISSIONS} \
+             (fail-closed, 0 is not unlimited)"
+        )));
+    }
     if config.slug_freeze > MAX_SLUG_FREEZE {
         return Err(BrokerError::Config(format!(
             "slug_freeze exceeds maximum {} days",
@@ -3146,10 +3381,15 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
             .clamp(1, MAX_CONCURRENT_HANDSHAKES),
         admission_semaphore: Arc::new(Semaphore::new(
             config
-                .max_concurrent_handshakes
-                .clamp(1, MAX_CONCURRENT_HANDSHAKES)
-                .min(MAX_CONCURRENT_ADMISSIONS),
+                .max_concurrent_admissions
+                .clamp(1, MAX_CONCURRENT_ADMISSIONS),
         )),
+        admission_gate_capacity: config
+            .max_concurrent_admissions
+            .clamp(1, MAX_CONCURRENT_ADMISSIONS),
+        quota_cache: Mutex::new(None),
+        quota_refresh_running: AtomicBool::new(false),
+        auth_reload_running: AtomicBool::new(false),
         public_semaphore: Arc::new(Semaphore::new(4096)),
         stats: Arc::new(StatsInner {
             bytes_in: AtomicU64::new(0),
@@ -3615,7 +3855,7 @@ fn http_error_response(status: StatusCode, body: &str) -> ErrorResponse {
 async fn handle_ws_conn<S>(
     stream: S,
     peer: SocketAddr,
-    _permit: OwnedSemaphorePermit,
+    session_permit: OwnedSemaphorePermit,
     handshake_permit: OwnedSemaphorePermit,
     handshake_deadline: tokio::time::Instant,
     state: Arc<BrokerState>,
@@ -3947,6 +4187,7 @@ async fn handle_ws_conn<S>(
             // a session whose quota/slug state is unknown.
             drop(gate_permit);
             state.metrics.inc_session(SessionResult::InternalError);
+            state.metrics.inc_store_task_failure();
             eprintln!("tunnello-broker: WARNING admission task failed; refusing session");
             reject("internal", "admission failed; retry with backoff");
             drop(handshake_permit);
@@ -3982,8 +4223,9 @@ async fn handle_ws_conn<S>(
                     }
                     Ok(_) => {}
                     Err(_) => {
+                        reaper_state.metrics.inc_store_task_failure();
                         eprintln!(
-                            "tunnello-broker: WARNING late admission task failed;                              lease expiry bounds any residue"
+                            "tunnello-broker: WARNING late admission task failed; lease expiry bounds any residue"
                         );
                     }
                 }
@@ -4086,8 +4328,12 @@ async fn handle_ws_conn<S>(
                 tokio::spawn(tcp_accept_loop(listener, session.clone(), state.clone()));
             }
             _ => {
-                cleanup_session(&state, &session);
+                // Lab.25: permits return before cleanup; its
+                // store work runs gated off the async task.
                 reject("internal", "could not allocate a TCP port");
+                drop(handshake_permit);
+                drop(session_permit);
+                cleanup_session(&state, &session).await;
                 let _ = timeout(Duration::from_secs(2), writer).await;
                 return;
             }
@@ -4106,8 +4352,10 @@ async fn handle_ws_conn<S>(
     let ack_frame = match Frame::json(Opcode::HelloAck, 0, &ack) {
         Ok(f) => f,
         Err(_) => {
-            cleanup_session(&state, &session);
             let _ = outbound_tx.try_send(Outbound::CloseAfterFlush);
+            drop(handshake_permit);
+            drop(session_permit);
+            cleanup_session(&state, &session).await;
             let _ = timeout(Duration::from_secs(2), writer).await;
             return;
         }
@@ -4121,8 +4369,10 @@ async fn handle_ws_conn<S>(
         .map(|r| r.is_err())
         .unwrap_or(true)
     {
-        cleanup_session(&state, &session);
         session.request_close();
+        drop(handshake_permit);
+        drop(session_permit);
+        cleanup_session(&state, &session).await;
         let _ = timeout(Duration::from_secs(2), writer).await;
         return;
     }
@@ -4136,14 +4386,36 @@ async fn handle_ws_conn<S>(
         .observe_handshake_duration(handshake_started.elapsed().as_secs_f64());
     // Handshake complete: release the pool permit before the
     // audit write so a slow store cannot hold pool capacity
-    // hostage to bookkeeping (lab.24 lane A). The session permit
-    // alone bounds the established session from here.
+    // hostage to bookkeeping (lab.24 lane A). The audit itself
+    // runs gated on a blocking thread (lab.25), detached so a
+    // hung store delays neither the session nor its teardown;
+    // a panic there is counted, never silent. The session
+    // permit alone bounds the established session from here.
     drop(handshake_permit);
-    state.audit(
-        "session_open",
-        Some(&record.id),
-        &format!("tunnels={kinds:?}"),
-    );
+    {
+        let audit_state = state.clone();
+        let token_id = record.id.clone();
+        let detail = format!("tunnels={kinds:?}");
+        tokio::spawn(async move {
+            if let Ok(_gate_permit) = audit_state
+                .admission_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+            {
+                let blocking = audit_state.clone();
+                if tokio::task::spawn_blocking(move || {
+                    blocking.audit("session_open", Some(&token_id), &detail);
+                })
+                .await
+                .is_err()
+                {
+                    audit_state.metrics.inc_store_task_failure();
+                    eprintln!("tunnello-broker: WARNING session_open audit task failed");
+                }
+            }
+        });
+    }
     run_session(
         session.clone(),
         ws_read,
@@ -4152,7 +4424,13 @@ async fn handle_ws_conn<S>(
     )
     .await;
 
-    cleanup_session(&state, &session);
+    // Session over: its permit returns before cleanup (lab.25)
+    // so a hung store cannot hold session capacity hostage;
+    // the quota slot is still released exactly once inside
+    // cleanup, and shutdown drain still awaits this task, so
+    // the freeze persist lands before shutdown returns.
+    drop(session_permit);
+    cleanup_session(&state, &session).await;
     // Let a queued Error/Close flush, but never hang on a dead client.
     if timeout(Duration::from_secs(2), writer).await.is_err() {
         session.request_close();
@@ -4319,7 +4597,21 @@ fn rollback_late_admission(
     state.quota.release_session(quota_runtime);
 }
 
-fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>) {
+/// Session teardown (lab.25): the fast in-memory part runs
+/// immediately on the connection task — session map removal,
+/// shutdown signal, stream close, active-session gauge — while
+/// every store touch (lease release, registry freeze, freeze
+/// persist, quota flush, audit) runs on a blocking thread under
+/// the admission gate. Callers release the handshake and
+/// session permits before awaiting this, so a hung store holds
+/// neither permit nor an async worker; the connection task
+/// itself still awaits completion, so shutdown drain keeps its
+/// SEC-10 guarantee (freeze persisted before shutdown returns).
+/// Exactly once via the session claim flag.
+async fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>) {
+    if !session.claim_cleanup() {
+        return;
+    }
     {
         let mut sessions = state.sessions.lock().unwrap();
         if sessions
@@ -4330,9 +4622,50 @@ fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>) {
             sessions.remove(&session.slug);
         }
     }
-    // Wave 6 HA: drop our slug lease first (only if still ours — a
-    // fenced session must not delete the new owner's row), then the
-    // local release freezes the slug for other tokens (SEC-10).
+    session.signal_shutdown();
+    session.close_all_streams();
+    let release_quota = session.release_quota_once();
+    if release_quota {
+        state.metrics.session_closed();
+    }
+    // Queue asynchronously for a gate permit: a saturated gate
+    // (hung store) queues connection tasks, never blocking
+    // threads, and each queued cleanup is one already-ended
+    // session bounded by the session pool.
+    let gate_permit = match state.admission_semaphore.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            // Semaphore closed (never in practice): count it
+            // rather than silently losing the store cleanup.
+            state.metrics.inc_store_task_failure();
+            eprintln!("tunnello-broker: WARNING cleanup gate closed; store cleanup skipped");
+            return;
+        }
+    };
+    let blocking_state = state.clone();
+    let blocking_session = session.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let _gate_permit = gate_permit;
+        cleanup_session_blocking(&blocking_state, &blocking_session, release_quota);
+    })
+    .await;
+    if joined.is_err() {
+        state.metrics.inc_store_task_failure();
+        eprintln!("tunnello-broker: WARNING cleanup task failed; lease expiry bounds any residue");
+    }
+}
+
+/// Blocking store half of [`cleanup_session`] (lab.25), in the
+/// original order: drop our slug lease first (only if still
+/// ours — a fenced session must not delete the new owner's
+/// row), then the local release freezes the slug for other
+/// tokens (SEC-10), persist the freeze, release the quota slot
+/// (usage flush) and audit the close.
+fn cleanup_session_blocking(
+    state: &Arc<BrokerState>,
+    session: &Arc<SessionHandle>,
+    release_quota: bool,
+) {
     if let Some(store) = &state.store {
         if let Err(e) = store.release_slug_lease(&session.slug, &state.broker_id, session.owner) {
             eprintln!("tunnello-broker: WARNING cannot release ha slug lease: {e}");
@@ -4346,13 +4679,10 @@ fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>) {
     // The released slug just entered the freeze table; persist it so the
     // freeze survives a broker restart (SEC-10).
     state.persist_slug_freeze();
-    if session.release_quota_once() {
-        state.metrics.session_closed();
+    if release_quota {
         state.quota.release_session(&session.quota);
         state.audit("session_close", Some(&session.token_id), "");
     }
-    session.signal_shutdown();
-    session.close_all_streams();
 }
 
 /// Read frames until the first `Hello`, with a deadline. WebSocket-level
