@@ -17,13 +17,14 @@ use tunnello_broker::{
     load_slug_list_file, load_token_store, load_token_store_or_empty, now_unix_secs,
     read_secret_file, restore_snapshot, save_slug_freeze_file, save_token_store,
     slug_freeze_path_for_store, start_broker, token_store_fingerprint, upsert_frozen_slug,
-    utc_period, validate_fixed_slug_policy, AccountStatus, BrokerConfig, CustomDomainTlsConfig,
-    DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig, PortalWebauthnConfig,
-    PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord,
-    TokenStore, TotpConfig, TunnelKind, UdpLimits, DEFAULT_AUDIT_RETENTION_DAYS,
-    DEFAULT_SLUG_FREEZE, MAX_ADMIN_CONNECTIONS, MAX_BROKER_SESSIONS, MAX_CONCURRENT_ADMISSIONS,
-    MAX_CONCURRENT_HANDSHAKES, MAX_PUBLIC_CONNECTIONS, MAX_PUBLIC_IDLE_TIMEOUT,
-    MAX_PUBLIC_MAX_CONCURRENT_PER_IP, MAX_SECRET_FILE_BYTES, MAX_STREAMS, MAX_TUNNELS,
+    utc_period, validate_fixed_slug_policy, AccountStatus, BrokerConfig, BrokerHandle,
+    CustomDomainTlsConfig, DashboardConfig, FrozenSlug, HaConfig, Limits, NewToken, OidcConfig,
+    PortalWebauthnConfig, PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role,
+    TlsConfig, TokenRecord, TokenStore, TotpConfig, TunnelKind, UdpLimits,
+    DEFAULT_AUDIT_RETENTION_DAYS, DEFAULT_SLUG_FREEZE, MAX_ADMIN_CONNECTIONS, MAX_BROKER_SESSIONS,
+    MAX_CONCURRENT_ADMISSIONS, MAX_CONCURRENT_HANDSHAKES, MAX_PUBLIC_CONNECTIONS,
+    MAX_PUBLIC_IDLE_TIMEOUT, MAX_PUBLIC_MAX_CONCURRENT_PER_IP, MAX_SECRET_FILE_BYTES, MAX_STREAMS,
+    MAX_TUNNELS,
 };
 
 fn usage() -> &'static str {
@@ -673,6 +674,7 @@ fn checked_args(command: &str, sub: Option<&str>, raw: &[String]) -> Result<Args
     Ok(args)
 }
 
+#[derive(Clone)]
 enum Backend {
     Db(TokenStore),
     Json(PathBuf),
@@ -2503,6 +2505,141 @@ fn parse_admin_max_connections_flag(args: &Args) -> Result<Option<usize>, String
     }
 }
 
+/// Serve store-poll cadence (lab.28 lane A): CLI token/quota/domain
+/// changes take effect within one interval.
+const SERVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Deadline for one serve-poll reload (lab.28 lane A). The reload
+/// itself (store list / JSON load + fingerprint + `replace_tokens`
+/// plus custom-domain refresh) is synchronous file/SQLite work; it
+/// used to run inline on the async serve task every 500 ms, so a
+/// hanging store (stalled filesystem, snapshot-mutex queue) pinned
+/// a runtime worker and starved health/ctrl-c/SIGHUP sharing it —
+/// measured red: a 1.9 s FIFO token-store load advanced a 50 ms
+/// health ticker 0 ticks on a 1-worker runtime. The reload now
+/// runs on a blocking thread under a single-flight gate with this
+/// deadline: on timeout/panic the previous token/domain set keeps
+/// serving (fail-closed, same as a failed reload), and later ticks
+/// skip — never queue a second reload — until the blocking work
+/// truly finishes and releases the gate permit it owns. A reload
+/// that completes after the deadline may still apply its set;
+/// the next tick then re-reads and re-applies idempotently.
+const SERVE_POLL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ServePollOutcome<T> {
+    Completed(T),
+    /// A previous reload is still running; this tick was skipped
+    /// without queueing another blocking reload.
+    SkippedBusy,
+    /// Deadline hit; the blocking reload keeps the gate permit
+    /// until it finishes, so following ticks skip.
+    TimedOut,
+    /// Blocking task panicked or was cancelled.
+    Failed,
+}
+
+/// Run one synchronous serve-poll reload bounded: single-flight
+/// gate (permit moves into the blocking task, so a deadline or a
+/// dropped future never releases it early), `spawn_blocking`, and a
+/// deadline. It never blocks the async worker.
+async fn run_serve_poll_bounded<T, F>(
+    gate: &std::sync::Arc<tokio::sync::Semaphore>,
+    deadline: std::time::Duration,
+    work: F,
+) -> ServePollOutcome<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = match gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return ServePollOutcome::SkippedBusy,
+    };
+    let join = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    match tokio::time::timeout(deadline, join).await {
+        Ok(Ok(value)) => ServePollOutcome::Completed(value),
+        Ok(Err(_)) => ServePollOutcome::Failed,
+        Err(_) => ServePollOutcome::TimedOut,
+    }
+}
+
+/// State the serve poll carries between ticks.
+#[derive(Clone, Default)]
+struct ServePollState {
+    fingerprint: String,
+    domain_count: usize,
+}
+
+fn token_fingerprint(records: &[TokenRecord]) -> String {
+    serde_json::to_string(records).unwrap_or_default()
+}
+
+/// Baseline poll state at serve startup (blocking; call only via
+/// [`run_serve_poll_bounded`]).
+fn serve_poll_initial(backend: &Backend, broker: &BrokerHandle) -> ServePollState {
+    ServePollState {
+        domain_count: broker.refresh_custom_domains().unwrap_or(0),
+        fingerprint: match backend {
+            Backend::Db(store) => store
+                .list_tokens(false)
+                .map(|r| token_fingerprint(&r))
+                .unwrap_or_default(),
+            Backend::Json(path) => token_store_fingerprint(path),
+        },
+    }
+}
+
+/// One serve-poll reload (blocking; call only via
+/// [`run_serve_poll_bounded`]). A failed reload keeps the previous
+/// set and the previous state, so the next tick retries.
+fn serve_poll_work(
+    backend: &Backend,
+    broker: &BrokerHandle,
+    mut state: ServePollState,
+) -> ServePollState {
+    let loaded = match backend {
+        Backend::Db(store) => store.list_tokens(false).map_err(|e| e.to_string()),
+        Backend::Json(path) => load_token_store(path).map_err(|e| e.to_string()),
+    };
+    match loaded {
+        Ok(records) => {
+            let current = match backend {
+                Backend::Db(_) => token_fingerprint(&records),
+                Backend::Json(path) => token_store_fingerprint(path),
+            };
+            if current != state.fingerprint {
+                state.fingerprint = current;
+                eprintln!(
+                    "tunnello-broker: token store reloaded ({} token(s))",
+                    records.len()
+                );
+                broker.replace_tokens(records);
+            }
+        }
+        Err(e) => {
+            eprintln!("tunnello-broker: token store reload failed, keeping previous set: {e}")
+        }
+    }
+    // Custom-domain routing follows the store on the same poll:
+    // CLI add/verify/remove takes effect here, dashboard actions
+    // refresh immediately.
+    match broker.refresh_custom_domains() {
+        Ok(count) if count != state.domain_count => {
+            state.domain_count = count;
+            eprintln!("tunnello-broker: custom domains reloaded ({count} verified)");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("tunnello-broker: custom domain reload failed, keeping previous set: {e}")
+        }
+    }
+    state
+}
+
 async fn serve(args: &Args) -> Result<(), String> {
     // SIGHUP = reload TLS certificates now (lab.14): the export hook
     // signals after both renames instead of waiting for the 30 s file
@@ -2896,15 +3033,56 @@ async fn serve(args: &Args) -> Result<(), String> {
     // Poll the store so `token create/revoke/rotate` and `quota set`
     // against a running broker take effect promptly (revoke/rotate close
     // live sessions, SEC-04). A failed reload keeps the previous set.
-    let fingerprint =
-        |records: &[TokenRecord]| -> String { serde_json::to_string(records).unwrap_or_default() };
-    let mut last_domain_count = broker.refresh_custom_domains().unwrap_or(0);
-    let mut last_fingerprint = match &backend {
-        Backend::Db(store) => store
-            .list_tokens(false)
-            .map(|r| fingerprint(&r))
-            .unwrap_or_default(),
-        Backend::Json(path) => token_store_fingerprint(path),
+    // Lab.28 lane A: the reload is synchronous store/file work, so it
+    // runs bounded on a blocking thread (single-flight gate +
+    // deadline, fail-closed) in its own task — a hanging store can
+    // no longer pin an async worker or delay ctrl-c/SIGHUP/health.
+    let poll_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let poll_state = {
+        let backend = backend.clone();
+        let broker = broker.clone();
+        match run_serve_poll_bounded(&poll_gate, SERVE_POLL_DEADLINE, move || {
+            serve_poll_initial(&backend, &broker)
+        })
+        .await
+        {
+            ServePollOutcome::Completed(state) => state,
+            // Baseline unknown: the first tick reloads and applies
+            // the current set idempotently.
+            _ => ServePollState::default(),
+        }
+    };
+    let poll_task = {
+        let backend = backend.clone();
+        let broker = broker.clone();
+        tokio::spawn(async move {
+            let mut state = poll_state;
+            loop {
+                tokio::time::sleep(SERVE_POLL_INTERVAL).await;
+                let backend = backend.clone();
+                let broker = broker.clone();
+                let tick_state = state.clone();
+                match run_serve_poll_bounded(&poll_gate, SERVE_POLL_DEADLINE, move || {
+                    serve_poll_work(&backend, &broker, tick_state)
+                })
+                .await
+                {
+                    ServePollOutcome::Completed(next) => state = next,
+                    // Previous reload still running past its
+                    // deadline: skip without queueing another.
+                    ServePollOutcome::SkippedBusy => {}
+                    ServePollOutcome::TimedOut => eprintln!(
+                        "tunnello-broker: WARNING token store reload exceeded {}s deadline, \
+                         keeping previous set; further polls skip until it finishes",
+                        SERVE_POLL_DEADLINE.as_secs()
+                    ),
+                    ServePollOutcome::Failed => eprintln!(
+                        "tunnello-broker: WARNING token store reload task failed, \
+                         keeping previous set"
+                    ),
+                }
+            }
+        })
     };
     loop {
         tokio::select! {
@@ -2955,48 +3133,9 @@ async fn serve(args: &Args) -> Result<(), String> {
                     ),
                 }
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                let loaded = match &backend {
-                    Backend::Db(store) => store.list_tokens(false).map_err(|e| e.to_string()),
-                    Backend::Json(path) => load_token_store(path).map_err(|e| e.to_string()),
-                };
-                match loaded {
-                    Ok(records) => {
-                        let current = match &backend {
-                            Backend::Db(_) => fingerprint(&records),
-                            Backend::Json(path) => token_store_fingerprint(path),
-                        };
-                        if current != last_fingerprint {
-                            last_fingerprint = current;
-                            eprintln!(
-                                "tunnello-broker: token store reloaded ({} token(s))",
-                                records.len()
-                            );
-                            broker.replace_tokens(records);
-                        }
-                    }
-                    Err(e) => eprintln!(
-                        "tunnello-broker: token store reload failed, keeping previous set: {e}"
-                    ),
-                }
-                // Custom-domain routing follows the store on the same
-                // poll: CLI add/verify/remove takes effect here,
-                // dashboard actions refresh immediately.
-                match broker.refresh_custom_domains() {
-                    Ok(count) if count != last_domain_count => {
-                        last_domain_count = count;
-                        eprintln!(
-                            "tunnello-broker: custom domains reloaded ({count} verified)"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!(
-                        "tunnello-broker: custom domain reload failed, keeping previous set: {e}"
-                    ),
-                }
-            }
         }
     }
+    poll_task.abort();
     eprintln!("tunnello-broker: shutting down");
     broker.shutdown().await;
     Ok(())
@@ -3778,5 +3917,130 @@ mod public_bound_flag_tests {
             let bad = args(raw);
             assert!(validate_args("serve", None, &bad).is_err(), "{raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod serve_poll_bounded_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn one_worker_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Lab.28 lane A regression (red first: the same FIFO load run
+    /// synchronously on the async task advanced the ticker 0 ticks
+    /// in 1,878 ms): a hanging token-store load through the bounded
+    /// poll must leave the single async worker free for health.
+    #[test]
+    fn hanging_store_load_does_not_starve_async_health() {
+        let dir = std::env::temp_dir().join(format!("lab28-poll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("tokens.json");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let writer_path = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            std::fs::write(&writer_path, "[]").unwrap();
+        });
+        let rt = one_worker_runtime();
+        let ticks = Arc::new(AtomicU64::new(0));
+        let ticks2 = ticks.clone();
+        let (outcome_ok, ticks_during) = rt.block_on(async move {
+            let ticker = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    ticks2.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let before = ticks.load(Ordering::SeqCst);
+            let gate = Arc::new(tokio::sync::Semaphore::new(1));
+            let outcome = run_serve_poll_bounded(&gate, Duration::from_secs(10), move || {
+                load_token_store(&fifo).map(|records| records.len())
+            })
+            .await;
+            let during = ticks.load(Ordering::SeqCst) - before;
+            ticker.abort();
+            (
+                matches!(outcome, ServePollOutcome::Completed(Ok(0))),
+                during,
+            )
+        });
+        writer.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(outcome_ok, "bounded FIFO load should complete");
+        assert!(
+            ticks_during >= 10,
+            "async health starved during bounded poll: {ticks_during} ticks"
+        );
+    }
+
+    /// Deadline is fail-closed and the gate permit stays with the
+    /// blocking work past the deadline: the next tick skips instead
+    /// of queueing a second reload, and ticks resume only after
+    /// the work truly finishes.
+    #[test]
+    fn deadline_fails_closed_and_gate_held_until_work_ends() {
+        let rt = one_worker_runtime();
+        rt.block_on(async {
+            let gate = Arc::new(tokio::sync::Semaphore::new(1));
+            let runs = Arc::new(AtomicU64::new(0));
+            let runs2 = runs.clone();
+            let start = std::time::Instant::now();
+            let outcome = run_serve_poll_bounded(&gate, Duration::from_millis(200), move || {
+                runs2.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1200));
+                7
+            })
+            .await;
+            assert_eq!(outcome, ServePollOutcome::TimedOut);
+            assert!(
+                start.elapsed() < Duration::from_millis(800),
+                "deadline must return promptly, took {:?}",
+                start.elapsed()
+            );
+            // Still running past the deadline: skip, do not queue.
+            let runs3 = runs.clone();
+            let skipped = run_serve_poll_bounded(&gate, Duration::from_millis(200), move || {
+                runs3.fetch_add(1, Ordering::SeqCst);
+                8
+            })
+            .await;
+            assert_eq!(skipped, ServePollOutcome::SkippedBusy);
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "no second reload queued");
+            // After the blocking work finishes the gate frees.
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            let after = run_serve_poll_bounded(&gate, Duration::from_secs(5), || 9).await;
+            assert_eq!(after, ServePollOutcome::Completed(9));
+        });
+    }
+
+    /// A panicking reload fails closed and releases the gate.
+    #[test]
+    fn panicking_reload_fails_closed_and_releases_gate() {
+        let rt = one_worker_runtime();
+        rt.block_on(async {
+            let gate = Arc::new(tokio::sync::Semaphore::new(1));
+            let outcome = run_serve_poll_bounded(&gate, Duration::from_secs(5), || -> i32 {
+                panic!("simulated reload panic")
+            })
+            .await;
+            assert_eq!(outcome, ServePollOutcome::Failed);
+            let after = run_serve_poll_bounded(&gate, Duration::from_secs(5), || 3).await;
+            assert_eq!(after, ServePollOutcome::Completed(3));
+        });
     }
 }
