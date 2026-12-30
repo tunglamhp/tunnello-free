@@ -61,8 +61,9 @@ is configured). No inbound router ports, no static IP client-side.
 > against slowloris, an operator-configurable
 > per-session tunnel ceiling `--max-tunnels-per-session`
 > (default 2, hard cap 16, fail-closed; CLI-created tokens work
-> immediately via broker reload on auth miss; unknown/duplicate
-> flags across the whole CLI are refused —
+> immediately via broker reload on auth miss (except under store
+> contention: one 401, the next retry/poll catches up);
+> unknown/duplicate flags across the whole CLI are refused —
 > [docs/token-quota.md](docs/token-quota.md)),
 > an operator per-session stream ceiling
 > `--max-streams-per-session` (default 2,048 = protocol hard

@@ -58,7 +58,8 @@ router, không cần IP tĩnh phía client.
 > ([docs/dashboard.md](docs/dashboard.md)), trần tunnel mỗi phiên operator cấu hình
 > `--max-tunnels-per-session` (mặc định 2, trần cứng 16,
 > fail-closed; token tạo bằng CLI dùng ngay nhờ broker nạp lại
-> khi xác thực hụt; cờ lạ/trùng trên toàn CLI bị từ chối —
+> khi xác thực hụt (trừ đúng lúc store contended: một 401,
+> retry/poll kế bắt kịp); cờ lạ/trùng trên toàn CLI bị từ chối —
 > [docs/token-quota.md](docs/token-quota.md)),
 > trần stream mỗi phiên operator `--max-streams-per-session`
 > (mặc định 2.048 = trần cứng giao thức, chỉ hạ xuống được;
