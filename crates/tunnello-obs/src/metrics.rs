@@ -47,11 +47,11 @@ pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
 /// gauges, rejected/admission-timeout counters; lab.24 lane A) +
 /// blocking-store gate 5 (admission-gate capacity/in-use gauges,
 /// auth-reload-deferred/quota-stale/store-task-failure counters;
-/// lab.25)
-/// = 373. Only slots the broker actually
+/// lab.25) + admin handler gate 1 (rejected counter; lab.27)
+/// = 374. Only slots the broker actually
 /// configured ever render; the bound is the worst case at the
 /// custom-certificate configuration cap.
-pub const MAX_SERIES: usize = 114 + MAX_CERT_SLOT_SERIES;
+pub const MAX_SERIES: usize = 115 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -411,6 +411,12 @@ pub struct Metrics {
     auth_reload_deferred_total: AtomicU64,
     quota_stale_total: AtomicU64,
     store_task_failures_total: AtomicU64,
+    /// Dashboard/portal handler gate (lab.27): requests refused
+    /// fail-closed with 503 because the bounded blocking-handler
+    /// gate was full, its queue deadline passed, the handler
+    /// exceeded its execution deadline, or it panicked.
+    /// Aggregate only.
+    admin_gate_rejected_total: AtomicU64,
     request_duration: [Histogram; 3],
     handshake_duration: Histogram,
 }
@@ -446,6 +452,7 @@ impl Metrics {
             auth_reload_deferred_total: AtomicU64::new(0),
             quota_stale_total: AtomicU64::new(0),
             store_task_failures_total: AtomicU64::new(0),
+            admin_gate_rejected_total: AtomicU64::new(0),
             request_duration: [Histogram::new(), Histogram::new(), Histogram::new()],
             handshake_duration: Histogram::new(),
         }
@@ -632,6 +639,19 @@ impl Metrics {
         self.store_task_failures_total.load(Ordering::Relaxed)
     }
 
+    /// One dashboard/portal request refused fail-closed (503)
+    /// by the bounded handler gate (lab.27): gate full, queue
+    /// deadline, execution deadline, or handler panic. The
+    /// request never queued unbounded on an async worker.
+    pub fn inc_admin_gate_rejected(&self) {
+        self.admin_gate_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn admin_gate_rejected_total(&self) -> u64 {
+        self.admin_gate_rejected_total.load(Ordering::Relaxed)
+    }
+
     pub fn observe_request_duration(&self, protocol: Protocol, seconds: f64) {
         self.request_duration[protocol.idx()].observe(seconds);
     }
@@ -811,6 +831,12 @@ impl Metrics {
             "tunnello_store_task_failures_total {}\n",
             self.store_task_failures_total.load(Ordering::Relaxed)
         ));
+        out.push_str("# HELP tunnello_admin_gate_rejected_total Dashboard/portal requests refused 503 by the bounded handler gate.\n");
+        out.push_str("# TYPE tunnello_admin_gate_rejected_total counter\n");
+        out.push_str(&format!(
+            "tunnello_admin_gate_rejected_total {}\n",
+            self.admin_gate_rejected_total.load(Ordering::Relaxed)
+        ));
 
         let cert = self.cert_expiry_seconds.load(Ordering::Relaxed);
         if cert != i64::MIN {
@@ -986,6 +1012,7 @@ impl Metrics {
             auth_reload_deferred_total: self.auth_reload_deferred_total.load(Ordering::Relaxed),
             quota_stale_total: self.quota_stale_total.load(Ordering::Relaxed),
             store_task_failures_total: self.store_task_failures_total.load(Ordering::Relaxed),
+            admin_gate_rejected_total: self.admin_gate_rejected_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -1053,6 +1080,9 @@ pub struct MetricsSnapshot {
     pub auth_reload_deferred_total: u64,
     pub quota_stale_total: u64,
     pub store_task_failures_total: u64,
+    /// Dashboard/portal handler-gate refusals (lab.27).
+    /// Aggregate only, no tenant identity.
+    pub admin_gate_rejected_total: u64,
 }
 
 #[cfg(test)]
@@ -1187,6 +1217,8 @@ mod tests {
         m.inc_quota_stale();
         m.inc_quota_stale();
         m.inc_store_task_failure();
+        m.inc_admin_gate_rejected();
+        m.inc_admin_gate_rejected();
         let text = m.render_prometheus();
         assert!(
             text.contains("tunnello_admission_gate_capacity 32\n"),
@@ -1205,12 +1237,17 @@ mod tests {
             text.contains("tunnello_store_task_failures_total 1\n"),
             "{text}"
         );
+        assert!(
+            text.contains("tunnello_admin_gate_rejected_total 2\n"),
+            "{text}"
+        );
         let snap = m.snapshot();
         assert_eq!(snap.admission_gate_capacity, 32);
         assert_eq!(snap.admission_gate_in_use, 32);
         assert_eq!(snap.auth_reload_deferred_total, 1);
         assert_eq!(snap.quota_stale_total, 2);
         assert_eq!(snap.store_task_failures_total, 1);
+        assert_eq!(snap.admin_gate_rejected_total, 2);
     }
 
     #[test]

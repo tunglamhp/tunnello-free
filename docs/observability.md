@@ -28,7 +28,7 @@ crate `tunnello-obs` và cách broker/dashboard đã gắn nó: `/metrics`,
 Định dạng text exposition của Prometheus (0.0.4), render bằng
 `Metrics::render_prometheus()`. Mọi giá trị label lấy từ enum đóng
 trong code — không có API nhận label tự do — nên số series bị chặn cứng
-ở `MAX_SERIES = 373` bất kể số tenant/phiên. Label duy nhất không phải
+ở `MAX_SERIES = 374` bất kể số tenant/phiên. Label duy nhất không phải
 enum là `version` trên `tunnello_build_info`, lấy từ hằng số biên dịch
 và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. Label
 `slot` của gauge generation theo slot (lab.17 lane B) cũng là enum đóng:
@@ -36,7 +36,7 @@ và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. L
 `https-custom-<chỉ số>` theo thứ tự cấu hình của operator (không bao
 giờ là tên miền khách), chỉ số bị chặn cứng 256 ngay trong module
 metrics — setter từ chối chỉ số từ 256 trở lên và không tạo series —
-nên trần 373 = 114 series cố định (gồm nhãn protocol `udp` lab.18, 4 series pool bắt tay lab.24 và 5 series cổng store lab.25) + tối đa 259 series slot (3 cố định + 256
+nên trần 374 = 115 series cố định (gồm nhãn protocol `udp` lab.18, 4 series pool bắt tay lab.24, 5 series cổng store lab.25 và 1 series cổng handler dashboard/portal lab.27) + tối đa 259 series slot (3 cố định + 256
 tên miền riêng, khớp trần cấu hình cert tên miền riêng của broker); chỉ
 slot đã cấu hình mới render.
 
@@ -67,6 +67,7 @@ slot đã cấu hình mới render.
 | `tunnello_auth_reload_deferred_total` | counter | — | Reload token khi auth hụt bị hoãn vì store đang contended (upgrade từ chối 401 đồng nhất ngay, reload nền dưới cổng bắt kịp cho retry/poll kế), từ lúc khởi động |
 | `tunnello_quota_stale_total` | counter | — | Lượt đọc quota metrics/doctor phục vụ cache cũ vì store contended (scrape không xếp hàng sau store treo; doctor nêu stale), từ lúc khởi động |
 | `tunnello_store_task_failures_total` | counter | — | Task store blocking (admission/cleanup/auth-reload/quota/audit) bị panic, từ lúc khởi động; caller fail-closed hoặc ghi log + đếm, không mất việc lặng lẽ |
+| `tunnello_admin_gate_rejected_total` | counter | — | Yêu cầu dashboard/portal bị cổng handler chặn fail-closed 503 (cổng đầy 8 chạy + 32 xếp hàng, quá deadline xếp hàng 2 giây/thực thi 60 giây, hoặc handler panic; lab.27), từ lúc khởi động; tăng = kiểm tra store chậm/treo trước, `/healthz`/`/readyz`/metrics loopback không qua cổng này |
 
 Dashboard dùng `Metrics::snapshot()` (JSON tổng hợp, cùng hợp đồng
 không-danh-tính) thay vì parse exposition.

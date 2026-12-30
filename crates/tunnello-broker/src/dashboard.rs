@@ -27,6 +27,17 @@
 //!   unbounded concurrent logins were a memory-exhaustion vector
 //!   (measured lab.4: 8 concurrent logins peaked at ~159 MiB RSS
 //!   before the gate). See `docs/resource-budget.md`.
+//! - Every dashboard/portal handler runs through a second bounded
+//!   gate (`handler_gate`, lab.27): at most 8 concurrent + 32
+//!   queued on blocking threads, queue wait and execution both
+//!   deadline-bound, then fail-closed counted `503`. Handler
+//!   bodies call the synchronous store (one connection mutex,
+//!   5 s busy timeout) everywhere; running them inline on async
+//!   workers let one hung writer plus a portal flood occupy every
+//!   worker and starve `/healthz`, WS handshakes and the public
+//!   relay. `/healthz`, `/readyz` and loopback `/metrics` bypass
+//!   the gate: they serve only the bounded-wait observability
+//!   cache (lab.25/26) and never queue behind the store.
 //! - RBAC (Wave 6): viewer/operator/admin/owner, enforced
 //!   server-side on every route via `rbac::ROUTE_POLICY`. The
 //!   password-file account is the bootstrap `owner`; extra users
@@ -46,6 +57,7 @@
 //!   exactly once in the POST response with `Cache-Control: no-store`.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,7 +69,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
@@ -315,39 +327,78 @@ pub(crate) const ARGON2_MAX_QUEUED: usize = 4;
 /// queue (2 rounds) in ~1 s, so 5 s only trips under real overload.
 pub(crate) const ARGON2_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The gate is full (or the queue wait timed out): the operation
-/// did not run. Callers must fail closed (`429`, no state change)
-/// and must not record it as a password failure — the password
-/// was never checked, and counting it would let a flood lock out
-/// a legitimate operator's address.
+/// Dashboard/portal handler gate budget (lab.27). Handler bodies
+/// are synchronous-store work (session revalidation alone is
+/// three store reads per portal request) and used to run inline
+/// on async workers with no bound: one writer holding the store
+/// mutex through its 5 s busy timeout plus a request flood could
+/// occupy every worker (measured red: `/healthz` took 5.01 s on
+/// a 2-worker runtime). The store serialises on one mutex anyway,
+/// so 8 concurrent handlers is already generous parallelism for
+/// rendering; 32 queued absorbs a legitimate burst (a portal
+/// page load is a handful of requests). Beyond that, or when the
+/// queue wait exceeds the deadline, the request fails closed
+/// with a counted `503` instead of queueing unbounded. Constants,
+/// not operator knobs, like the Argon2 budget above: the worst
+/// case stays computable from the code (8 blocking threads +
+/// 32 queued connection tasks, inside the connection ceiling).
+pub(crate) const HANDLER_GATE_MAX_CONCURRENT: usize = 8;
+pub(crate) const HANDLER_GATE_MAX_QUEUED: usize = 32;
+/// Longest a queued handler waits for a slot. A healthy store
+/// drains 40 handlers in well under a second (each is a few
+/// indexed reads/writes serialised on the mutex); 2 s only trips
+/// when the store is hung or genuinely overloaded, and then a
+/// fast `503` + retry beats an unbounded silent queue.
+pub(crate) const HANDLER_GATE_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest an admitted handler may run before the caller is
+/// answered `503` (counted). Generous on purpose: the slowest
+/// legitimate handlers are domain verification (DNS, 5 s per
+/// query with hops/retries) and OIDC callback (10 s HTTP
+/// timeout). The blocking task itself cannot be cancelled, so
+/// it keeps its gate permit until it actually finishes — the
+/// bound on blocking threads holds even if the store never
+/// recovers — but no connection or async worker waits on it
+/// past this deadline. A mutation that lands after the deadline
+/// is the same class as a client disconnect mid-POST today;
+/// the operator/customer sees `503` and can re-check state.
+pub(crate) const HANDLER_GATE_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The gate refused the work: full, queue deadline passed,
+/// execution deadline passed, or the blocking task panicked.
+/// Callers must fail closed (Argon2: `429` with no state change
+/// and no password-failure record — the password was never
+/// checked, and counting it would let a flood lock out a
+/// legitimate operator; handler gate: counted `503`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Argon2Busy;
+pub(crate) struct GateBusy;
 
 /// Admission slot (running or queued). Released on drop, including
 /// queue timeout and caller cancellation.
-struct Argon2Admission {
+struct GateAdmission {
     in_system: Arc<AtomicUsize>,
 }
 
-impl Drop for Argon2Admission {
+impl Drop for GateAdmission {
     fn drop(&mut self) {
         self.in_system.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Bounded-concurrency gate for every Argon2 operation in this
-/// process. The permit and the admission slot move into the
-/// blocking task, so they are held for the whole Argon2 run even
-/// if the awaiting request future is cancelled (client disconnect
-/// cannot free a slot while its Argon2 allocation is still live).
-pub(crate) struct Argon2Gate {
+/// Bounded-concurrency gate: admission (running + queued) is
+/// capped, the queue wait is deadline-bound, and admitted work
+/// runs on a blocking thread. The permit and the admission slot
+/// move into the blocking task, so they are held for the whole
+/// run even if the awaiting request future is cancelled or times
+/// out (a client disconnect cannot free a slot while the work —
+/// an Argon2 allocation, a store write — is still live).
+pub(crate) struct BoundedGate {
     semaphore: Arc<Semaphore>,
     in_system: Arc<AtomicUsize>,
     max_in_system: usize,
     queue_timeout: Duration,
 }
 
-impl Argon2Gate {
+impl BoundedGate {
     fn new(max_concurrent: usize, max_queued: usize, queue_timeout: Duration) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
@@ -357,17 +408,15 @@ impl Argon2Gate {
         }
     }
 
-    pub(crate) async fn run<T, F>(&self, work: F) -> Result<T, Argon2Busy>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
+    /// Take an admission slot and wait (deadline-bound) for a
+    /// running permit. Both move into the blocking task.
+    async fn admit(&self) -> Result<(OwnedSemaphorePermit, GateAdmission), GateBusy> {
         // Admission first: running + queued is bounded, so a flood
         // cannot pile up unbounded waiting tasks either.
         let mut current = self.in_system.load(Ordering::SeqCst);
         loop {
             if current >= self.max_in_system {
-                return Err(Argon2Busy);
+                return Err(GateBusy);
             }
             match self.in_system.compare_exchange_weak(
                 current,
@@ -379,7 +428,7 @@ impl Argon2Gate {
                 Err(actual) => current = actual,
             }
         }
-        let admission = Argon2Admission {
+        let admission = GateAdmission {
             in_system: self.in_system.clone(),
         };
         let permit = match timeout(self.queue_timeout, self.semaphore.clone().acquire_owned()).await
@@ -387,19 +436,70 @@ impl Argon2Gate {
             Ok(Ok(permit)) => permit,
             // Queue timeout or a closed semaphore: fail closed.
             // `admission` drops here, freeing the queue slot.
-            _ => return Err(Argon2Busy),
+            _ => return Err(GateBusy),
         };
-        // Argon2 is deliberately expensive; keep it off the async
-        // workers. A panicked blocking task also fails closed.
+        Ok((permit, admission))
+    }
+
+    pub(crate) async fn run<T, F>(&self, work: F) -> Result<T, GateBusy>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let (permit, admission) = self.admit().await?;
+        // The work is deliberately expensive or synchronous-store
+        // bound; keep it off the async workers. A panicked
+        // blocking task also fails closed.
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _admission = admission;
             work()
         })
         .await
-        .map_err(|_| Argon2Busy)
+        .map_err(|_| GateBusy)
+    }
+
+    /// Run an async handler body on a blocking thread under the
+    /// gate (lab.27 dashboard/portal). The handler is async only
+    /// because a few sub-operations are (Argon2 gate, OIDC HTTP,
+    /// domain-verify `spawn_blocking`); the bulk of it is
+    /// synchronous store work that must not occupy an async
+    /// worker. `Handle::block_on` on the blocking thread drives
+    /// the handler future there; anything it spawns or awaits
+    /// (timers, IO, nested `spawn_blocking`) still runs on the
+    /// runtime. Execution is deadline-bound for the caller: on
+    /// timeout the caller fails closed while the blocking task
+    /// keeps its permit until it actually finishes, so the
+    /// blocking-thread bound holds against a hung store.
+    pub(crate) async fn run_handler<T, F, Fut>(
+        &self,
+        make_future: F,
+        exec_timeout: Duration,
+    ) -> Result<T, GateBusy>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = T>,
+        T: Send + 'static,
+    {
+        let (permit, admission) = self.admit().await?;
+        let handle = tokio::runtime::Handle::current();
+        let join = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _admission = admission;
+            handle.block_on(make_future())
+        });
+        match timeout(exec_timeout, join).await {
+            Ok(Ok(value)) => Ok(value),
+            // Panicked handler, or execution deadline: fail
+            // closed. On deadline the detached blocking task
+            // still holds its permit/admission until it returns.
+            _ => Err(GateBusy),
+        }
     }
 }
+
+/// The Argon2 gate is a `BoundedGate` with the Argon2 budget.
+pub(crate) type Argon2Gate = BoundedGate;
 
 impl Default for Argon2Gate {
     fn default() -> Self {
@@ -500,6 +600,10 @@ pub(crate) struct DashboardState {
     login_guard: Mutex<HashMap<IpAddr, LoginGuardEntry>>,
     /// Bounds concurrent Argon2 memory (see `Argon2Gate`).
     argon2_gate: Argon2Gate,
+    /// Bounds dashboard/portal handler execution (lab.27): every
+    /// handler runs on a blocking thread under this gate, so
+    /// synchronous store work cannot occupy async workers.
+    handler_gate: BoundedGate,
     /// Bounds concurrent admin/portal connections (lab.22 lane B):
     /// one permit per accepted connection, held for its whole
     /// lifetime (TLS handshake + request + response).
@@ -529,6 +633,11 @@ impl DashboardState {
             generation: std::sync::atomic::AtomicU64::new(1),
             login_guard: Mutex::new(HashMap::new()),
             argon2_gate: Argon2Gate::default(),
+            handler_gate: BoundedGate::new(
+                HANDLER_GATE_MAX_CONCURRENT,
+                HANDLER_GATE_MAX_QUEUED,
+                HANDLER_GATE_QUEUE_TIMEOUT,
+            ),
             // `validate` refuses out-of-range values at startup;
             // clamp here too so no construction path can widen
             // past the hard cap or wedge at zero permits.
@@ -1173,7 +1282,51 @@ async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(
     dash: &Arc<DashboardState>,
 ) {
     let resp = match read_request(stream, peer).await {
-        Ok(req) => handle(state, dash, req).await,
+        Ok(req) => match obs_bypass(state, &req) {
+            // Health/readiness and loopback metrics never queue
+            // behind the store or the handler gate (lab.27): they
+            // serve only the bounded-wait observability cache.
+            Some(resp) => resp,
+            None => {
+                // Every other dashboard/portal handler runs on a
+                // blocking thread under the bounded handler gate:
+                // its synchronous store work cannot occupy an
+                // async worker, queue unbounded, or wait past the
+                // queue/execution deadlines. Excess fails closed
+                // with a counted 503; auth, tenant, CSRF and
+                // rate-limit checks inside the handler are
+                // unchanged — the gate only bounds where and how
+                // many handlers run, never what they allow.
+                let handler_state = state.clone();
+                let handler_dash = dash.clone();
+                match dash
+                    .handler_gate
+                    .run_handler(
+                        move || handle(handler_state, handler_dash, req),
+                        HANDLER_GATE_EXEC_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(GateBusy) => {
+                        // Counted, not logged per request: a
+                        // flood must not become log spam. The
+                        // counter is the operator signal.
+                        state.metrics.inc_admin_gate_rejected();
+                        Response::html(
+                            503,
+                            simple_page(
+                                "Hệ thống đang bận",
+                                "Bảng điều khiển đang xử lý quá nhiều yêu cầu cùng lúc \
+                                 (hoặc kho dữ liệu đang chậm). Hãy đợi vài giây, tải lại \
+                                 trang để kiểm tra trạng thái rồi mới thử lại thao tác.",
+                            ),
+                        )
+                        .with_header("Retry-After", "2".to_string())
+                    }
+                }
+            }
+        },
         Err(status) => Response::html(
             status,
             simple_page(
@@ -1214,7 +1367,51 @@ fn forbidden_page(dash: &DashboardState, theme: &str, csrf: &str) -> Response {
     )
 }
 
-async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Request) -> Response {
+/// Observability responses that bypass the handler gate
+/// (lab.27): `/healthz` and `/readyz` always, `/metrics` for
+/// loopback peers (the default scrape). They read only the
+/// bounded-wait observability cache (`refresh_obs`, lab.25/26:
+/// try-read or stale-counted, never a store-mutex queue), so a
+/// hung store or a portal flood cannot starve health checks.
+/// Non-loopback `/metrics` still goes through the gate and the
+/// session check in `handle`, exactly as before. `None` = not a
+/// bypass route; run the gated handler.
+fn obs_bypass(state: &Arc<BrokerState>, req: &Request) -> Option<Response> {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/healthz") => Some(health_response(state, false)),
+        ("GET", "/readyz") => Some(health_response(state, true)),
+        ("GET", "/metrics") if req.peer.ip().is_loopback() => Some(metrics_response(state)),
+        _ => None,
+    }
+}
+
+fn health_response(state: &Arc<BrokerState>, ready: bool) -> Response {
+    state.refresh_obs();
+    let status = if ready {
+        state.health.ready_http_status()
+    } else {
+        state.health.live_http_status()
+    };
+    Response::text(status, "application/json", state.health.render_json())
+}
+
+fn metrics_response(state: &Arc<BrokerState>) -> Response {
+    state.refresh_obs();
+    Response::text(
+        200,
+        "text/plain; version=0.0.4; charset=utf-8",
+        state.metrics.render_prometheus(),
+    )
+}
+
+/// Dashboard/portal handler. Runs on a blocking thread under
+/// the handler gate (see `serve_conn`); takes owned `Arc`s so
+/// the future can move into that thread. The body is unchanged
+/// from the inline-async era: same auth, tenant, CSRF and
+/// rate-limit checks in the same order.
+async fn handle(state: Arc<BrokerState>, dash: Arc<DashboardState>, req: Request) -> Response {
+    let state = &state;
+    let dash = &dash;
     // Customer portal (lab.5): a separate surface with its own
     // cookie/session/store table. It runs before — and never
     // reads — the admin session, so portal and admin rights
@@ -1271,22 +1468,12 @@ async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Reque
     let theme = req.theme();
 
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/healthz") => {
-            state.refresh_obs();
-            Response::text(
-                state.health.live_http_status(),
-                "application/json",
-                state.health.render_json(),
-            )
-        }
-        ("GET", "/readyz") => {
-            state.refresh_obs();
-            Response::text(
-                state.health.ready_http_status(),
-                "application/json",
-                state.health.render_json(),
-            )
-        }
+        // Loopback health/metrics normally bypass the gate in
+        // `serve_conn`; these arms keep the same answers for any
+        // path that reaches the handler (non-loopback metrics
+        // still needs a session, checked here as before).
+        ("GET", "/healthz") => health_response(state, false),
+        ("GET", "/readyz") => health_response(state, true),
         ("GET", "/metrics") => {
             if !metrics_allowed(req.peer.ip(), csrf.is_some()) {
                 return Response::text(
@@ -1295,12 +1482,7 @@ async fn handle(state: &Arc<BrokerState>, dash: &Arc<DashboardState>, req: Reque
                     "unauthorized\n".to_string(),
                 );
             }
-            state.refresh_obs();
-            Response::text(
-                200,
-                "text/plain; version=0.0.4; charset=utf-8",
-                state.metrics.render_prometheus(),
-            )
+            metrics_response(state)
         }
         ("GET", "/login") => {
             if csrf.is_some() {
@@ -1660,7 +1842,7 @@ async fn login_post(
         .await
     {
         Ok(ok) => ok,
-        Err(Argon2Busy) => {
+        Err(GateBusy) => {
             state.audit("admin_login_argon2_busy", None, "via=dashboard");
             return login_page(
                 dash,
@@ -2257,7 +2439,7 @@ async fn password_change(
         .await
     {
         Ok(ok) => ok,
-        Err(Argon2Busy) => {
+        Err(GateBusy) => {
             return notice(
                 429,
                 "Hệ thống đang bận xác thực. Mật khẩu chưa thay đổi, \
@@ -2301,7 +2483,7 @@ async fn password_change(
     {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => return notice(400, format!("Chưa đổi được mật khẩu: {e}.")),
-        Err(Argon2Busy) => {
+        Err(GateBusy) => {
             return notice(
                 429,
                 "Hệ thống đang bận xác thực. Mật khẩu chưa thay đổi, \
@@ -2417,7 +2599,7 @@ async fn user_create(
                 format!("Chưa tạo được người dùng: {e}."),
             )
         }
-        Err(Argon2Busy) => {
+        Err(GateBusy) => {
             return user_notice(
                 state,
                 dash,
@@ -2652,7 +2834,7 @@ async fn user_password(
                 format!("Chưa đặt lại được mật khẩu: {e}."),
             )
         }
-        Err(Argon2Busy) => {
+        Err(GateBusy) => {
             return user_notice(
                 state,
                 dash,
@@ -4729,7 +4911,7 @@ mod tests {
         for task in tasks {
             match task.await.unwrap() {
                 Ok(_) => ok += 1,
-                Err(Argon2Busy) => busy += 1,
+                Err(GateBusy) => busy += 1,
             }
         }
         assert_eq!((ok, busy), (3, 1), "2 running + 1 queued, 1 rejected");
@@ -4759,7 +4941,7 @@ mod tests {
         }
         // Queued behind it, the wait exceeds the 50 ms budget.
         let second = gate.run(|| 2).await;
-        assert_eq!(second, Err(Argon2Busy), "queue timeout fails closed");
+        assert_eq!(second, Err(GateBusy), "queue timeout fails closed");
         assert_eq!(first.await.unwrap(), Ok(1));
         // Admission was released on both paths: the gate works again.
         assert_eq!(gate.run(|| 3).await, Ok(3));
@@ -4769,9 +4951,120 @@ mod tests {
     #[tokio::test]
     async fn argon2_gate_panic_fails_closed_and_releases() {
         let gate = Argon2Gate::new(1, 0, Duration::from_secs(5));
-        let panicked: Result<(), Argon2Busy> = gate.run(|| panic!("boom")).await;
-        assert_eq!(panicked, Err(Argon2Busy));
+        let panicked: Result<(), GateBusy> = gate.run(|| panic!("boom")).await;
+        assert_eq!(panicked, Err(GateBusy));
         assert_eq!(gate.run(|| 7).await, Ok(7), "slot released after panic");
+    }
+
+    #[tokio::test]
+    async fn handler_gate_caps_concurrency_and_rejects_overflow() {
+        // Lab.27: 2 running + 1 queued admitted on blocking
+        // threads; the 4th concurrent handler fails closed
+        // instead of occupying another thread/worker. The
+        // handler future itself sleeps synchronously, standing
+        // in for synchronous store work on the blocking thread.
+        let gate = Arc::new(BoundedGate::new(2, 1, Duration::from_secs(5)));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let gate = gate.clone();
+            let running = running.clone();
+            let peak = peak.clone();
+            tasks.push(tokio::spawn(async move {
+                gate.run_handler(
+                    move || async move {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(200));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        now
+                    },
+                    Duration::from_secs(5),
+                )
+                .await
+            }));
+        }
+        let mut ok = 0;
+        let mut busy = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => ok += 1,
+                Err(GateBusy) => busy += 1,
+            }
+        }
+        assert_eq!((ok, busy), (3, 1), "2 running + 1 queued, 1 rejected");
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "never 3 concurrent");
+        assert_eq!(gate.in_system.load(Ordering::SeqCst), 0, "slots released");
+    }
+
+    #[tokio::test]
+    async fn handler_gate_exec_timeout_fails_closed_but_holds_permit() {
+        // Lab.27: an admitted handler past its execution
+        // deadline answers the caller fail-closed, but its
+        // permit stays held until the blocking work actually
+        // finishes — the next handler must queue/reject, not
+        // run beside it past the concurrency cap.
+        let gate = Arc::new(BoundedGate::new(1, 0, Duration::from_secs(5)));
+        let started = Arc::new(AtomicUsize::new(0));
+        let first = {
+            let gate = gate.clone();
+            let started = started.clone();
+            tokio::spawn(async move {
+                gate.run_handler(
+                    move || async move {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(400));
+                        1
+                    },
+                    Duration::from_millis(50),
+                )
+                .await
+            })
+        };
+        while started.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(first.await.unwrap(), Err(GateBusy), "exec deadline");
+        // Permit still held by the detached blocking task and
+        // the queue is zero: immediate fail-closed, no overlap.
+        let second = gate
+            .run_handler(|| async { 2 }, Duration::from_secs(5))
+            .await;
+        assert_eq!(second, Err(GateBusy), "permit held past exec timeout");
+        // Once the blocking work finishes, the gate recovers.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match gate
+                .run_handler(|| async { 3 }, Duration::from_secs(5))
+                .await
+            {
+                Ok(3) => break,
+                _ => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "gate never recovered after exec timeout"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+        assert_eq!(gate.in_system.load(Ordering::SeqCst), 0, "slots released");
+    }
+
+    #[tokio::test]
+    async fn handler_gate_panic_fails_closed_and_releases() {
+        let gate = BoundedGate::new(1, 0, Duration::from_secs(5));
+        let panicked: Result<(), GateBusy> = gate
+            .run_handler(|| async { panic!("boom") }, Duration::from_secs(5))
+            .await;
+        assert_eq!(panicked, Err(GateBusy));
+        assert_eq!(
+            gate.run_handler(|| async { 7 }, Duration::from_secs(5))
+                .await,
+            Ok(7),
+            "slot released after panic"
+        );
     }
 
     #[test]
