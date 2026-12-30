@@ -19,10 +19,9 @@ stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
 > **Status: lab/preview `v0.1.0-lab.26`, not an official
-> release; branch `lab26` not yet merged, no prerelease yet
-> (lab.25 merged via PR #35 into main `1bd1239`, CI 4/4 incl.
-> ARM64 qemu, unsigned prerelease `v0.1.0-lab.25` with
-> 7 assets).** Internal
+> release; merged via PR #37 into main `7bae731`, CI 4/4
+> incl. ARM64 qemu, unsigned prerelease `v0.1.0-lab.26`
+> with 7 assets.** Internal
 > verification: 635 workspace tests (lab.26 round on a real
 > host: 635/635; lab.25 was 631 tests, its VM round 618 pass
 > + 13 VM UDP/DNS environment failures, the same
