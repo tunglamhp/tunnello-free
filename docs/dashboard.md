@@ -48,6 +48,15 @@ Mở `http://127.0.0.1:9090/` trên máy chủ (hoặc qua đường hầm SSH) 
   listener vô hạn. Cờ này cần `--admin-bind` +
   `--admin-password-file`; đặt cờ mà không bật dashboard sẽ bị từ
   chối khởi động thay vì im lặng không có tác dụng.
+- Mọi handler dashboard/portal chạy trên blocking thread dưới cổng
+  giới hạn (lab.27: 8 chạy + 32 xếp hàng, deadline xếp hàng 2 giây,
+  thực thi 60 giây): handler chạm kho đồng bộ không chiếm async
+  worker; quá tải nhận 503 đếm được
+  (`tunnello_admin_gate_rejected_total`) kèm `Retry-After`, thao tác
+  có thể đã ghi sau deadline thực thi nên tải lại trang kiểm tra
+  trạng thái trước khi thử lại. `/healthz`, `/readyz` và metrics từ
+  loopback không qua cổng handler (chỉ đọc cache quan sát
+  bounded-wait); metrics từ địa chỉ khác vẫn cần phiên như cũ.
 - Token tạo hoặc xoay trong bảng điều khiển **chỉ hiện một lần** ngay
   sau thao tác. Broker chỉ lưu bản băm; mất token thì xoay token mới.
 - Thu hồi token trong bảng điều khiển đóng ngay các phiên đang dùng

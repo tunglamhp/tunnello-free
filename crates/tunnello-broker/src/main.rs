@@ -22,7 +22,8 @@ use tunnello_broker::{
     PublicTlsConfig, QuotaUpdate, ReportStatus, ReportTargetKind, Role, TlsConfig, TokenRecord,
     TokenStore, TotpConfig, TunnelKind, UdpLimits, DEFAULT_AUDIT_RETENTION_DAYS,
     DEFAULT_SLUG_FREEZE, MAX_ADMIN_CONNECTIONS, MAX_BROKER_SESSIONS, MAX_CONCURRENT_ADMISSIONS,
-    MAX_CONCURRENT_HANDSHAKES, MAX_SECRET_FILE_BYTES, MAX_STREAMS, MAX_TUNNELS,
+    MAX_CONCURRENT_HANDSHAKES, MAX_PUBLIC_CONNECTIONS, MAX_PUBLIC_IDLE_TIMEOUT,
+    MAX_PUBLIC_MAX_CONCURRENT_PER_IP, MAX_SECRET_FILE_BYTES, MAX_STREAMS, MAX_TUNNELS,
 };
 
 fn usage() -> &'static str {
@@ -92,6 +93,8 @@ fn usage() -> &'static str {
      \x20     [--https-bind <addr> --https-tls-cert <cert.pem> --https-tls-key <key.pem>\n\
      \x20      [--custom-domain-tls <domain>=<cert.pem>:<key.pem>]...]\n\
      \x20     [--max-sessions <n>] [--ws-max-handshakes <n>] [--ws-max-admissions <n>]\n\
+     \x20     [--public-max-connections <n>] [--public-max-per-ip <n>]\n\
+     \x20     [--public-idle-timeout-secs <n>]\n\
      \x20     [--slug-freeze-days <n>]\n\
      \x20     [--audit-retention-days <n>] [--no-domain-reverify]\n\
      \x20     [--domain-reverify-tick-secs <n>]\n\
@@ -178,6 +181,23 @@ fn usage() -> &'static str {
      with counters. The running value is in metrics\n\
      (tunnello_admission_gate_*) and the doctor handshake_pool\n\
      check.\n\
+     \n\
+     --public-max-connections caps concurrent public visitor\n\
+     connections on the shared HTTP/HTTPS/TCP relay pool\n\
+     (default 4096, accepted 1..=16384, 0 never unlimited);\n\
+     --public-max-per-ip caps how many of those one source IP\n\
+     may hold at once (default 256, accepted 1..=4096), on top\n\
+     of the per-IP new-connection rate limit, so one source\n\
+     is bounded to its allowance instead of accumulating idle\n\
+     relays without limit; excess HTTP visitors get 429\n\
+     (per-IP) or 503 (pool)\n\
+     at accept time, HTTPS/TCP excess is dropped.\n\
+     --public-idle-timeout-secs closes a public relay with no\n\
+     bytes in either direction for that long (default 900,\n\
+     accepted 1..=86400, no disable value); activity resets\n\
+     the deadline, so moving SSE/WebSocket/TCP streams are\n\
+     unaffected. Running values and refusal/idle counters are\n\
+     in metrics (tunnello_public_*), aggregate only.\n\
      \n\
      --admin-max-connections caps concurrent connections on the\n\
      admin/portal listener (default 256, accepted 1..=4096, 0 never\n\
@@ -565,6 +585,9 @@ fn command_spec(command: &str, sub: Option<&str>) -> Option<CommandSpec> {
                 "admin-max-connections",
                 "ws-max-handshakes",
                 "ws-max-admissions",
+                "public-max-connections",
+                "public-max-per-ip",
+                "public-idle-timeout-secs",
                 "portal-mfa-key-file",
                 "portal-webauthn-rp-id",
                 "portal-webauthn-origin",
@@ -2433,6 +2456,33 @@ fn parse_ws_max_admissions_flag(args: &Args) -> Result<Option<usize>, String> {
     }
 }
 
+/// Parse one bounded public-relay flag (lab.27 lane B),
+/// mirroring [`parse_ws_max_handshakes_flag`]: non-numeric/
+/// negative/overflowing values and anything outside `1..=max`
+/// refuse startup (0 is never unlimited/disabled); a repeated
+/// flag is refused by the serve allowlist before this runs, and
+/// `validate_config` re-checks the range in `start_broker` for
+/// library callers. Parsed before the token store is opened.
+/// `None` (no flag) keeps the broker default.
+fn parse_public_bound_flag(args: &Args, name: &str, max: usize) -> Result<Option<usize>, String> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(v) => {
+            let n: u64 = v
+                .parse()
+                .map_err(|e| format!("invalid --{name} {v:?}: {e}"))?;
+            let n = usize::try_from(n).map_err(|_| format!("--{name} is too large"))?;
+            if n == 0 || n > max {
+                return Err(format!(
+                    "--{name} must be within 1..={max} \
+                     (fail-closed, 0 is not unlimited)"
+                ));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
 fn parse_admin_max_connections_flag(args: &Args) -> Result<Option<usize>, String> {
     match args.get("admin-max-connections") {
         None => Ok(None),
@@ -2472,6 +2522,16 @@ async fn serve(args: &Args) -> Result<(), String> {
     let ws_max_handshakes = parse_ws_max_handshakes_flag(args)?;
     // Same early validation for the blocking-store gate (lab.25).
     let ws_max_admissions = parse_ws_max_admissions_flag(args)?;
+    // Same early validation for the public relay bounds (lab.27).
+    let public_max_connections =
+        parse_public_bound_flag(args, "public-max-connections", MAX_PUBLIC_CONNECTIONS)?;
+    let public_max_per_ip =
+        parse_public_bound_flag(args, "public-max-per-ip", MAX_PUBLIC_MAX_CONCURRENT_PER_IP)?;
+    let public_idle_timeout_secs = parse_public_bound_flag(
+        args,
+        "public-idle-timeout-secs",
+        MAX_PUBLIC_IDLE_TIMEOUT.as_secs() as usize,
+    )?;
     if admin_max_connections.is_some()
         && !(args.get("admin-bind").is_some() && args.get("admin-password-file").is_some())
     {
@@ -2659,6 +2719,15 @@ async fn serve(args: &Args) -> Result<(), String> {
     }
     if let Some(n) = ws_max_admissions {
         config.max_concurrent_admissions = n;
+    }
+    if let Some(n) = public_max_connections {
+        config.max_public_connections = n;
+    }
+    if let Some(n) = public_max_per_ip {
+        config.public_max_concurrent_per_ip = n;
+    }
+    if let Some(n) = public_idle_timeout_secs {
+        config.public_idle_timeout = std::time::Duration::from_secs(n as u64);
     }
     if let Some(v) = args.get("max-sessions") {
         config.max_sessions = v
@@ -3598,6 +3667,115 @@ mod ws_max_admissions_flag_tests {
             ][..],
         ] {
             let bad = parse_args(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+            assert!(validate_args("serve", None, &bad).is_err(), "{raw:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod public_bound_flag_tests {
+    use super::*;
+    use tunnello_broker::{
+        DEFAULT_MAX_PUBLIC_CONNECTIONS, DEFAULT_PUBLIC_IDLE_TIMEOUT,
+        DEFAULT_PUBLIC_MAX_CONCURRENT_PER_IP,
+    };
+
+    fn args(raw: &[&str]) -> Args {
+        parse_args(&raw.iter().map(|s| s.to_string()).collect::<Vec<_>>()).expect("parse args")
+    }
+
+    #[test]
+    fn public_bound_flags_default_and_apply() {
+        let config = BrokerConfig::default();
+        assert_eq!(
+            config.max_public_connections,
+            DEFAULT_MAX_PUBLIC_CONNECTIONS
+        );
+        assert_eq!(DEFAULT_MAX_PUBLIC_CONNECTIONS, 4096);
+        assert_eq!(
+            config.public_max_concurrent_per_ip,
+            DEFAULT_PUBLIC_MAX_CONCURRENT_PER_IP
+        );
+        assert_eq!(DEFAULT_PUBLIC_MAX_CONCURRENT_PER_IP, 256);
+        assert_eq!(config.public_idle_timeout, DEFAULT_PUBLIC_IDLE_TIMEOUT);
+        assert_eq!(DEFAULT_PUBLIC_IDLE_TIMEOUT.as_secs(), 900);
+        for (name, max, ok) in [
+            ("public-max-connections", MAX_PUBLIC_CONNECTIONS, "16384"),
+            (
+                "public-max-per-ip",
+                MAX_PUBLIC_MAX_CONCURRENT_PER_IP,
+                "4096",
+            ),
+            (
+                "public-idle-timeout-secs",
+                MAX_PUBLIC_IDLE_TIMEOUT.as_secs() as usize,
+                "86400",
+            ),
+        ] {
+            assert_eq!(
+                parse_public_bound_flag(&args(&[]), name, max).unwrap(),
+                None
+            );
+            let flag = format!("--{name}");
+            assert_eq!(
+                parse_public_bound_flag(&args(&[&flag, "1"]), name, max).unwrap(),
+                Some(1)
+            );
+            assert_eq!(
+                parse_public_bound_flag(&args(&[&flag, ok]), name, max).unwrap(),
+                Some(ok.parse::<usize>().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn public_bound_flags_refuse_out_of_range() {
+        for (name, max, over) in [
+            ("public-max-connections", MAX_PUBLIC_CONNECTIONS, "16385"),
+            (
+                "public-max-per-ip",
+                MAX_PUBLIC_MAX_CONCURRENT_PER_IP,
+                "4097",
+            ),
+            (
+                "public-idle-timeout-secs",
+                MAX_PUBLIC_IDLE_TIMEOUT.as_secs() as usize,
+                "86401",
+            ),
+        ] {
+            let flag = format!("--{name}");
+            for bad in ["0", over, "-1", "many", "99999999999999999999"] {
+                assert!(
+                    parse_public_bound_flag(&args(&[&flag, bad]), name, max).is_err(),
+                    "must refuse --{name} {bad}"
+                );
+            }
+        }
+        // The serve allowlist takes the documented flags and
+        // refuses a mistyped variant and a repeated flag.
+        let ok = args(&[
+            "--db",
+            "a.db",
+            "--public-max-connections",
+            "512",
+            "--public-max-per-ip",
+            "64",
+            "--public-idle-timeout-secs",
+            "300",
+        ]);
+        validate_args("serve", None, &ok).unwrap();
+        for raw in [
+            &["--db", "a.db", "--public-max-per-ips", "64"][..],
+            &[
+                "--db",
+                "a.db",
+                "--public-max-per-ip",
+                "64",
+                "--public-max-per-ip",
+                "32",
+            ][..],
+        ] {
+            let bad = args(raw);
             assert!(validate_args("serve", None, &bad).is_err(), "{raw:?}");
         }
     }

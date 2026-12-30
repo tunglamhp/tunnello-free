@@ -177,7 +177,24 @@ Born from concrete lab.7 errors, not generic lint:
     noun ("latest download: lab.M"). Still closed-list syntax:
     synonyms outside RESIDUAL_CLAIMS pass and must be added
     with a self-test when found; the residual facts themselves
-    are unchanged.
+    are unchanged. Lab.27 lane C adds the two residuals the
+    lab.26 lane B audit ranked next; lanes A/B landed the
+    mechanisms in the same round (dashboard/portal handlers
+    behind a bounded blocking gate, public relay pool +
+    per-IP concurrent cap + idle deadline), so the
+    integrator narrowed the checker to the absolute shapes
+    only (the lab.13 hot-reload / lab.18 UDP precedent):
+    naming the gate/cap/deadline is honest, but
+    dashboard/portal/healthz never hangs/blocks and always
+    responds even with a hung store, fully async, a hung
+    store cannot stall them, idle connections always
+    reaped, one IP cannot exhaust the relay pool,
+    slowloris-proof relay and trickle cannot hold a permit
+    stay banned, vi/en and diacritic-less -- they stay
+    false under any gate (503 under saturation, a generous
+    idle deadline). Honest text naming the bounds, the
+    saturation 503 and the true head/listener/UDP-idle
+    limits still passes.
   * the commercial guard (scripts/check-public-snapshot.sh) runs
     with its self-test, and binary size budgets (broker/acme 6 MiB,
     client 3 MiB — same numbers as scripts/ci-arm64.sh) are checked
@@ -408,6 +425,79 @@ RESIDUAL_CLAIMS = [
      "audit always-in-order claim (lab.25 residual)",
      r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
      r"(?:ghi sau|recorded after|detached|session[_ ]close)"),
+    # Lab.27 lane C: dashboard/portal sync-store residual
+    # (lab.26 lane B audit item 1). Scoped to the surface
+    # (dashboard/portal/healthz) or the hung-store subject so
+    # honest Argon2-gate / connection-ceiling / head-deadline
+    # text is untouched; the qualifier must name the residual
+    # (hung/contended store, ungated synchronous handler,
+    # saturation 503), naming it without an exception marker
+    # ("luôn phản hồi ngay, store treo không ảnh hưởng") is
+    # laundering and still fails.
+    (r"(?:dashboard|portal|healthz|bảng điều khiển|"
+     r"bang dieu khien|cổng khách|cong khach)[^.;]{0,50}?"
+     r"(?:không bao giờ|khong bao gio|never|luôn|luon|always)"
+     r"[^.;]{0,30}?(?:treo|phản hồi|phan hoi|respond|"
+     r"answered|blocks?|stall|chặn|chan|xanh|ngay\b)|"
+     r"(?:dashboard|portal)[^.;]{0,50}?"
+     r"(?:hoàn toàn async|hoan toan async|fully async|"
+     r"không chặn (?:worker|async)|khong chan worker)|"
+     r"store (?:treo|hung|contended|bị khoá|bi khoa)"
+     r"[^.;]{0,40}?(?:không (?:kéo theo|ảnh hưởng|chặn|"
+     r"làm treo)|khong (?:keo theo|anh huong|chan)|"
+     r"cannot (?:stall|block|delay|affect))|"
+     r"(?:hung|contended) store[^.;]{0,40}?"
+     r"(?:cannot|never|does not|doesn't) "
+     r"(?:stall|block|delay|affect)",
+     "dashboard/portal never-hangs/always-responds claim "
+     "(lab.26 lane B residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:store treo|store hung|hung store|contended|"
+     r"contention|đồng bộ không cổng|dong bo khong cong|"
+     r"synchronous|503|quá tải|qua tai|overload|saturat)"),
+    # Lab.27 lane C: public-relay residual (lab.26 lane B
+    # audit item 2). Lane B landed the mechanisms in the
+    # same round (configurable pool, per-IP concurrent cap,
+    # idle deadline), so the integrator removed the
+    # feature-existence alternatives for the cap/deadline:
+    # naming them is now honest. The absolute shapes stay
+    # banned -- a generous idle deadline still lets a
+    # trickle hold a permit until it fires, and one IP can
+    # still hold up to its cap. UDP mapping idle expiry
+    # (true, 30 s) and the dashboard listener head deadline
+    # (true) are out of scope: every pattern needs
+    # relay/permit/pool/per-IP context.
+    (r"(?:mọi|moi|every|all) (?:kết nối|ket noi|streams?|"
+     r"connections?)[^.;]{0,30}?idle[^.;]{0,40}?"
+     r"(?:thu hồi|thu hoi|reaped|closed|đóng|cắt|cat)|"
+     r"(?:every|all|mọi|moi) idle (?:connections?|streams?|"
+     r"kết nối|ket noi)[^.;]{0,40}?"
+     r"(?:thu hồi|thu hoi|reaped|closed|đóng|cắt|cat)|"
+     r"idle (?:relay )?(?:connections?|streams?|kết nối|"
+     r"ket noi)[^.;]{0,30}?(?:luôn|luon|always|đều|deu)"
+     r"[^.;]{0,30}?(?:thu hồi|thu hoi|reaped|closed|"
+     r"đóng|cắt|cat)|"
+     r"(?:kết nối|ket noi) idle (?:luôn|luon)"
+     r"[^.;]{0,30}?(?:thu hồi|thu hoi|reaped)|"
+     r"(?:một|mot|single|one) ip[^.;]{0,30}?"
+     r"(?:không thể|khong the|cannot|can't|can not|never)"
+     r"[^.;]{0,30}?(?:chiếm|chiem|exhaust|fill|saturat)|"
+     r"(?:trickle|visitor|slowloris)[^.;]{0,40}?"
+     r"(?:không giữ được|khong giu duoc|cannot hold|"
+     r"never holds?)[^.;]{0,20}?(?:permit|stream|pool)|"
+     r"(?:không|khong) (?:visitor|kết nối|ket noi|stream) "
+     r"(?:nào|nao) giữ được (?:permit|stream)|"
+     r"(?:không|khong|no) (?:visitor|kết nối|ket noi|stream|"
+     r"connections?) (?:nào |nao )?(?:giữ|giu|holds?) "
+     r"[^.;]{0,25}?(?:vô hạn|vo han|indefinitely|forever)|"
+     r"chống slowloris tuyệt đối|chong slowloris tuyet doi|"
+     r"slowloris[- ]proof|immune to slowloris",
+     "relay idle-reaped/one-IP-exhausts-pool absolute claim "
+     "(lab.26 lane B residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:idle|trickle|permit|pool|deadline|"
+     r"trần đồng thời|tran dong thoi|per[- ]ip|"
+     r"giữ tới|giu toi|until|900)"),
 ]
 NEGATION = re.compile(
     # BLOCK needs a word boundary (lab.11): "Unblocked: ..." and
@@ -1403,8 +1493,11 @@ class Checker:
                 f"chars same clause, governing negation)")
 
     def check_residual_claims(self):
-        """Lab.26 lane C: laundered lab.25 residuals (see
-        RESIDUAL_CLAIMS). Same file set, clause splitting and
+        """Lab.26 lane C: laundered lab.25 residuals; lab.27
+        lane C adds the dashboard/portal sync-store and
+        public-relay idle/per-IP residuals from the lab.26
+        lane B audit (see RESIDUAL_CLAIMS). Same file set,
+        clause splitting and
         markup normalisation as check_forbidden_claims(); an
         occurrence passes only under a governing negation or
         an explicit same-clause exception naming the residual
@@ -1452,8 +1545,9 @@ class Checker:
                             f"residual exception: {snippet!r}")
         self.ok(f"residual-claim scan over {scanned} README/docs/"
                 f"packaging files (lab.25 401/quota-stale/"
-                f"audit-order absolutes, governing negation or "
-                f"same-clause residual exception)")
+                f"audit-order + dashboard/portal sync-store + "
+                f"relay idle/per-IP absolutes, governing "
+                f"negation or same-clause residual exception)")
 
     # --------------------------------------------------------- sizes
     def check_readme_sizes(self):
@@ -3273,6 +3367,164 @@ def self_test():
                  r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
                  GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
                  docs={"faq.md": "Latest download: lab.12.\n"}))
+
+    # Lab.27 lane C + integrator: laundered dashboard/portal
+    # sync-store + public-relay idle/per-IP residuals
+    # (lab.26 lane B audit items 1-2). Lanes A/B landed the
+    # gate/cap/deadline in the same round, so the integrator
+    # removed the feature-existence alternatives: 24 planted
+    # absolute shapes caught (vi/en/diacritic-less/
+    # markdown-split, qualifier abuse naming the residual
+    # without an exception) + 21 honest shapes pass (the
+    # landed gate/cap/deadline named plainly, qualified
+    # always-responds with its saturation exception, cấm /
+    # do-not-claim lists, true head/listener/UDP-idle bounds,
+    # per-IP new-connection rate, Argon2 gate, per-token
+    # stream cap).
+    for name, text in (
+        ("residual dash: khong bao gio treo caught (lab.27)",
+         "Dashboard không bao giờ treo, kể cả khi store treo.\n"),
+        ("residual portal: luon phan hoi ngay caught (lab.27)",
+         "Portal luôn phản hồi ngay cả khi store bị khoá.\n"),
+        ("residual dash: never blocks caught (lab.27)",
+         "The dashboard never blocks, even when the store "
+         "is hung.\n"),
+        ("residual portal: always answered caught (lab.27)",
+         "Portal requests are always answered immediately; "
+         "store contention cannot delay them.\n"),
+        ("residual dash: diacritic-less caught (lab.27)",
+         "Dashboard khong bao gio treo ke ca khi store treo.\n"),
+        ("residual portal: markdown-split caught (lab.27)",
+         "Portal **luôn** phản hồi ngay, store treo không "
+         "ảnh hưởng.\n"),
+        ("residual dash: hoan toan async caught (lab.27)",
+         "Dashboard và portal chạy hoàn toàn async, không "
+         "chặn worker nào.\n"),
+        ("residual portal: fully async caught (lab.27)",
+         "The portal is fully async and never blocks an "
+         "async worker.\n"),
+        ("residual healthz: luon xanh caught (lab.27)",
+         "Healthz luôn xanh kể cả khi portal bị flood và "
+         "store treo.\n"),
+        ("residual dash: qualifier abuse caught (lab.27)",
+         "Dashboard luôn phản hồi ngay, store treo không "
+         "ảnh hưởng gì.\n"),
+        ("residual dash: store treo khong keo theo caught "
+         "(lab.27)",
+         "Store treo không kéo theo dashboard, portal hay "
+         "healthz.\n"),
+        ("residual dash: hung store cannot stall caught "
+         "(lab.27)",
+         "A hung store cannot stall the dashboard or the "
+         "portal.\n"),
+        ("residual dash: bang dieu khien caught (lab.27)",
+         "Bảng điều khiển không bao giờ treo.\n"),
+        ("residual relay: moi ket noi idle thu hoi caught "
+         "(lab.27)",
+         "Mọi kết nối idle đều bị thu hồi tự động.\n"),
+        ("residual relay: idle always reaped caught (lab.27)",
+         "Idle relay connections are always reaped.\n"),
+        ("residual relay: mot ip khong chiem pool caught "
+         "(lab.27)",
+         "Một IP không thể chiếm hết pool relay.\n"),
+        ("residual relay: single ip cannot exhaust caught "
+         "(lab.27)",
+         "A single IP cannot exhaust the relay pool.\n"),
+        ("residual relay: slowloris tuyet doi caught (lab.27)",
+         "Relay chống slowloris tuyệt đối: trickle không "
+         "giữ được permit.\n"),
+        ("residual relay: moi stream idle deadline caught "
+         "(lab.27)",
+         "Mọi stream relay đều có idle deadline, không "
+         "stream nào giữ permit vô hạn.\n"),
+        ("residual relay: diacritic-less caught (lab.27)",
+         "Ket noi idle luon bi thu hoi tu dong.\n"),
+        ("residual relay: markdown-split caught (lab.27)",
+         "Idle **relay** connections are always reaped "
+         "automatically.\n"),
+        ("residual relay: khong visitor giu permit caught "
+         "(lab.27)",
+         "Không visitor nào giữ được permit relay vô hạn.\n"),
+        ("residual relay: every idle connection caught "
+         "(lab.27)",
+         "Every idle connection is reaped automatically.\n"),
+        ("residual relay: slowloris-proof caught (lab.27)",
+         "Relay is slowloris-proof.\n"),
+    ):
+        run_case(name,
+                 lambda r, t=text: _fixture(
+                     r, GOOD_VI, GOOD_EN, docs={"x.md": t}),
+                 "residual overclaim")
+    for name, text in (
+        ("residual dash gated truth passes (lab.27)",
+         "Dashboard/portal: handler chạy trên blocking "
+         "thread dưới cổng giới hạn, quá tải nhận 503 đếm "
+         "được; healthz không qua cổng handler.\n"),
+        ("residual relay bounds truth passes (lab.27)",
+         "Relay công khai có trần đồng thời theo IP và "
+         "idle deadline 900 giây; visitor trickle giữ "
+         "permit tới khi deadline idle đóng relay.\n"),
+        ("residual relay head truth passes (lab.27)",
+         "Head public có cap và deadline 10 giây; sau head "
+         "relay có idle deadline hào phóng 900 giây.\n"),
+        ("residual udp idle expiry passes (lab.27)",
+         "Mapping UDP theo nguồn hết hạn idle 30s từ gói "
+         "vào cuối.\n"),
+        ("residual dash listener deadline passes (lab.27)",
+         "Flood slowloris không giữ được listener dashboard "
+         "vô hạn nhờ deadline head+body 10 giây.\n"),
+        ("residual admin ceiling passes (lab.27)",
+         "Số kết nối đồng thời tới cổng quản trị/portal bị "
+         "giới hạn, mặc định 256.\n"),
+        ("residual public per-ip rate passes (lab.27)",
+         "Yêu cầu công khai theo IP: 1.200/phút giới hạn "
+         "kết nối mới.\n"),
+        ("residual cam claim list passes (lab.27)",
+         "Cấm claim dashboard không bao giờ treo; cấm claim "
+         "mọi kết nối idle đều bị thu hồi.\n"),
+        ("residual do not claim idle reaped passes (lab.27)",
+         "We do not claim idle relay connections are always "
+         "reaped.\n"),
+        ("residual dash qualified passes (lab.27)",
+         "Dashboard luôn phản hồi ngay trong điều kiện "
+         "thường (trừ khi store treo: cổng handler bão "
+         "hoà, quá tải nhận 503 đếm được).\n"),
+        ("residual portal argon2 gate passes (lab.27)",
+         "Portal login đi qua cổng Argon2 giới hạn đồng "
+         "thời dùng chung.\n"),
+        ("residual per-token stream cap passes (lab.27)",
+         "Trần stream theo token chặn một tenant chiếm mọi "
+         "stream của token đó.\n"),
+        ("residual relay cap en passes (lab.27)",
+         "The relay enforces a per-IP concurrent cap and "
+         "an idle deadline after the head.\n"),
+        ("residual dash gated mechanism passes (lab.27)",
+         "Dashboard store work runs under a gate; overload "
+         "returns 503 instead of queueing without bound.\n"),
+        ("residual khong tuyen bo dash passes (lab.27)",
+         "Không tuyên bố dashboard không bao giờ treo.\n"),
+        ("residual udp idle relay deadline passes (lab.27)",
+         "Idle UDP mappings expire after 30 s; relay "
+         "streams have a generous idle deadline.\n"),
+        ("residual dash fast normal passes (lab.27)",
+         "Dashboard phản hồi nhanh trong điều kiện thường "
+         "(trừ khi store treo: cổng handler bão hoà và "
+         "quá tải nhận 503).\n"),
+        ("residual relay tran dong thoi passes (lab.27)",
+         "Trần đồng thời theo IP chặn flood relay công "
+         "khai.\n"),
+        ("residual relay per-ip cap passes (lab.27)",
+         "Public relay enforces a per-IP "
+         "concurrent-connection cap.\n"),
+        ("residual relay idle deadline passes (lab.27)",
+         "Relay có idle deadline 900 giây, ghi chờ quá "
+         "deadline cũng bị đóng.\n"),
+        ("residual relay streams deadline passes (lab.27)",
+         "Public streams have an idle deadline.\n"),
+    ):
+        run_case(name,
+                 lambda r, t=text: _fixture(
+                     r, GOOD_VI, GOOD_EN, docs={"x.md": t}))
 
     failed = [c for c in cases if not c[1]]
     print(f"check-deterministic self-test: "

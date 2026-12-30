@@ -112,6 +112,11 @@ pub async fn start_broker_on(
         // limiter (which has its own tests): the default public
         // per-IP ceiling (1,200/min) would cut the 1,000-stream
         // churn stage from a single loopback source.
+        // Same for the lab.27 public concurrency bounds: the
+        // 1,000-stream churn stage holds more than the default
+        // per-IP cap (256) from one loopback source at once.
+        max_public_connections: 16_384,
+        public_max_concurrent_per_ip: 4096,
         abuse_policy: AbusePolicy {
             public_per_ip: 1_000_000,
             public_per_token: 1_000_000,

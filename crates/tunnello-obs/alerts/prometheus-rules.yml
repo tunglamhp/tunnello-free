@@ -153,6 +153,26 @@ groups:
         annotations:
           summary: "Tunnello blocking-store gate is saturated"
           description: "All admission-gate permits are held for 2 minutes: admission/cleanup queue asynchronously and auth reload/quota reads defer. Investigate the token store first; raise --ws-max-admissions (hard cap 128) only if the store is healthy."
+      - alert: TunnelloPublicPoolSaturated
+        expr: >-
+          tunnello_public_pool_capacity > 0
+          and tunnello_public_pool_in_use >= tunnello_public_pool_capacity
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello public relay pool is saturated; new visitors are refused"
+          description: "All public relay permits are held for 2 minutes. Check tunnello_public_pool_rejected_total, tunnello_public_per_ip_rejected_total and tunnello_public_idle_timeouts_total; raise --public-max-connections (hard cap 16384) only if the visitor load is legitimate."
+      - alert: TunnelloPublicRelayRefusals
+        expr: >-
+          increase(tunnello_public_per_ip_rejected_total[10m]) > 0
+          or increase(tunnello_public_idle_timeouts_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tunnello public visitors are hitting per-IP or idle bounds"
+          description: "Visitors were refused at the per-IP concurrent cap or relay streams were reaped by the idle deadline in the last 10 minutes. Counts are aggregate only; check for a flooding source or stalled origins before raising --public-max-per-ip or --public-idle-timeout-secs."
       - alert: TunnelloStoreBoundedWait
         expr: >-
           increase(tunnello_auth_reload_deferred_total[10m]) > 0

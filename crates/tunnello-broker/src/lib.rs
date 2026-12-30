@@ -47,7 +47,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
@@ -234,6 +234,44 @@ pub const DEFAULT_MAX_CONCURRENT_ADMISSIONS: usize = 32;
 /// with a counter (auth reload, quota scrape) — never as
 /// unbounded blocking tasks.
 pub const MAX_CONCURRENT_ADMISSIONS: usize = 128;
+
+/// Default concurrent public visitor connections admitted by the
+/// shared HTTP/HTTPS/TCP relay pool (lab.27 lane B; previously a
+/// hardcoded 4096 semaphore). One permit per accepted public
+/// connection, held until its relay ends, so visitor floods can
+/// occupy at most this many connection tasks/FDs. CLI:
+/// `serve --public-max-connections <n>`.
+pub const DEFAULT_MAX_PUBLIC_CONNECTIONS: usize = 4096;
+/// Hard cap on [`BrokerConfig::max_public_connections`], however
+/// configured. 0 is never unlimited.
+pub const MAX_PUBLIC_CONNECTIONS: usize = 16_384;
+/// Default concurrent public connections one source IP may hold
+/// (lab.27 lane B). The per-IP rate limit bounds *new* connections
+/// per minute, but without a concurrency cap one source could
+/// accumulate idle relays until it held the whole pool; 256 is
+/// generous for shared-NAT visitors (a browser holds a handful
+/// per host) while one source can hold at most 1/16 of the
+/// default pool. CLI: `serve --public-max-per-ip <n>`.
+pub const DEFAULT_PUBLIC_MAX_CONCURRENT_PER_IP: usize = 256;
+/// Hard cap on [`BrokerConfig::public_max_concurrent_per_ip`],
+/// however configured. 0 is never unlimited; the shared pool
+/// still bounds the total when this is set above it.
+pub const MAX_PUBLIC_MAX_CONCURRENT_PER_IP: usize = 4096;
+/// Default public relay idle deadline (lab.27 lane B): a relay
+/// with no bytes in either direction for this long is closed and
+/// its pool/per-IP permits released, so a visitor that sends a
+/// valid head then goes silent (or a blocked write/credit wait)
+/// cannot hold a permit forever. Activity in either direction
+/// resets the deadline, so SSE/WebSocket/TCP streams that keep
+/// moving bytes are unaffected; a stream silent for the full
+/// window is closed fail-closed. CLI:
+/// `serve --public-idle-timeout-secs <n>`.
+pub const DEFAULT_PUBLIC_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
+/// Shortest accepted [`BrokerConfig::public_idle_timeout`].
+pub const MIN_PUBLIC_IDLE_TIMEOUT: Duration = Duration::from_millis(10);
+/// Longest accepted [`BrokerConfig::public_idle_timeout`]: there
+/// is no disable/unlimited value.
+pub const MAX_PUBLIC_IDLE_TIMEOUT: Duration = Duration::from_secs(86_400);
 
 /// One operator-issued token as stored by the broker: hash only, never the
 /// raw token.
@@ -437,6 +475,29 @@ pub struct BrokerConfig {
     /// within `1..=MAX_CONCURRENT_ADMISSIONS`; 0 is never
     /// unlimited. CLI: `serve --ws-max-admissions <n>`.
     pub max_concurrent_admissions: usize,
+    /// Concurrent public visitor connections admitted by the
+    /// shared HTTP/HTTPS/TCP relay pool (lab.27 lane B): one
+    /// permit per accepted connection, excess refused at accept
+    /// time before head parsing/TLS (fail-closed). Must be within
+    /// `1..=MAX_PUBLIC_CONNECTIONS`; 0 is never unlimited.
+    /// CLI: `serve --public-max-connections <n>`.
+    pub max_public_connections: usize,
+    /// Concurrent public connections one source IP may hold
+    /// across HTTP/HTTPS/TCP (lab.27 lane B), on top of the
+    /// per-IP new-connection rate limit: excess connections from
+    /// a saturated source are refused at accept time while other
+    /// sources keep their allowance. Must be within
+    /// `1..=MAX_PUBLIC_MAX_CONCURRENT_PER_IP`; 0 is never
+    /// unlimited. CLI: `serve --public-max-per-ip <n>`.
+    pub public_max_concurrent_per_ip: usize,
+    /// Public relay idle deadline (lab.27 lane B): no bytes in
+    /// either direction for this long closes the relay and
+    /// releases its permits; a write/credit wait that outlives
+    /// the deadline closes it too. Must be within
+    /// `MIN_PUBLIC_IDLE_TIMEOUT..=MAX_PUBLIC_IDLE_TIMEOUT`;
+    /// zero never disables it. CLI:
+    /// `serve --public-idle-timeout-secs <n>`.
+    pub public_idle_timeout: Duration,
     /// Explicit dev escape hatch: allow plain WS on a non-loopback bind.
     /// Never set this in production; a warning is logged when it takes effect.
     pub allow_plain_dev: bool,
@@ -552,6 +613,12 @@ impl std::fmt::Debug for BrokerConfig {
             .field("max_sessions", &self.max_sessions)
             .field("max_concurrent_handshakes", &self.max_concurrent_handshakes)
             .field("max_concurrent_admissions", &self.max_concurrent_admissions)
+            .field("max_public_connections", &self.max_public_connections)
+            .field(
+                "public_max_concurrent_per_ip",
+                &self.public_max_concurrent_per_ip,
+            )
+            .field("public_idle_timeout", &self.public_idle_timeout)
             .field("store", &self.store.is_some())
             .field("dashboard", &self.dashboard.is_some())
             .field("dns_resolver", &self.dns_resolver.is_some())
@@ -580,6 +647,9 @@ impl Default for BrokerConfig {
             max_sessions: 1024,
             max_concurrent_handshakes: DEFAULT_MAX_CONCURRENT_HANDSHAKES,
             max_concurrent_admissions: DEFAULT_MAX_CONCURRENT_ADMISSIONS,
+            max_public_connections: DEFAULT_MAX_PUBLIC_CONNECTIONS,
+            public_max_concurrent_per_ip: DEFAULT_PUBLIC_MAX_CONCURRENT_PER_IP,
+            public_idle_timeout: DEFAULT_PUBLIC_IDLE_TIMEOUT,
             allow_plain_dev: false,
             ping_interval: Duration::from_secs(20),
             pong_deadline: Duration::from_secs(10),
@@ -1330,7 +1400,26 @@ pub(crate) struct BrokerState {
     quota_refresh_running: AtomicBool,
     /// One deferred background auth reload at a time (lab.25).
     auth_reload_running: AtomicBool,
+    /// Shared public HTTP/HTTPS/TCP relay pool (lab.27 lane B):
+    /// one permit per accepted visitor connection, held until
+    /// its relay ends.
     public_semaphore: Arc<Semaphore>,
+    /// Configured public-pool capacity (clamped), for metrics
+    /// occupancy: in-use = capacity - available permits.
+    public_pool_capacity: usize,
+    /// Concurrent public connections held per source IP
+    /// (lab.27 lane B). Every entry holds at least one pool
+    /// permit, so the map can never exceed the pool capacity
+    /// (<= MAX_PUBLIC_CONNECTIONS entries) however many distinct
+    /// sources churn; entries are removed at zero. The addresses
+    /// live only in this map: metrics/audit/log surfaces count
+    /// refusals in aggregate and never record a source IP.
+    public_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    /// Configured per-IP concurrent cap (clamped).
+    public_max_concurrent_per_ip: usize,
+    /// Public relay idle deadline (clamped; see
+    /// [`DEFAULT_PUBLIC_IDLE_TIMEOUT`]).
+    public_idle_timeout: Duration,
     stats: Arc<StatsInner>,
     next_owner: AtomicU64,
     auth_guard: Mutex<AuthGuard>,
@@ -2281,6 +2370,11 @@ impl BrokerState {
         self.metrics.set_handshake_pool(pool.capacity, pool.in_use);
         self.metrics
             .set_admission_gate(pool.admission_gate_capacity, pool.admission_gate_in_use);
+        let public_available = self.public_semaphore.available_permits();
+        self.metrics.set_public_pool(
+            self.public_pool_capacity as u64,
+            self.public_pool_capacity.saturating_sub(public_available) as u64,
+        );
         let stats = self.stats_snapshot();
         self.metrics.set_active_sessions(stats.sessions as u64);
         // Quota from the bounded-wait cache (lab.25): a scrape
@@ -2931,6 +3025,32 @@ fn validate_config(config: &BrokerConfig) -> Result<String, BrokerError> {
              (fail-closed, 0 is not unlimited)"
         )));
     }
+    if config.max_public_connections == 0 || config.max_public_connections > MAX_PUBLIC_CONNECTIONS
+    {
+        return Err(BrokerError::Config(format!(
+            "max_public_connections must be within \
+             1..={MAX_PUBLIC_CONNECTIONS} \
+             (fail-closed, 0 is not unlimited)"
+        )));
+    }
+    if config.public_max_concurrent_per_ip == 0
+        || config.public_max_concurrent_per_ip > MAX_PUBLIC_MAX_CONCURRENT_PER_IP
+    {
+        return Err(BrokerError::Config(format!(
+            "public_max_concurrent_per_ip must be within \
+             1..={MAX_PUBLIC_MAX_CONCURRENT_PER_IP} \
+             (fail-closed, 0 is not unlimited)"
+        )));
+    }
+    if config.public_idle_timeout < MIN_PUBLIC_IDLE_TIMEOUT
+        || config.public_idle_timeout > MAX_PUBLIC_IDLE_TIMEOUT
+    {
+        return Err(BrokerError::Config(
+            "public_idle_timeout must be within 10ms..=86400s \
+             (fail-closed, 0 does not disable it)"
+                .to_string(),
+        ));
+    }
     if config.slug_freeze > MAX_SLUG_FREEZE {
         return Err(BrokerError::Config(format!(
             "slug_freeze exceeds maximum {} days",
@@ -3399,7 +3519,21 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         quota_cache: Mutex::new(None),
         quota_refresh_running: AtomicBool::new(false),
         auth_reload_running: AtomicBool::new(false),
-        public_semaphore: Arc::new(Semaphore::new(4096)),
+        public_semaphore: Arc::new(Semaphore::new(
+            config
+                .max_public_connections
+                .clamp(1, MAX_PUBLIC_CONNECTIONS),
+        )),
+        public_pool_capacity: config
+            .max_public_connections
+            .clamp(1, MAX_PUBLIC_CONNECTIONS),
+        public_per_ip: Arc::new(Mutex::new(HashMap::new())),
+        public_max_concurrent_per_ip: config
+            .public_max_concurrent_per_ip
+            .clamp(1, MAX_PUBLIC_MAX_CONCURRENT_PER_IP),
+        public_idle_timeout: config
+            .public_idle_timeout
+            .clamp(MIN_PUBLIC_IDLE_TIMEOUT, MAX_PUBLIC_IDLE_TIMEOUT),
         stats: Arc::new(StatsInner {
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
@@ -4731,6 +4865,89 @@ where
 const MAX_HTTP_HEAD: usize = 64 * 1024;
 const HTTP_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Why a public visitor was refused at accept time (lab.27).
+enum PublicRefusal {
+    /// Source IP already holds the per-IP concurrent cap.
+    PerIp,
+    /// Shared relay pool exhausted.
+    Pool,
+}
+
+/// One admitted public connection (lab.27 lane B): holds a
+/// shared-pool permit and one slot of the source IP's concurrent
+/// allowance until the connection task ends, on every exit path
+/// (normal close, error, idle reap, panic unwind). Dropping
+/// releases both; the per-IP entry is removed at zero so the map
+/// only ever holds sources with live connections.
+struct PublicPermit {
+    _pool: OwnedSemaphorePermit,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for PublicPermit {
+    fn drop(&mut self) {
+        release_public_ip(&self.per_ip, self.ip);
+    }
+}
+
+/// Per-IP allowance key: IPv4-mapped IPv6 sources share the
+/// allowance of their IPv4 form, so one source cannot double
+/// its cap by arriving over both address families.
+fn public_ip_key(ip: IpAddr) -> IpAddr {
+    ip.to_canonical()
+}
+
+fn release_public_ip(per_ip: &Mutex<HashMap<IpAddr, usize>>, ip: IpAddr) {
+    let mut map = per_ip.lock().unwrap();
+    if let Some(count) = map.get_mut(&ip) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(&ip);
+        }
+    }
+}
+
+impl BrokerState {
+    /// Admit one public connection from `ip` under the per-IP
+    /// concurrent cap and the shared relay pool (lab.27 lane B),
+    /// in that order so a saturated source never consumes a pool
+    /// permit. Refusals are counted in aggregate metrics only;
+    /// the source address is never logged or audited. The per-IP
+    /// rate limiter (new connections per minute) still runs
+    /// before this in every accept loop: neither bound loosens
+    /// the other.
+    fn try_acquire_public(&self, ip: IpAddr) -> Result<PublicPermit, PublicRefusal> {
+        let ip = public_ip_key(ip);
+        {
+            let mut map = self.public_per_ip.lock().unwrap();
+            let held = map.entry(ip).or_insert(0);
+            if *held >= self.public_max_concurrent_per_ip {
+                if *held == 0 {
+                    map.remove(&ip);
+                }
+                drop(map);
+                self.metrics.inc_public_per_ip_rejected();
+                self.note_anomaly(AK::PublicRateLimited);
+                return Err(PublicRefusal::PerIp);
+            }
+            *held += 1;
+        }
+        match self.public_semaphore.clone().try_acquire_owned() {
+            Ok(pool) => Ok(PublicPermit {
+                _pool: pool,
+                per_ip: self.public_per_ip.clone(),
+                ip,
+            }),
+            Err(_) => {
+                release_public_ip(&self.public_per_ip, ip);
+                self.metrics.inc_public_pool_rejected();
+                Err(PublicRefusal::Pool)
+            }
+        }
+    }
+}
+
 async fn http_accept_loop(
     listener: TcpListener,
     state: Arc<BrokerState>,
@@ -4767,14 +4984,16 @@ async fn http_accept_loop(
             });
             continue;
         }
-        let permit = match state.public_semaphore.clone().try_acquire_owned() {
+        let permit = match state.try_acquire_public(peer.ip()) {
             Ok(p) => p,
-            Err(_) => {
+            Err(refusal) => {
+                let (status, reason, body) = match refusal {
+                    PublicRefusal::PerIp => (429, "Too Many Requests", "too many requests"),
+                    PublicRefusal::Pool => (503, "Service Unavailable", "broker busy"),
+                };
                 tokio::spawn(async move {
                     let mut stream = stream;
-                    let _ =
-                        write_http_error(&mut stream, 503, "Service Unavailable", "broker busy")
-                            .await;
+                    let _ = write_http_error(&mut stream, status, reason, body).await;
                 });
                 continue;
             }
@@ -4821,8 +5040,10 @@ async fn https_accept_loop(
             state.note_anomaly(AK::PublicRateLimited);
             continue;
         }
-        let permit = match state.public_semaphore.clone().try_acquire_owned() {
+        let permit = match state.try_acquire_public(peer.ip()) {
             Ok(p) => p,
+            // Per-IP cap or pool exhausted: drop at accept, no
+            // TLS work and no error oracle (as before).
             Err(_) => continue,
         };
         let state = state.clone();
@@ -4889,7 +5110,7 @@ async fn tcp_accept_loop(
             });
             continue;
         }
-        let permit = match state.public_semaphore.clone().try_acquire_owned() {
+        let permit = match state.try_acquire_public(peer.ip()) {
             Ok(p) => p,
             Err(_) => continue,
         };
@@ -4898,7 +5119,17 @@ async fn tcp_accept_loop(
         tokio::spawn(async move {
             let _permit = permit;
             match session.open_stream(TunnelKind::Tcp).await {
-                Ok(conn) => relay(session, conn, stream, Vec::new()).await,
+                Ok(conn) => {
+                    relay(
+                        session,
+                        conn,
+                        stream,
+                        Vec::new(),
+                        conn_state.public_idle_timeout,
+                        conn_state.metrics.clone(),
+                    )
+                    .await
+                }
                 Err(_) => {
                     conn_state
                         .metrics
@@ -4925,8 +5156,21 @@ where
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}\n",
         body.len() + 1
     );
-    stream.write_all(response.as_bytes()).await?;
-    stream.shutdown().await
+    // Bounded (lab.27): a refused visitor that never reads must
+    // not hold its error-write task forever; the refusal paths
+    // spawn these without a pool permit.
+    match timeout(Duration::from_secs(5), async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.shutdown().await
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "http error write timed out",
+        )),
+    }
 }
 
 /// Extract the slug from a Host header value for `base_domain`.
@@ -5251,8 +5495,14 @@ async fn handle_http_conn<S>(
                         key_authorization.len(),
                         key_authorization
                     );
-                    let _ = stream.write_all(response.as_bytes()).await;
-                    let _ = stream.shutdown().await;
+                    // Bounded like write_http_error (lab.27): a
+                    // non-reading visitor must not hold the
+                    // public permit on this write.
+                    let _ = timeout(Duration::from_secs(5), async {
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    })
+                    .await;
                     return;
                 }
                 None => {
@@ -5368,7 +5618,15 @@ async fn handle_http_conn<S>(
     // the relay is byte-transparent after the head.
     let mut initial = parsed.forwarded_head;
     initial.extend_from_slice(&parsed.rest);
-    relay(session, conn, stream, initial).await;
+    relay(
+        session,
+        conn,
+        stream,
+        initial,
+        state.public_idle_timeout,
+        state.metrics.clone(),
+    )
+    .await;
     state
         .metrics
         .observe_request_duration(Protocol::Http, request_started.elapsed().as_secs_f64());
@@ -5385,8 +5643,25 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// client backpressures the visitor instead of broker memory); inbound
 /// bytes are written to the visitor and credit is re-granted after each
 /// drained chunk. Half-close is propagated in both directions.
-async fn relay<S>(session: Arc<SessionHandle>, conn: StreamConn, stream: S, initial: Vec<u8>)
-where
+///
+/// Idle deadline (lab.27 lane B): `idle_timeout` after the last
+/// byte moved in either direction the relay closes the stream
+/// (fail-closed) and the caller releases the pool/per-IP
+/// permits. Every await that can block inside the relay — the
+/// initial head send, the visitor write + credit grant, and the
+/// credit/bandwidth wait inside `send_data_chunked` — is bounded
+/// by the same deadline, so a blocked write cannot outlive it
+/// either. Credit grants alone do not reset the deadline: only
+/// bytes (or a half-close) count as activity. Reaps are counted
+/// in aggregate metrics; no source identity is recorded.
+async fn relay<S>(
+    session: Arc<SessionHandle>,
+    conn: StreamConn,
+    stream: S,
+    initial: Vec<u8>,
+    idle_timeout: Duration,
+    metrics: Arc<Metrics>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let StreamConn {
@@ -5396,15 +5671,29 @@ where
     let stream_id = stream_state.id;
     let (mut read_half, mut write_half) = tokio::io::split(stream);
 
-    if !initial.is_empty()
-        && session
-            .send_data_chunked(&stream_state, &initial)
-            .await
-            .is_err()
-    {
-        session.cleanup_stream(stream_id, true);
-        let _ = write_half.shutdown().await;
-        return;
+    let mut idle_deadline = TokioInstant::now() + idle_timeout;
+    if !initial.is_empty() {
+        match timeout_at(
+            idle_deadline,
+            session.send_data_chunked(&stream_state, &initial),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                idle_deadline = TokioInstant::now() + idle_timeout;
+            }
+            Ok(Err(_)) => {
+                session.cleanup_stream(stream_id, true);
+                let _ = write_half.shutdown().await;
+                return;
+            }
+            Err(_) => {
+                metrics.inc_public_idle_timeout();
+                session.cleanup_stream(stream_id, true);
+                let _ = write_half.shutdown().await;
+                return;
+            }
+        }
     }
 
     let mut public_eof = false;
@@ -5435,19 +5724,47 @@ where
                 // revoke). Discard and close the public socket.
                 break;
             }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                // No bytes in either direction for the whole idle
+                // window: reap fail-closed, releasing the stream
+                // slot and (via the caller) the pool/per-IP permits.
+                metrics.inc_public_idle_timeout();
+                session.cleanup_stream(stream_id, true);
+                break;
+            }
             event = inbound_rx.recv(), if !client_eof => {
                 match event {
                     Some(InboundEvent::Data(data)) => {
                         let len = data.len() as u32;
-                        if write_half.write_all(&data).await.is_err() {
-                            session.cleanup_stream(stream_id, true);
-                            break;
+                        idle_deadline = TokioInstant::now() + idle_timeout;
+                        // The visitor write and the credit grant
+                        // (bandwidth debt wait) are bounded by the
+                        // idle deadline: a visitor that stops
+                        // reading cannot hold the relay past it.
+                        let drained = async {
+                            if write_half.write_all(&data).await.is_err() {
+                                return false;
+                            }
+                            session.grant_credit(&stream_state, len).await;
+                            true
+                        };
+                        match timeout_at(idle_deadline, drained).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                session.cleanup_stream(stream_id, true);
+                                break;
+                            }
+                            Err(_) => {
+                                metrics.inc_public_idle_timeout();
+                                session.cleanup_stream(stream_id, true);
+                                break;
+                            }
                         }
-                        session.grant_credit(&stream_state, len).await;
                     }
                     Some(InboundEvent::HalfClose) => {
                         client_eof = true;
-                        let _ = write_half.shutdown().await;
+                        idle_deadline = TokioInstant::now() + idle_timeout;
+                        let _ = timeout_at(idle_deadline, write_half.shutdown()).await;
                     }
                     None => {
                         // Inbound channel dropped: stream was cleaned up.
@@ -5459,21 +5776,37 @@ where
                 match read {
                     Ok(0) => {
                         public_eof = true;
+                        idle_deadline = TokioInstant::now() + idle_timeout;
                         if let Ok(frame) = Frame::new(Opcode::HalfClose, stream_id, Vec::new()) {
-                            let _ = timeout(
-                                Duration::from_secs(5),
+                            let _ = timeout_at(
+                                idle_deadline.min(
+                                    TokioInstant::now() + Duration::from_secs(5),
+                                ),
                                 session.send_frame_await(frame),
-                            ).await;
+                            )
+                            .await;
                         }
                     }
                     Ok(n) => {
-                        if session
-                            .send_data_chunked(&stream_state, &read_buf[..n])
-                            .await
-                            .is_err()
+                        idle_deadline = TokioInstant::now() + idle_timeout;
+                        // Credit/bandwidth waits inside the send
+                        // are bounded by the idle deadline.
+                        match timeout_at(
+                            idle_deadline,
+                            session.send_data_chunked(&stream_state, &read_buf[..n]),
+                        )
+                        .await
                         {
-                            session.cleanup_stream(stream_id, true);
-                            break;
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                session.cleanup_stream(stream_id, true);
+                                break;
+                            }
+                            Err(_) => {
+                                metrics.inc_public_idle_timeout();
+                                session.cleanup_stream(stream_id, true);
+                                break;
+                            }
                         }
                     }
                     Err(_) => {
@@ -5492,7 +5825,7 @@ where
     }
 
     session.cleanup_stream(stream_id, false);
-    let _ = write_half.shutdown().await;
+    let _ = timeout(Duration::from_secs(5), write_half.shutdown()).await;
 }
 
 /// The one broker log line emitted when a tunnel session is accepted.
@@ -5502,6 +5835,32 @@ where
 /// (authenticated) and the audit token-id column, not in plain logs.
 fn session_accepted_log(kinds: &[TunnelKind]) -> String {
     format!("tunnello-broker: session accepted tunnels {kinds:?}")
+}
+
+#[cfg(test)]
+mod public_permit_tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_mapped_source_shares_ipv4_allowance_key() {
+        let v4: IpAddr = "192.0.2.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert_eq!(public_ip_key(mapped), v4);
+        assert_eq!(public_ip_key(v4), v4);
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        assert_eq!(public_ip_key(v6), v6);
+    }
+
+    #[test]
+    fn release_removes_entry_at_zero() {
+        let map = Mutex::new(HashMap::from([("192.0.2.7".parse::<IpAddr>().unwrap(), 1)]));
+        release_public_ip(&map, "192.0.2.7".parse().unwrap());
+        assert!(map.lock().unwrap().is_empty());
+        // Releasing an absent source is a no-op, never a panic
+        // or a negative count.
+        release_public_ip(&map, "192.0.2.7".parse().unwrap());
+        assert!(map.lock().unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -18,14 +18,19 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.26`, not an official
-> release; merged via PR #37 into main `7bae731`, CI 4/4
+> **Status: lab/preview `v0.1.0-lab.27`, not an official
+> release; branch `lab27` not merged yet and no prerelease
+> yet (lab.26 merged via PR #37 into main `7bae731`, CI 4/4
 > incl. ARM64 qemu, unsigned prerelease `v0.1.0-lab.26`
-> with 7 assets.** Internal
-> verification: 635 workspace tests (lab.26 round on a real
-> host: 635/635; lab.25 was 631 tests, its VM round 618 pass
-> + 13 VM UDP/DNS environment failures, the same
-> classification as lab.24), a WebSocket handshake pool
+> with 7 assets).** Internal
+> verification: 649 workspace tests (lab.27 round on a real
+> host, TMPDIR on VeraCrypt: 648/649 — the only failure was
+> the concurrent quota test
+> `concurrent_usage_writes_from_two_stores_lose_nothing`
+> hitting SQLite busy under VeraCrypt fsync; that test alone
+> with a tmpfs TMPDIR passed 1/1 and 5/5 repeats, recorded
+> plainly with no test change; lab.26 was 635 tests, real
+> host 635/635), a WebSocket handshake pool
 > `serve --ws-max-handshakes` 1..=4,096 (default 256, 0
 > never unlimited; over-pool connections get an immediate
 > 503 at accept, one 10-second total deadline covers TLS +
@@ -49,7 +54,7 @@ is configured). No inbound router ports, no static IP client-side.
 > SQLite BUSY/in-memory store/no reader: one 401 or counted
 > stale quota + background refresh, as in lab.25); pool and gate capacity/in_use/rejected/
 > admission-timeout/deferred/stale/store-task-failure
-> metrics (series cap 373) plus a `handshake_pool` doctor
+> metrics (series cap 379) plus a `handshake_pool` doctor
 > check, Fail when saturated, Warn at ≥80% or after any
 > rejection/timeout/deferred/stale, stale quota named),
 > a certificate-reload
@@ -63,7 +68,22 @@ is configured). No inbound router ports, no static IP client-side.
 > WARN), an admin/portal concurrent-connection ceiling
 > `serve --admin-max-connections` 1..=4,096 (default 256, 0
 > never unlimited) plus a 10-second total request deadline
-> against slowloris, an operator-configurable
+> against slowloris, since lab.27 every dashboard/portal
+> handler on a blocking thread under a bounded gate (8
+> running + 32 queued, 2-second queue / 60-second execution
+> deadlines, counted 503 on overload
+> `tunnello_admin_gate_rejected_total`; `/healthz`/`/readyz`
+> and loopback metrics bypass the handler gate) so a hung
+> store or portal flood cannot occupy every async worker
+> (except gate saturation: 503), a configurable public relay
+> pool `serve --public-max-connections` (default 4,096, hard
+> cap 16,384), a per-IP concurrent cap
+> `serve --public-max-per-ip` (default 256, hard cap 4,096;
+> excess HTTP 429, excess HTTPS/TCP dropped at accept) and
+> an idle deadline `serve --public-idle-timeout-secs`
+> (default 900 seconds with no bytes either way, no disable
+> value; a trickle holds its permit until the deadline
+> closes the relay), an operator-configurable
 > per-session tunnel ceiling `--max-tunnels-per-session`
 > (default 2, hard cap 16, fail-closed; CLI-created tokens work
 > immediately via broker reload on auth miss through the
@@ -211,7 +231,7 @@ is configured). No inbound router ports, no static IP client-side.
   `scripts/ci-arm64.sh` plus a CI workflow (locally 344/344 qemu
   tests in one clean run; the workflow has run green on GitHub,
   348/348 qemu tests) — [docs/arm64.md](docs/arm64.md).
-- **Deterministic checks + SBOM validators (lab.8–lab.26)**:
+- **Deterministic checks + SBOM validators (lab.8–lab.27)**:
   package counts in the README are recomputed from `Cargo.lock`,
   forbidden claims (lab.11: the negation must govern the claim
   within its clause, within 100 characters — an unrelated negation
@@ -231,7 +251,11 @@ is configured). No inbound router ports, no static IP client-side.
   plus wider forbidden synonyms and stale markers, (lab.26) a
   residual-claim layer catching store residuals (401/stale
   quota/audit order) laundered into absolute claims plus stale
-  download markers, self-test 343/343, and
+  download markers, (lab.27) dashboard/portal + relay
+  idle/per-IP residual layers (the integrator narrowed the
+  cap/deadline existence patterns when the mechanisms landed;
+  absolute never/always shapes stay forbidden), self-test
+  388/388, and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
@@ -244,7 +268,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.26 package itself is still unsigned
+  rejected; the lab.27 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -267,15 +291,13 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.26 binaries (packaged with
-`scripts/package.sh` on a real host in the lab.26 round,
+reconnect 0.58 s. Stripped lab.27 binaries (packaged with
+`scripts/package.sh` on a real host in the lab.27 round,
 checker `--bin-dir` matches these numbers byte for byte):
-broker 5,532,240 B (6 MiB budget; lab.25 packaged on a VM
-5,548,776 B — a different build host; lab.24 integrated on
-a real host 5,475,024 B), client 2,281,512 B (3 MiB budget;
-same as lab.24 on a real host), acme 2,857,736 B (same as
-lab.24 on a real host). Building needs
-Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
+broker 5,569,616 B (6 MiB budget; lab.26 on a real host
+5,532,240 B), client 2,281,512 B (3 MiB budget; same as
+lab.26 on a real host), acme 2,857,736 B (same as lab.26 on
+a real host). Building needs Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate
 (max 2 concurrent verify/hash, +4 queued, then 429) caps the

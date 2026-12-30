@@ -18,13 +18,17 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.26`, chưa phát hành chính
-> thức; đã merge PR #37 vào main `7bae731`, CI 4/4 gồm
-> ARM64 qemu, prerelease unsigned `v0.1.0-lab.26` 7 asset.**
+> **Trạng thái: lab/preview `v0.1.0-lab.27`, chưa phát hành chính
+> thức; branch `lab27` chưa merge/chưa có prerelease (lab.26 đã
+> merge PR #37 vào main `7bae731`, CI 4/4 gồm ARM64 qemu,
+> prerelease unsigned `v0.1.0-lab.26` 7 asset).**
 > Kiểm chứng nội bộ:
-> 635 test workspace (máy thật lamqt-ev vòng lab.26: 635/635;
-> lab.25 là 631 test, VM vòng đó 618 pass + 13 fail môi trường
-> UDP/DNS của VM đúng phân loại lab.24),
+> 649 test workspace (máy thật lamqt-ev vòng lab.27, TMPDIR trên
+> VeraCrypt: 648/649 — fail duy nhất là test quota đồng thời
+> `concurrent_usage_writes_from_two_stores_lose_nothing` lỗi
+> SQLite busy dưới fsync VeraCrypt; chạy riêng test đó với
+> TMPDIR tmpfs: 1/1 và lặp 5/5 xanh, ghi thẳng không sửa test;
+> lab.26 là 635 test, máy thật 635/635),
 > pool handshake WebSocket
 > `serve --ws-max-handshakes` 1..=4.096 (mặc định 256, 0
 > không bao giờ là không giới hạn; vượt pool nhận 503 ngay
@@ -46,7 +50,7 @@ router, không cần IP tĩnh phía client.
 > được: một 401 hoặc quota stale đếm được + làm mới nền như
 > lab.25 — SQLite BUSY/in-memory/không mở được reader); metric pool + cổng store
 > capacity/in_use/rejected/admission-timeouts/deferred/
-> stale/store-task-failures (trần series 373) + doctor
+> stale/store-task-failures (trần series 379) + doctor
 > `handshake_pool` Fail khi bão hoà, Warn khi ≥80% hoặc đã
 > có rejection/timeout/deferred/stale, quota stale nêu tên),
 > sửa flake reload chứng chỉ
@@ -58,8 +62,22 @@ router, không cần IP tĩnh phía client.
 > luận — [docs/udp.md](docs/udp.md)), trần kết nối đồng thời
 > admin/portal `serve --admin-max-connections` 1..=4.096
 > (mặc định 256, 0 không bao giờ là không giới hạn) + deadline
-> tổng 10 giây cho một request chống slowloris
-> ([docs/dashboard.md](docs/dashboard.md)), trần tunnel mỗi phiên operator cấu hình
+> tổng 10 giây cho một request chống slowloris, từ lab.27 mọi
+> handler dashboard/portal chạy trên blocking thread dưới cổng
+> giới hạn (8 chạy + 32 xếp hàng, deadline xếp hàng 2 giây/thực
+> thi 60 giây, quá tải 503 đếm được
+> `tunnello_admin_gate_rejected_total`; `/healthz`/`/readyz` và
+> metrics loopback không qua cổng handler) nên store treo/flood
+> portal không chiếm hết async worker (trừ bão hoà cổng: 503),
+> relay công khai có pool cấu hình được
+> `serve --public-max-connections` (mặc định 4.096, trần cứng
+> 16.384), trần đồng thời theo IP `serve --public-max-per-ip`
+> (mặc định 256, trần cứng 4.096; HTTP thừa 429, HTTPS/TCP thừa
+> đóng ngay) và idle deadline `serve --public-idle-timeout-secs`
+> (mặc định 900 giây không byte hai chiều, không có giá trị tắt;
+> trickle giữ permit tới khi deadline đóng relay)
+> ([docs/dashboard.md](docs/dashboard.md),
+> [docs/abuse.md](docs/abuse.md)), trần tunnel mỗi phiên operator cấu hình
 > `--max-tunnels-per-session` (mặc định 2, trần cứng 16,
 > fail-closed; token tạo bằng CLI dùng ngay nhờ broker nạp lại
 > khi xác thực hụt qua snapshot reader (trừ khi snapshot không
@@ -188,7 +206,7 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.26)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.27)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
   (lab.11: phủ định phải quản trị claim trong cùng mệnh đề,
   cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
@@ -205,7 +223,10 @@ router, không cần IP tĩnh phía client.
   claim (entity/NFKC/comment/escape/soft-hyphen) + đồng
   nghĩa cấm và stale marker mở rộng, (lab.26) lớp residual-claim
   bắt dạng rửa residual store (401/quota stale/thứ tự audit)
-  thành claim tuyệt đối + stale download, self-test 343/343, và
+  thành claim tuyệt đối + stale download, (lab.27) lớp residual
+  dashboard/portal + relay idle/per-IP (integrator thu hẹp
+  pattern tồn tại trần/deadline khi cơ chế landing, dạng tuyệt
+  đối không bao giờ/luôn giữ cấm), self-test 388/388, và
   (lab.14, khi có
   `--bin-dir`) size README khớp từng byte binary đóng gói bị máy
   chặn;
@@ -216,7 +237,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.26 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.27 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -237,13 +258,12 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.26 (đóng gói bằng `scripts/package.sh` trên
-lamqt-ev vòng lab.26, checker `--bin-dir` khớp từng byte với
-số này): broker 5.532.240 B (trần 6 MiB; lab.25 đóng gói
-trên VM 5.548.776 B — khác máy build; lab.24 tích hợp trên
-lamqt-ev 5.475.024 B), client 2.281.512 B (trần 3 MiB;
-bằng lab.24 lamqt-ev), acme 2.857.736 B (bằng lab.24
-lamqt-ev). Build cần Rust ≥ 1.89.
+stripped lab.27 (đóng gói bằng `scripts/package.sh` trên
+lamqt-ev vòng lab.27, checker `--bin-dir` khớp từng byte với
+số này): broker 5.569.616 B (trần 6 MiB; lab.26 lamqt-ev
+5.532.240 B), client 2.281.512 B (trần 3 MiB; bằng lab.26
+lamqt-ev), acme 2.857.736 B (bằng lab.26 lamqt-ev). Build cần
+Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng

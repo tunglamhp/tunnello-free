@@ -69,6 +69,18 @@ Giới hạn đã biết: nhiều khách hợp lệ sau một IP NAT dùng chung
 phần theo IP; mặc định đặt cao để tránh khoá nhầm, người vận hành
 có thể chỉnh `AbusePolicy` trong cấu hình broker (chưa có cờ CLI).
 
+Ngoài giới hạn kết nối mới theo phút, bề mặt công khai còn có trần
+**đồng thời** (lab.27): pool relay HTTP/HTTPS/TCP chung
+`--public-max-connections` (mặc định 4.096, trần cứng 16.384),
+trần đồng thời theo IP nguồn `--public-max-per-ip` (mặc định 256,
+trần cứng 4.096; HTTP thừa nhận 429, HTTPS/TCP thừa bị đóng ngay
+khi accept) và deadline idle `--public-idle-timeout-secs` (mặc
+định 900 giây không có byte hai chiều thì relay bị đóng
+fail-closed, hoạt động hai chiều đặt lại deadline; không có giá
+trị tắt). Ba bound này chạy cùng rate-limit ở trên, không bound
+nào nới bound nào; từ chối/idle chỉ đếm tổng trong metrics
+`tunnello_public_*`, không ghi IP khách vào metrics/audit/log.
+
 ## 3. Chặn slug giả mạo
 
 Slug cố định bị chặn khi thuộc một trong các nhóm **chung** sau

@@ -82,7 +82,7 @@ use tunnello_proto::{Limits, TunnelKind};
 use crate::abuse::{AccountStatus, ReportTargetKind, REASON_CODES};
 use crate::dashboard::{
     ct_eq, esc, fmt_bytes, fmt_opt_bytes, fmt_time, hash_admin_password, page_head, page_shell,
-    random_hex, verify_admin_password, Argon2Busy, DashboardState, LoginPolicy, Request, Response,
+    random_hex, verify_admin_password, DashboardState, GateBusy, LoginPolicy, Request, Response,
 };
 use crate::mail::OutboundMail;
 use crate::portal_mfa::{
@@ -1059,7 +1059,7 @@ async fn register_post(
                 Some((400, "Mật khẩu chưa hợp lệ. Hãy thử mật khẩu khác.".into())),
             )
         }
-        Err(Argon2Busy) => {
+        Err(GateBusy) => {
             state.audit("portal_register_argon2_busy", None, "via=portal");
             return register_page(
                 dash,
@@ -1176,7 +1176,7 @@ async fn login_post(
         .await
     {
         Ok(ok) => ok,
-        Err(Argon2Busy) => {
+        Err(GateBusy) => {
             state.audit("portal_login_argon2_busy", None, "via=portal");
             return login_page(
                 dash,
@@ -1658,7 +1658,7 @@ async fn reset_post(
                 Some((400, "Mật khẩu chưa hợp lệ. Hãy thử mật khẩu khác.".into())),
             )
         }
-        Err(Argon2Busy) => {
+        Err(GateBusy) => {
             state.audit("portal_password_reset_argon2_busy", None, "via=portal");
             return reset_page(
                 dash,
@@ -2940,7 +2940,7 @@ async fn verify_customer_password(
         .await
     {
         Ok(ok) => Ok(ok),
-        Err(Argon2Busy) => Err(security_page(
+        Err(GateBusy) => Err(security_page(
             state,
             dash,
             theme,
