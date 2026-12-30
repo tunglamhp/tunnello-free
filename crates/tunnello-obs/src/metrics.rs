@@ -47,11 +47,13 @@ pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
 /// gauges, rejected/admission-timeout counters; lab.24 lane A) +
 /// blocking-store gate 5 (admission-gate capacity/in-use gauges,
 /// auth-reload-deferred/quota-stale/store-task-failure counters;
-/// lab.25) + admin handler gate 1 (rejected counter; lab.27)
-/// = 374. Only slots the broker actually
+/// lab.25) + admin handler gate 1 (rejected counter; lab.27
+/// lane A) + public relay pool 5 (capacity/in-use gauges,
+/// pool/per-IP refusal and idle-timeout counters; lab.27
+/// lane B) = 379. Only slots the broker actually
 /// configured ever render; the bound is the worst case at the
 /// custom-certificate configuration cap.
-pub const MAX_SERIES: usize = 115 + MAX_CERT_SLOT_SERIES;
+pub const MAX_SERIES: usize = 120 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -417,6 +419,18 @@ pub struct Metrics {
     /// exceeded its execution deadline, or it panicked.
     /// Aggregate only.
     admin_gate_rejected_total: AtomicU64,
+    /// Public relay pool (lab.27 lane B): capacity/in-use gauges
+    /// for the shared HTTP/HTTPS/TCP visitor permit pool, plus
+    /// since-start counters for visitors refused because the pool
+    /// was exhausted, refused because their source IP already held
+    /// the per-IP concurrent cap, and relay streams reaped by the
+    /// idle deadline. Aggregate only: no source IP, slug or token
+    /// ever labels these series.
+    public_pool_capacity: AtomicI64,
+    public_pool_in_use: AtomicI64,
+    public_pool_rejected_total: AtomicU64,
+    public_per_ip_rejected_total: AtomicU64,
+    public_idle_timeouts_total: AtomicU64,
     request_duration: [Histogram; 3],
     handshake_duration: Histogram,
 }
@@ -453,6 +467,11 @@ impl Metrics {
             quota_stale_total: AtomicU64::new(0),
             store_task_failures_total: AtomicU64::new(0),
             admin_gate_rejected_total: AtomicU64::new(0),
+            public_pool_capacity: AtomicI64::new(0),
+            public_pool_in_use: AtomicI64::new(0),
+            public_pool_rejected_total: AtomicU64::new(0),
+            public_per_ip_rejected_total: AtomicU64::new(0),
+            public_idle_timeouts_total: AtomicU64::new(0),
             request_duration: [Histogram::new(), Histogram::new(), Histogram::new()],
             handshake_duration: Histogram::new(),
         }
@@ -650,6 +669,53 @@ impl Metrics {
 
     pub fn admin_gate_rejected_total(&self) -> u64 {
         self.admin_gate_rejected_total.load(Ordering::Relaxed)
+    /// Public relay pool occupancy at scrape time (lab.27).
+    /// In-use clamps to a known capacity, like the handshake pool.
+    pub fn set_public_pool(&self, capacity: u64, in_use: u64) {
+        let capacity = capacity.min(i64::MAX as u64);
+        let in_use = if capacity > 0 {
+            in_use.min(capacity)
+        } else {
+            in_use.min(i64::MAX as u64)
+        };
+        self.public_pool_capacity
+            .store(capacity as i64, Ordering::Relaxed);
+        self.public_pool_in_use
+            .store(in_use as i64, Ordering::Relaxed);
+    }
+
+    /// One public visitor refused because the shared relay pool
+    /// was exhausted (aggregate; the source is never recorded).
+    pub fn inc_public_pool_rejected(&self) {
+        self.public_pool_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One public visitor refused because its source IP already
+    /// held the per-IP concurrent-connection cap (lab.27).
+    pub fn inc_public_per_ip_rejected(&self) {
+        self.public_per_ip_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One public relay stream closed by the idle deadline: no
+    /// bytes in either direction for the configured window, or a
+    /// write/credit wait that outlived it (lab.27).
+    pub fn inc_public_idle_timeout(&self) {
+        self.public_idle_timeouts_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn public_pool_rejected_total(&self) -> u64 {
+        self.public_pool_rejected_total.load(Ordering::Relaxed)
+    }
+
+    pub fn public_per_ip_rejected_total(&self) -> u64 {
+        self.public_per_ip_rejected_total.load(Ordering::Relaxed)
+    }
+
+    pub fn public_idle_timeouts_total(&self) -> u64 {
+        self.public_idle_timeouts_total.load(Ordering::Relaxed)
     }
 
     pub fn observe_request_duration(&self, protocol: Protocol, seconds: f64) {
@@ -836,6 +902,37 @@ impl Metrics {
         out.push_str(&format!(
             "tunnello_admin_gate_rejected_total {}\n",
             self.admin_gate_rejected_total.load(Ordering::Relaxed)
+        out.push_str("# HELP tunnello_public_pool_capacity Concurrent public visitor connections admitted by the relay pool.\n");
+        out.push_str("# TYPE tunnello_public_pool_capacity gauge\n");
+        out.push_str(&format!(
+            "tunnello_public_pool_capacity {}\n",
+            self.public_pool_capacity.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP tunnello_public_pool_in_use Public relay pool permits currently held.\n",
+        );
+        out.push_str("# TYPE tunnello_public_pool_in_use gauge\n");
+        out.push_str(&format!(
+            "tunnello_public_pool_in_use {}\n",
+            self.public_pool_in_use.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_public_pool_rejected_total Public visitors refused because the relay pool was exhausted.\n");
+        out.push_str("# TYPE tunnello_public_pool_rejected_total counter\n");
+        out.push_str(&format!(
+            "tunnello_public_pool_rejected_total {}\n",
+            self.public_pool_rejected_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_public_per_ip_rejected_total Public visitors refused because the source already held the per-IP concurrent cap.\n");
+        out.push_str("# TYPE tunnello_public_per_ip_rejected_total counter\n");
+        out.push_str(&format!(
+            "tunnello_public_per_ip_rejected_total {}\n",
+            self.public_per_ip_rejected_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_public_idle_timeouts_total Public relay streams closed by the idle deadline.\n");
+        out.push_str("# TYPE tunnello_public_idle_timeouts_total counter\n");
+        out.push_str(&format!(
+            "tunnello_public_idle_timeouts_total {}\n",
+            self.public_idle_timeouts_total.load(Ordering::Relaxed)
         ));
 
         let cert = self.cert_expiry_seconds.load(Ordering::Relaxed);
@@ -1013,6 +1110,11 @@ impl Metrics {
             quota_stale_total: self.quota_stale_total.load(Ordering::Relaxed),
             store_task_failures_total: self.store_task_failures_total.load(Ordering::Relaxed),
             admin_gate_rejected_total: self.admin_gate_rejected_total.load(Ordering::Relaxed),
+            public_pool_capacity: self.public_pool_capacity.load(Ordering::Relaxed),
+            public_pool_in_use: self.public_pool_in_use.load(Ordering::Relaxed),
+            public_pool_rejected_total: self.public_pool_rejected_total.load(Ordering::Relaxed),
+            public_per_ip_rejected_total: self.public_per_ip_rejected_total.load(Ordering::Relaxed),
+            public_idle_timeouts_total: self.public_idle_timeouts_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -1083,6 +1185,13 @@ pub struct MetricsSnapshot {
     /// Dashboard/portal handler-gate refusals (lab.27).
     /// Aggregate only, no tenant identity.
     pub admin_gate_rejected_total: u64,
+    /// Public relay pool occupancy + refusal/idle counters
+    /// (lab.27). Aggregate only; no source IP is ever recorded.
+    pub public_pool_capacity: i64,
+    pub public_pool_in_use: i64,
+    pub public_pool_rejected_total: u64,
+    pub public_per_ip_rejected_total: u64,
+    pub public_idle_timeouts_total: u64,
 }
 
 #[cfg(test)]
@@ -1239,9 +1348,39 @@ mod tests {
         );
         assert!(
             text.contains("tunnello_admin_gate_rejected_total 2\n"),
+        // Lab.27 public relay pool series render and clamp.
+        m.set_public_pool(4096, 9999);
+        m.inc_public_pool_rejected();
+        m.inc_public_per_ip_rejected();
+        m.inc_public_per_ip_rejected();
+        m.inc_public_idle_timeout();
+        let text = m.render_prometheus();
+        assert!(
+            text.contains("tunnello_public_pool_capacity 4096\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_public_pool_in_use 4096\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_public_pool_rejected_total 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_public_per_ip_rejected_total 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tunnello_public_idle_timeouts_total 1\n"),
             "{text}"
         );
         let snap = m.snapshot();
+        assert_eq!(snap.public_pool_capacity, 4096);
+        assert_eq!(snap.public_pool_in_use, 4096);
+        assert_eq!(snap.public_pool_rejected_total, 1);
+        assert_eq!(snap.public_per_ip_rejected_total, 2);
+        assert_eq!(snap.public_idle_timeouts_total, 1);
         assert_eq!(snap.admission_gate_capacity, 32);
         assert_eq!(snap.admission_gate_in_use, 32);
         assert_eq!(snap.auth_reload_deferred_total, 1);
