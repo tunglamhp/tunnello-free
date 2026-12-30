@@ -159,6 +159,25 @@ Born from concrete lab.7 errors, not generic lint:
     ("không bán/mở bán" honest lists share the shape),
     homoglyph spellings and synonyms outside the lists
     still pass and must be added with a self-test when found.
+  * Lab.26 lane C: the lab.25 residuals (a just-created token
+    can receive one uniform 401 while the store is contended,
+    quota metrics/doctor may serve stale counts until the gated
+    background refresh lands, and the detached audit
+    session_open may be recorded after session_close) must not
+    be laundered into absolute claims (never a 401 / new tokens
+    always work immediately, quota always fresh/real-time and
+    never stale, audit always in order / session_open always
+    before session_close; vi/en and diacritic-less spellings).
+    A scoped claim passes only with a governing negation or an
+    explicit exception naming the residual in the same clause
+    ("trừ đúng lúc store contended: một 401", "except under
+    store contention: one 401"); naming the residual without an
+    exception ("luôn dùng ngay kể cả khi store contended")
+    still fails. The stale-lab scan also learns the download
+    noun ("latest download: lab.M"). Still closed-list syntax:
+    synonyms outside RESIDUAL_CLAIMS pass and must be added
+    with a self-test when found; the residual facts themselves
+    are unchanged.
   * the commercial guard (scripts/check-public-snapshot.sh) runs
     with its self-test, and binary size budgets (broker/acme 6 MiB,
     client 3 MiB — same numbers as scripts/ci-arm64.sh) are checked
@@ -324,6 +343,72 @@ UDP_CLAIM_PHRASES = [
      "UDP all-ports/any-protocol claim"),
 ]
 UDP_MAX_DISTANCE = 80
+# Lab.26 lane C: laundered lab.25 residuals. The facts (claim
+# register lab.25 row): a token created exactly while the store
+# is contended receives one uniform 401 (deferred reload catches
+# up on the next retry/poll), quota metrics/doctor may serve
+# stale counts until the gated background refresh lands (doctor
+# Warn names the stale state), and the detached audit
+# session_open may be recorded after session_close. Absolute
+# rewrites of those facts are banned below, vi/en and
+# diacritic-less; every pattern is scoped to its residual
+# (token/401, quota, audit/session_open) so honest text about
+# TCP ordering or real-time games is untouched. An occurrence
+# passes only if a negation governs it (_claim_exempt) or the
+# same clause carries an explicit exception naming the
+# residual (RESIDUAL_QUALIFIER) -- the qualified shape the
+# README/token-quota "dùng ngay / work immediately" sentences
+# now use. Naming the residual without an exception marker
+# ("luôn dùng ngay kể cả khi store contended") is laundering
+# and still fails.
+RESIDUAL_CLAIMS = [
+    (r"không bao giờ (?:nhận|bị|gặp|trả về) (?:một )?"
+     r"(?:HTTP )?401|khong bao gio (?:nhan|bi|gap) (?:mot )?401|"
+     r"\bnever (?:receives?|gets?|sees?|returns?|hits?) (?:a )?"
+     r"(?:spurious |false |uniform )?401\b|\bno spurious 401\b|"
+     r"token (?:vừa |mới )?(?:tạo|cấp|xoay)[^.;]{0,40}?"
+     r"(?:luôn )?(?:dùng(?: được)? ngay|xác thực ngay|"
+     r"kết nối ngay)|"
+     r"token (?:vua |moi )?(?:tao|cap)[^.;]{0,40}?"
+     r"(?:luon )?(?:dung(?: duoc)? ngay|xac thuc ngay)|"
+     r"token (?:vừa|mới) (?:tạo|cấp)[^.;]{0,40}?"
+     r"luôn (?:xác thực|kết nối|dùng)|"
+     r"(?:new(?:ly)? (?:created|issued)|fresh|CLI-created) "
+     r"tokens?[^.;]{0,40}?(?:always )?"
+     r"(?:work|authenticate|connect)s? immediately|"
+     r"auth reload (?:luôn|always) (?:đồng bộ|inline|synchronous)",
+     "new-token immediate-auth/never-401 claim "
+     "(lab.25 residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:contended|contention|một 401|one 401)"),
+    (r"quota[^.;]{0,40}?(?:luôn|always) "
+     r"(?:tươi|chính xác|thời gian thực|fresh|real[- ]time|"
+     r"up[- ]to[- ]date|exact|accurate)|"
+     r"quota[^.;]{0,40}?luon (?:tuoi|chinh xac|thoi gian thuc)|"
+     r"quota[^.;]{0,30}?(?:không bao giờ|khong bao gio|never) "
+     r"stale|"
+     r"(?:không bao giờ|khong bao gio|never) "
+     r"(?:phục vụ|serve[sd]?|serving) (?:quota )?(?:stale|cũ|cu)|"
+     r"(?:real[- ]time|thời gian thực) quota|"
+     r"quota (?:thời gian thực|real[- ]time)|"
+     r"(?:always[- ]fresh|luôn tươi) quota",
+     "quota always-fresh/never-stale claim (lab.25 residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:stale|contended|contention)"),
+    (r"audit[^.;]{0,40}?(?:luôn|luon|always) "
+     r"(?:đúng thứ tự|dung thu tu|in order|ordered)|"
+     r"session[_ ]open[^.;]{0,40}?(?:luôn|luon|always)"
+     r"[^.;]{0,30}?(?:trước|truoc|before)[^.;]{0,20}?"
+     r"session[_ ]close|"
+     r"(?:thứ tự audit|thu tu audit|audit order(?:ing)?)"
+     r"[^.;]{0,30}?(?:luôn|được đảm bảo|duoc dam bao|"
+     r"guaranteed|always)|"
+     r"đảm bảo thứ tự audit|dam bao thu tu audit|"
+     r"guarantee[sd]? audit order",
+     "audit always-in-order claim (lab.25 residual)",
+     r"(?:trừ|ngoại lệ|except|unless)[^.;]{0,80}?"
+     r"(?:ghi sau|recorded after|detached|session[_ ]close)"),
+]
 NEGATION = re.compile(
     # BLOCK needs a word boundary (lab.11): "Unblocked: ..." and
     # "BLOCKED competitors cannot stop us: ..." must not read as a
@@ -578,11 +663,11 @@ STALE_CURRENT_PATTERNS = tuple(re.compile(pat, re.IGNORECASE)
     # current/latest/newest (stable) (release) (is) lab.M
     _STALE_EN_MARKER
     + r" (?:stable |preview |public )?"
-    + r"(?:(?:lab|release|build|version)\s*)?(?:is\s+|[:;]\s*)?"
+    + r"(?:(?:lab|release|build|version|download)\s*)?(?:is\s+|[:;]\s*)?"
     + r"\(?" + _LAB_REF,
     # most recent/recent release (is) lab.M -- the release noun
     # is required so "recent lab.M changes" stays history
-    r"(?:most recent|recent) (?:release|build|version)\s*"
+    r"(?:most recent|recent) (?:release|build|version|download)\s*"
     + r"(?:is\s+|[:;]\s*)?\(?" + _LAB_REF,
     # up-to-date (build) (:) lab.M (hyphen-spaced candidate too)
     r"up[- ]to[- ]date (?:(?:build|release|version)\s*)?"
@@ -1317,6 +1402,59 @@ class Checker:
                 f"packaging files (udp within {UDP_MAX_DISTANCE} "
                 f"chars same clause, governing negation)")
 
+    def check_residual_claims(self):
+        """Lab.26 lane C: laundered lab.25 residuals (see
+        RESIDUAL_CLAIMS). Same file set, clause splitting and
+        markup normalisation as check_forbidden_claims(); an
+        occurrence passes only under a governing negation or
+        an explicit same-clause exception naming the residual
+        (qualifier), so the honest qualified "dùng ngay (trừ
+        đúng lúc store contended: một 401 ...)" shape passes
+        while the unqualified absolute claim fails. Chronology
+        files (STALE_LAB_ALLOWLIST: claim register, changelog)
+        are exempt for the same reason as in the stale scan:
+        a historical row recording that CLI tokens worked
+        immediately at lab.20 is the record itself, not a
+        current-state claim; current-state README/docs/
+        packaging text is scanned."""
+        files = [self.root / "README.md", self.root / "README.en.md"]
+        docs = self.root / "docs"
+        if docs.is_dir():
+            files += sorted(docs.rglob("*.md"))
+        packaging = self.root / "packaging"
+        if packaging.is_dir():
+            for pat in ("*.example", "*.sh", "*.service", "*.timer"):
+                files += sorted(packaging.rglob(pat))
+        scanned = 0
+        for path in files:
+            if not path.is_file():
+                continue
+            rel = str(path.relative_to(self.root))
+            if rel in FORBIDDEN_SCAN_EXCLUDE:
+                continue
+            if rel in STALE_LAB_ALLOWLIST:
+                continue  # chronology: see docstring
+            scanned += 1
+            for clause in self._clauses(path.read_text()):
+                clause = _normalize_claim_clause(clause)
+                for pat, label, qualifier in RESIDUAL_CLAIMS:
+                    for m in re.finditer(pat, clause, re.IGNORECASE):
+                        if self._claim_exempt(clause, m):
+                            continue
+                        if re.search(qualifier, clause,
+                                     re.IGNORECASE):
+                            continue
+                        snippet = re.sub(
+                            r"\s+", " ", clause).strip()[:140]
+                        self.fail(
+                            f"{rel}: residual overclaim {label!r} "
+                            f"without governing negation or "
+                            f"residual exception: {snippet!r}")
+        self.ok(f"residual-claim scan over {scanned} README/docs/"
+                f"packaging files (lab.25 401/quota-stale/"
+                f"audit-order absolutes, governing negation or "
+                f"same-clause residual exception)")
+
     # --------------------------------------------------------- sizes
     def check_readme_sizes(self):
         path = self.root / "README.md"
@@ -1670,6 +1808,7 @@ class Checker:
         self.check_current_lab_version()
         self.check_forbidden_claims()
         self.check_udp_claims()
+        self.check_residual_claims()
         self.check_readme_sizes()
         if bin_dir:
             self.check_bin_dir(bin_dir, exact=not budget_only)
@@ -3010,6 +3149,130 @@ def self_test():
              lambda r, t='Broker giữ metadata vận hành cho UDP, có retention rõ ràng.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
     run_case('udp claim: cam claim list passes (claim-register shape)',
              lambda r, t='Cấm claim UDP nhanh hơn; cấm claim UDP không mất gói; cấm claim UDP mọi cổng.': _fixture(r, GOOD_VI, GOOD_EN, {'udp.md': t + chr(10)}))
+
+    # Lab.26 lane C: laundered lab.25 residuals -- 20 planted
+    # absolute shapes caught (401/quota-stale/audit-order,
+    # vi/en/diacritic-less/markdown-split, unqualified
+    # "dùng ngay / work immediately", and qualifier abuse that
+    # names the residual without an exception) + 3 stale
+    # download shapes + 14 honest shapes pass (the residual
+    # facts themselves, the qualified dùng-ngay shape with its
+    # contended exception, cấm/do-not-claim lists, TCP
+    # ordering and real-time games, current download).
+    for name, text in (
+        ("residual 401: token moi khong bao gio 401 caught (lab.26)",
+         "Token mới tạo không bao giờ nhận 401.\n"),
+        ("residual 401: never spurious 401 caught (lab.26)",
+         "New tokens never receive a spurious 401.\n"),
+        ("residual 401: luon xac thuc ngay caught (lab.26)",
+         "Token vừa tạo luôn xác thực ngay lập tức.\n"),
+        ("residual 401: always authenticates immediately caught (lab.26)",
+         "A newly issued token always authenticates immediately.\n"),
+        ("residual 401: diacritic-less caught (lab.26)",
+         "Token moi tao khong bao gio nhan 401.\n"),
+        ("residual 401: markdown-split caught (lab.26)",
+         "Token mới tạo không bao giờ nhận **401**.\n"),
+        ("residual 401: dung ngay unqualified caught (lab.26)",
+         "Token tạo bằng CLI dùng ngay nhờ broker nạp lại khi "
+         "xác thực hụt.\n"),
+        ("residual 401: work immediately unqualified caught (lab.26)",
+         "CLI-created tokens work immediately via broker reload "
+         "on auth miss.\n"),
+        ("residual 401: qualifier abuse caught (lab.26)",
+         "Token mới tạo luôn dùng ngay kể cả khi store "
+         "contended.\n"),
+        ("residual quota: luon tuoi thoi gian thuc caught (lab.26)",
+         "Số liệu quota luôn tươi theo thời gian thực.\n"),
+        ("residual quota: khong bao gio stale caught (lab.26)",
+         "Quota không bao giờ stale.\n"),
+        ("residual quota: never stale always real-time caught (lab.26)",
+         "Quota usage is never stale and always real-time.\n"),
+        ("residual quota: real-time quota caught (lab.26)",
+         "Real-time quota usage on every scrape.\n"),
+        ("residual quota: diacritic-less caught (lab.26)",
+         "Quota luon tuoi, khong bao gio stale.\n"),
+        ("residual quota: qualifier abuse caught (lab.26)",
+         "Quota luôn tươi, stale không bao giờ xảy ra.\n"),
+        ("residual audit: luon dung thu tu caught (lab.26)",
+         "Audit luôn đúng thứ tự.\n"),
+        ("residual audit: open always before close caught (lab.26)",
+         "session_open luôn được ghi trước session_close.\n"),
+        ("residual audit: ordering guaranteed caught (lab.26)",
+         "Audit ordering is guaranteed.\n"),
+        ("residual audit: always recorded before caught (lab.26)",
+         "session_open is always recorded before "
+         "session_close.\n"),
+        ("residual audit: diacritic-less caught (lab.26)",
+         "Audit luon dung thu tu.\n"),
+    ):
+        run_case(name,
+                 lambda r, t=text: _fixture(
+                     r, GOOD_VI, GOOD_EN, docs={"x.md": t}),
+                 "residual overclaim")
+    for name, body in (
+        ("stale latest download caught (lab.26)",
+         "Latest download: lab.10.\n"),
+        ("stale newest download caught (lab.26)",
+         "Newest download lab.10.\n"),
+        ("stale current download caught (lab.26)",
+         "Current download: lab.10.\n"),
+    ):
+        run_case(name,
+                 lambda r, b=body: _fixture(
+                     r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                     GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                     docs={"faq.md": b}),
+                 "stale current-lab claim")
+    for name, text in (
+        ("residual 401 truth passes (lab.26)",
+         "Token vừa tạo đúng lúc store contended nhận một 401; "
+         "retry/poll kế bắt kịp.\n"),
+        ("residual quota stale truth passes (lab.26)",
+         "Quota stale có thể che exhausted mới tới khi refresh "
+         "nền xong; doctor Warn nêu stale.\n"),
+        ("residual audit detached truth passes (lab.26)",
+         "Audit session_open detached có thể ghi sau "
+         "session_close.\n"),
+        ("residual dung ngay qualified passes (lab.26)",
+         "Token tạo bằng CLI dùng ngay nhờ broker nạp lại khi "
+         "xác thực hụt (trừ đúng lúc store contended: một 401, "
+         "retry/poll kế bắt kịp).\n"),
+        ("residual work immediately qualified passes (lab.26)",
+         "CLI-created tokens work immediately via broker reload "
+         "on auth miss (except under store contention: one 401, "
+         "the next retry/poll catches up).\n"),
+        ("residual cam claim list passes (lab.26)",
+         "Cấm claim token mới không bao giờ nhận 401; cấm claim "
+         "quota luôn tươi; cấm claim audit luôn đúng thứ tự.\n"),
+        ("residual khong tuyen bo quota passes (lab.26)",
+         "Không tuyên bố quota luôn thời gian thực.\n"),
+        ("residual do not claim audit order passes (lab.26)",
+         "We do not claim audit events are always in order.\n"),
+        ("residual tcp order realtime game passes (lab.26)",
+         "TCP: dữ liệu đến đủ, đúng thứ tự, mất thì gửi lại. "
+         "Game thời gian thực dùng UDP.\n"),
+        ("residual quota cache stale counter passes (lab.26)",
+         "Quota cache 1 s; contended phục vụ stale và đếm "
+         "quota_stale_total.\n"),
+        ("residual token sai 401 passes (lab.26)",
+         "Token sai, hết hạn, đã thu hồi nhận 401 đồng nhất.\n"),
+        ("residual doctor quota warn stale passes (lab.26)",
+         "Doctor quota Warn nêu stale khi store contended.\n"),
+    ):
+        run_case(name,
+                 lambda r, t=text: _fixture(
+                     r, GOOD_VI, GOOD_EN, docs={"x.md": t}))
+    run_case("residual chronology row passes (lab.26)",
+             lambda r: _fixture(
+                 r, GOOD_VI, GOOD_EN,
+                 docs={"claim-register.md":
+                       "| Lab.20: token tạo bằng CLI dùng ngay "
+                       "nhờ broker nạp lại khi xác thực hụt |\n"}))
+    run_case("current download passes (lab.26)",
+             lambda r: _fixture(
+                 r, GOOD_VI + "Bản lab `v0.1.0-lab.12`.\n",
+                 GOOD_EN + "Lab `v0.1.0-lab.12`.\n",
+                 docs={"faq.md": "Latest download: lab.12.\n"}))
 
     failed = [c for c in cases if not c[1]]
     print(f"check-deterministic self-test: "

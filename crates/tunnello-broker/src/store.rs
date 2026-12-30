@@ -330,7 +330,28 @@ pub const MAX_OPEN_ABUSE_REPORTS: i64 = 5_000;
 /// redaction).
 pub const MAX_REPORT_DETAIL_CHARS: usize = 500;
 
+/// Internal marker so `try_` snapshot reads can tell SQLite
+/// BUSY/LOCKED (contention: defer/stale, fail-closed) apart from
+/// a real store error after it has been flattened to
+/// [`BrokerError`]. Never shown to a client; bounded-wait callers
+/// translate it to `None` before it can escape.
+const BUSY_MARKER: &str = "sqlite: database is busy (contention)";
+
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if matches!(
+                f.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 fn store_err(e: rusqlite::Error) -> BrokerError {
+    if is_busy(&e) {
+        return BrokerError::Store(BUSY_MARKER.to_string());
+    }
     BrokerError::Store(format!("sqlite: {e}"))
 }
 
@@ -782,13 +803,23 @@ fn is_ipv4(value: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A clonable handle to the SQLite store. All operations are serialised
-/// through one connection; the broker, CLI and dashboard share this type.
+/// A clonable handle to the SQLite store. Writes are serialised
+/// through one connection; the broker, CLI and dashboard share this
+/// type. Bounded snapshot reads (`data_version`, `list_tokens`,
+/// `list_usage` and their `try_` variants) go through a dedicated
+/// read-only connection when the store is a file (lab.26): the file
+/// is WAL, so the snapshot reader sees the last committed state
+/// without queueing on the writer mutex — a hung admission/cleanup
+/// therefore no longer defers auth reload into a fatal 401 or
+/// forces quota scrapes stale. In-memory stores have no second
+/// connection to snapshot from and keep the writer-mutex path.
 #[derive(Clone)]
 pub struct TokenStore {
     /// `pub(crate)` so `ha.rs` can run lease transactions on the same
     /// connection; never exposed outside the broker crate.
     pub(crate) conn: Arc<Mutex<Connection>>,
+    /// Read-only WAL snapshot connection (file stores only).
+    reader: Option<Arc<Mutex<Connection>>>,
     path: Option<PathBuf>,
     /// Operator allowlist of exact ordinary slugs; set by the CLI /
     /// serve startup from `--allowed-slug-file`. Empty by default.
@@ -819,6 +850,7 @@ impl TokenStore {
         Self::ensure_session_generation_column(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            reader: None,
             path: None,
             allowed_slugs: Arc::new(RwLock::new(Vec::new())),
         })
@@ -882,8 +914,12 @@ impl TokenStore {
             return Err(e);
         }
         chmod_600(path);
+        // Opened only after migration/backup-rollback settled, so
+        // the snapshot can never observe a half-migrated schema.
+        let reader = Self::open_reader(path);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            reader,
             path: Some(path.to_path_buf()),
             allowed_slugs: Arc::new(RwLock::new(Vec::new())),
         })
@@ -924,31 +960,76 @@ impl TokenStore {
         Ok(())
     }
 
+    /// Open the read-only snapshot connection (lab.26). Failure is
+    /// not fatal: bounded reads fall back to the writer mutex and
+    /// defer/stale exactly as before lab.26 (fail-closed), but it
+    /// is logged so the operator knows the stronger contract is
+    /// not in force. `busy_timeout` is zero: a snapshot that
+    /// cannot be read right now (SQLite BUSY, e.g. a
+    /// locking_mode=EXCLUSIVE holder or WAL recovery)
+    /// must surface as contention immediately, never queue a
+    /// bounded-wait caller on an async task.
+    fn open_reader(path: &Path) -> Option<Arc<Mutex<Connection>>> {
+        let opened = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|conn| {
+                conn.busy_timeout(std::time::Duration::ZERO)?;
+                conn.execute_batch("PRAGMA query_only=ON")?;
+                // Prove the snapshot is readable now, not on first use.
+                conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+                Ok(conn)
+            });
+        match opened {
+            Ok(conn) => Some(Arc::new(Mutex::new(conn))),
+            Err(e) => {
+                eprintln!(
+                    "tunnello-broker: WARNING cannot open read-only snapshot \
+                     connection for {} ({e}); bounded store reads will defer \
+                     under writer contention",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Connection for bounded snapshot reads: the read-only WAL
+    /// reader when present, else the writer connection.
+    fn snapshot_conn(&self) -> &Arc<Mutex<Connection>> {
+        self.reader.as_ref().unwrap_or(&self.conn)
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// SQLite `PRAGMA data_version`: bumps when another connection
-    /// commits (e.g. a CLI `token create` against the running
-    /// broker), unchanged by this connection's own writes. Cheap
+    /// SQLite `PRAGMA data_version` on the snapshot connection:
+    /// bumps when any other connection commits (a CLI `token
+    /// create`, or this store's own writer), so it is a cheap
     /// change marker for reload-on-auth-miss (lab.20 lane C).
+    /// Marker and token list must come from the same connection —
+    /// the counter is per-connection — which is why both this and
+    /// [`Self::list_tokens`] read through the snapshot reader.
     pub fn data_version(&self) -> Result<i64, BrokerError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.snapshot_conn().lock().unwrap();
         conn.query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(store_err)
     }
 
-    /// Non-queueing [`Self::data_version`] (lab.25): `None` when
-    /// another store user currently holds the connection mutex
-    /// (e.g. an admission/cleanup blocked in a busy-timeout wait),
-    /// so a bounded-wait caller on an async task can defer instead
-    /// of queueing behind a hung store with no bound.
+    /// Non-queueing [`Self::data_version`] (lab.25, snapshot
+    /// reader lab.26): `None` on contention — the snapshot mutex
+    /// is taken, or SQLite reports BUSY/LOCKED (external
+    /// locking_mode=EXCLUSIVE holder) — so a bounded-wait caller
+    /// on an async task can defer instead of queueing behind a
+    /// hung store.
+    /// Writer-mutex contention alone no longer defers: the WAL
+    /// snapshot stays readable while a writer waits.
     pub fn try_data_version(&self) -> Option<Result<i64, BrokerError>> {
-        let conn = self.conn.try_lock().ok()?;
-        Some(
-            conn.query_row("PRAGMA data_version", [], |r| r.get(0))
-                .map_err(store_err),
-        )
+        let conn = self.snapshot_conn().try_lock().ok()?;
+        match conn.query_row("PRAGMA data_version", [], |r| r.get(0)) {
+            Ok(v) => Some(Ok(v)),
+            Err(e) if is_busy(&e) => None,
+            Err(e) => Some(Err(store_err(e))),
+        }
     }
 
     /// Set the operator allowlist of exact ordinary slugs honoured
@@ -1085,19 +1166,21 @@ impl TokenStore {
     /// `include_revoked` is set (dashboard history); the broker loads
     /// active rows only.
     pub fn list_tokens(&self, include_revoked: bool) -> Result<Vec<TokenRecord>, BrokerError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.snapshot_conn().lock().unwrap();
         Self::list_tokens_conn(&conn, include_revoked)
     }
 
-    /// Non-queueing [`Self::list_tokens`] (lab.25): `None` when
-    /// the connection mutex is contended; see
-    /// [`Self::try_data_version`].
+    /// Non-queueing [`Self::list_tokens`] (lab.25): `None` on
+    /// contention; see [`Self::try_data_version`].
     pub fn try_list_tokens(
         &self,
         include_revoked: bool,
     ) -> Option<Result<Vec<TokenRecord>, BrokerError>> {
-        let conn = self.conn.try_lock().ok()?;
-        Some(Self::list_tokens_conn(&conn, include_revoked))
+        let conn = self.snapshot_conn().try_lock().ok()?;
+        match Self::list_tokens_conn(&conn, include_revoked) {
+            Err(BrokerError::Store(msg)) if msg == BUSY_MARKER => None,
+            other => Some(other),
+        }
     }
 
     fn list_tokens_conn(
@@ -1336,14 +1419,13 @@ impl TokenStore {
     /// Usage for every token in one period (dashboard overview).
     pub fn list_usage(&self, period: &str) -> Result<Vec<(String, Usage)>, BrokerError> {
         validate_period(period)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.snapshot_conn().lock().unwrap();
         Self::list_usage_conn(&conn, period)
     }
 
-    /// Non-queueing [`Self::list_usage`] (lab.25): `None` when
-    /// the connection mutex is contended; see
-    /// [`Self::try_data_version`]. An invalid period is still an
-    /// error, never masked as contention.
+    /// Non-queueing [`Self::list_usage`] (lab.25): `None` on
+    /// contention; see [`Self::try_data_version`]. An invalid
+    /// period is still an error, never masked as contention.
     pub fn try_list_usage(
         &self,
         period: &str,
@@ -1351,8 +1433,11 @@ impl TokenStore {
         if let Err(e) = validate_period(period) {
             return Some(Err(e));
         }
-        let conn = self.conn.try_lock().ok()?;
-        Some(Self::list_usage_conn(&conn, period))
+        let conn = self.snapshot_conn().try_lock().ok()?;
+        match Self::list_usage_conn(&conn, period) {
+            Err(BrokerError::Store(msg)) if msg == BUSY_MARKER => None,
+            other => Some(other),
+        }
     }
 
     fn list_usage_conn(
@@ -4413,5 +4498,69 @@ mod tests {
                 });
         record.slug = Some("admin".into());
         assert!(store.insert_record(&record).is_err());
+    }
+
+    /// Lab.26: bounded snapshot reads must not queue on the
+    /// writer mutex. With the writer mutex held (a hung
+    /// admission/cleanup), the WAL snapshot reader still sees
+    /// externally committed tokens/usage and a bumped marker.
+    #[test]
+    fn snapshot_reads_see_external_commit_while_writer_mutex_held() {
+        let path = temp_db("reader.db");
+        let store = TokenStore::open(&path).unwrap();
+        let (a, _token) = store
+            .create_token(NewToken {
+                slug: Some("reader-a".into()),
+                ..NewToken::default()
+            })
+            .unwrap();
+        let marker_before = store.data_version().unwrap();
+
+        let external = TokenStore::open(&path).unwrap();
+        let (b, _token) = external
+            .create_token(NewToken {
+                slug: Some("reader-b".into()),
+                ..NewToken::default()
+            })
+            .unwrap();
+        external.record_usage(&a.id, "2026-12", 10, 20).unwrap();
+        drop(external);
+
+        // Hold the writer mutex for the whole read set.
+        let _writer = store.conn.lock().unwrap();
+        let marker_after = store
+            .try_data_version()
+            .expect("snapshot marker must not defer on writer contention")
+            .unwrap();
+        assert_ne!(marker_before, marker_after, "external commit bumps marker");
+        let listed = store
+            .try_list_tokens(false)
+            .expect("snapshot token list must not defer on writer contention")
+            .unwrap();
+        assert!(
+            listed.iter().any(|r| r.id == b.id),
+            "just-created external token is in the snapshot"
+        );
+        let usage = store
+            .try_list_usage("2026-12")
+            .expect("snapshot usage must not defer on writer contention")
+            .unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].1.total(), 30);
+    }
+
+    /// Lab.26 fallback: an in-memory store has no snapshot
+    /// connection, so bounded reads keep the lab.25 contract —
+    /// contention returns `None` (defer/stale, fail-closed),
+    /// never a queued read and never invented data.
+    #[test]
+    fn in_memory_snapshot_reads_still_defer_on_contention() {
+        let store = TokenStore::open_in_memory().unwrap();
+        let _writer = store.conn.lock().unwrap();
+        assert!(store.try_data_version().is_none());
+        assert!(store.try_list_tokens(false).is_none());
+        assert!(store.try_list_usage("2026-12").is_none());
+        // An invalid period is an error, never masked as contention.
+        assert!(matches!(store.try_list_usage("2026-13"), Some(Err(_))));
     }
 }

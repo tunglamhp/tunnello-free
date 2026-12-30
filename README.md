@@ -18,14 +18,14 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.25`, chưa phát hành chính
-> thức; đã merge PR #35 vào main `1bd1239`, CI 4/4 gồm
-> ARM64 qemu, prerelease unsigned `v0.1.0-lab.25` 7 asset.**
+> **Trạng thái: lab/preview `v0.1.0-lab.26`, chưa phát hành chính
+> thức; branch `lab26` chưa merge/chưa có prerelease (lab.25 đã
+> merge PR #35 vào main `1bd1239`, CI 4/4 gồm ARM64 qemu,
+> prerelease unsigned `v0.1.0-lab.25` 7 asset).**
 > Kiểm chứng nội bộ:
-> 631 test workspace (VM vòng lab.25: 618 pass, 13 fail môi
-> trường UDP/DNS của VM — 6 udp_datagram + 3 doctor UDP + 2
-> resolver fake-DNS + 2 CLI fake-DNS, đúng phân loại lab.24;
-> lab.24 tích hợp là 624 test, máy thật lamqt-ev 624/624),
+> 635 test workspace (máy thật lamqt-ev vòng lab.26: 635/635;
+> lab.25 là 631 test, VM vòng đó 618 pass + 13 fail môi trường
+> UDP/DNS của VM đúng phân loại lab.24),
 > pool handshake WebSocket
 > `serve --ws-max-handshakes` 1..=4.096 (mặc định 256, 0
 > không bao giờ là không giới hạn; vượt pool nhận 503 ngay
@@ -40,7 +40,12 @@ router, không cần IP tĩnh phía client.
 > sau khi thả handshake/session permit, auth reload-on-miss
 > và quota metrics/doctor dùng bounded-wait (try-lock/cache
 > stale + counter deferred/stale + làm mới nền dưới cổng)
-> thay vì xếp hàng sau store treo; metric pool + cổng store
+> thay vì xếp hàng sau store treo; từ lab.26 các đọc bounded
+> đó đi qua snapshot reader read-only trên WAL nên token vừa
+> tạo xác thực ngay và quota đã commit (kể cả exhausted mới)
+> hiện trên scrape cả khi writer treo (trừ snapshot không đọc
+> được: một 401 hoặc quota stale đếm được + làm mới nền như
+> lab.25 — SQLite BUSY/in-memory/không mở được reader); metric pool + cổng store
 > capacity/in_use/rejected/admission-timeouts/deferred/
 > stale/store-task-failures (trần series 373) + doctor
 > `handshake_pool` Fail khi bão hoà, Warn khi ≥80% hoặc đã
@@ -58,7 +63,8 @@ router, không cần IP tĩnh phía client.
 > ([docs/dashboard.md](docs/dashboard.md)), trần tunnel mỗi phiên operator cấu hình
 > `--max-tunnels-per-session` (mặc định 2, trần cứng 16,
 > fail-closed; token tạo bằng CLI dùng ngay nhờ broker nạp lại
-> khi xác thực hụt; cờ lạ/trùng trên toàn CLI bị từ chối —
+> khi xác thực hụt qua snapshot reader (trừ khi snapshot không
+> đọc được: một 401, retry/poll kế bắt kịp); cờ lạ/trùng trên toàn CLI bị từ chối —
 > [docs/token-quota.md](docs/token-quota.md)),
 > trần stream mỗi phiên operator `--max-streams-per-session`
 > (mặc định 2.048 = trần cứng giao thức, chỉ hạ xuống được;
@@ -183,7 +189,7 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.25)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.26)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
   (lab.11: phủ định phải quản trị claim trong cùng mệnh đề,
   cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
@@ -198,7 +204,9 @@ router, không cần IP tĩnh phía client.
   mọi cổng vẫn cấm; cấm claim hỗ trợ UDP đã gỡ kèm bằng chứng
   socket thật khi hợp nhất), (lab.22) chuẩn hoá trình bày
   claim (entity/NFKC/comment/escape/soft-hyphen) + đồng
-  nghĩa cấm và stale marker mở rộng, self-test 306/306, và
+  nghĩa cấm và stale marker mở rộng, (lab.26) lớp residual-claim
+  bắt dạng rửa residual store (401/quota stale/thứ tự audit)
+  thành claim tuyệt đối + stale download, self-test 343/343, và
   (lab.14, khi có
   `--bin-dir`) size README khớp từng byte binary đóng gói bị máy
   chặn;
@@ -209,7 +217,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.25 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.26 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -230,13 +238,13 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.25 (đóng gói bằng `scripts/package.sh` trên VM
-vòng lab.25, checker `--bin-dir` khớp từng byte với số này):
-broker 5.548.776 B (trần 6 MiB; lab.24 tích hợp trên
-lamqt-ev 5.475.024 B, +73.752 B — cleanup/auth/quota
-bounded-wait + cổng store cấu hình được + series/doctor mới),
-client 2.283.184 B (trần 3 MiB; lab.24 2.281.512 B),
-acme 2.855.488 B (lab.24 2.857.736 B). Build cần Rust ≥ 1.89.
+stripped lab.26 (đóng gói bằng `scripts/package.sh` trên
+lamqt-ev vòng lab.26, checker `--bin-dir` khớp từng byte với
+số này): broker 5.532.240 B (trần 6 MiB; lab.25 đóng gói
+trên VM 5.548.776 B — khác máy build; lab.24 tích hợp trên
+lamqt-ev 5.475.024 B), client 2.281.512 B (trần 3 MiB;
+bằng lab.24 lamqt-ev), acme 2.857.736 B (bằng lab.24
+lamqt-ev). Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng

@@ -256,14 +256,17 @@ async fn cleanup_store_hang_frees_session_permit_promptly() {
 }
 
 /// Auth lane: a token created externally (CLI) while an admission
-/// is hung on the store mutex must not queue the upgrade callback
+/// is hung on the writer mutex must not queue the upgrade callback
 /// behind that mutex. Before lab.25 the callback reloaded
 /// synchronously and waited out the admission's busy timeout
-/// (~5 s) holding the handshake permit and an async worker. Now
-/// the miss is refused uniformly and promptly, counted as
-/// deferred, and a background reload makes the retry succeed.
+/// (~5 s) holding the handshake permit and an async worker;
+/// lab.25 deferred it into one fatal 401. Since lab.26 the
+/// reload reads the WAL snapshot, so the token authenticates on
+/// the first attempt, promptly, with nothing deferred. (The
+/// defer path itself is pinned by the in-memory contention
+/// unit test in store.rs.)
 #[tokio::test]
-async fn auth_reload_store_contention_defers_promptly_then_recovers() {
+async fn auth_reload_under_writer_contention_authenticates_from_snapshot() {
     let dir = temp_dir("auth");
     let db = dir.join("tokens.db");
     let store = TokenStore::open(&db).unwrap();
@@ -294,8 +297,8 @@ async fn auth_reload_store_contention_defers_promptly_then_recovers() {
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // B's upgrade misses in memory and needs the reload. It must
-    // resolve promptly (uniform 401 while the store is contended),
-    // never queue behind the hung admission.
+    // authenticate promptly from the committed snapshot, never
+    // queue behind the hung admission and never defer.
     let started = Instant::now();
     let status = upgrade_status(addr, &token_b).await;
     let elapsed = started.elapsed();
@@ -303,14 +306,14 @@ async fn auth_reload_store_contention_defers_promptly_then_recovers() {
         elapsed < Duration::from_secs(2),
         "auth reload must not queue behind a hung store; took {elapsed:?} (status {status})"
     );
-    assert_eq!(status, 401, "contended reload defers fail-closed");
-    assert!(
-        broker.metrics_snapshot().auth_reload_deferred_total >= 1,
-        "deferred reload is counted, not silent"
+    assert_eq!(status, 101, "snapshot reload authenticates first try");
+    assert_eq!(
+        broker.metrics_snapshot().auth_reload_deferred_total,
+        0,
+        "nothing deferred while the snapshot is readable"
     );
 
-    // Release the lock. The deferred background reload (or the
-    // retry's own reload) picks B up; B then authenticates.
+    // Release the lock; B keeps authenticating.
     locker.execute_batch("ROLLBACK").unwrap();
     drop(locker);
     let _ = hang.await;
@@ -334,9 +337,10 @@ async fn auth_reload_store_contention_defers_promptly_then_recovers() {
 /// Quota lane: metrics/doctor scrapes must not queue behind a
 /// hung store. Before lab.25 `refresh_obs`/`doctor_report` read
 /// quota from the store synchronously on the caller's task, so a
-/// scrape waited out the hung admission's busy timeout. Now the
-/// scrape serves the cached usage (stale, counted) and a gated
-/// background refresh catches up after recovery.
+/// scrape waited out the hung admission's busy timeout; lab.25
+/// served the cached usage stale. Since lab.26 the scrape reads
+/// committed usage from the WAL snapshot: fresh, not stale,
+/// still prompt. (Stale fallback: in-memory unit test, store.rs.)
 #[tokio::test]
 async fn quota_metrics_doctor_do_not_hang_on_store() {
     let dir = temp_dir("quota");
@@ -378,9 +382,9 @@ async fn quota_metrics_doctor_do_not_hang_on_store() {
         "metrics scrape must not queue behind a hung store; took {elapsed:?}"
     );
     assert_eq!(snap.handshake_pool_capacity, 8);
-    assert!(
-        snap.quota_stale_total >= 1,
-        "stale quota scrape is counted, not silent"
+    assert_eq!(
+        snap.quota_stale_total, 0,
+        "snapshot scrape is fresh while the writer is hung"
     );
 
     let doctor_broker = broker2.clone();
