@@ -225,8 +225,10 @@ hoặc dùng `create_token_record` / `TokenStore::create_token`.
 - Reload kho của `serve` là poll 0,5 giây: revoke/rotate qua CLI đóng
   phiên trong tối đa một chu kỳ poll, không phải tức thì tuyệt đối
   (qua `BrokerHandle` thì ngay). Riêng xác thực: token vừa tạo/xoay
-  bằng CLI dùng được ngay — khi xác thực trượt, broker nạp lại kho
-  một lần nếu kho đã đổi kể từ lần nạp trước (chặn theo phiên bản
+  bằng CLI dùng được ngay (trừ đúng lúc store contended: một 401
+  đồng nhất + reload nền, retry/poll kế bắt kịp) — khi xác thực
+  trượt, broker nạp lại kho một lần nếu kho đã đổi kể từ lần nạp
+  trước (chặn theo phiên bản
   kho + một luồng duy nhất, đoán token hàng loạt không ép được
   broker đọc kho liên tục; kho hỏng thì giữ tập cũ và thử lại có
   giãn cách). Token tìm thấy sau nạp lại không bị tính là một lần

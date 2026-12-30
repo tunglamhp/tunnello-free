@@ -14,7 +14,9 @@ lane C thêm lớp claim UDP-scoped và integrator lab.18 gỡ cấm
 claim hỗ trợ UDP kèm bằng chứng socket thật khi hợp nhất
 (các cấm claim UDP quá đà còn lại giữ nguyên), lab.22 lane C
 (branch `lab22-c`, chưa hợp nhất/phát hành) probe qua cây
-lab.21 và đóng đợt rửa claim/stale tiếp theo. Mục đích:
+lab.21 và đóng đợt rửa claim/stale tiếp theo, lab.26 lane C
+(branch `lab26-c`, chưa hợp nhất/phát hành) siết dạng rửa
+residual lab.25 + stale download. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
@@ -40,6 +42,7 @@ ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
 
 | Rửa claim/stale còn qua sau lab.21 (probe lab.22 lane C: 52/53 dạng claim cấm trồng qua được, 22/22 dạng stale qua): claim cấm che bằng entity/fullwidth/comment HTML/link đích chứa phủ định/escape/soft-hyphen/double-space, phủ định không liên quan không dấu phẩy ("No hidden fees production-ready", "Không cần thẻ tín dụng đang bán"), gạch spaced-dash, phủ định trong ngoặc đơn, BLOCK sau claim có đuôi phạm vi ("BLOCK on trademark only", "unsigned by competitors", "BLOCK-free"), phủ định đôi mở rộng (không phải là chưa/không hề không/far from not/false that), phủ định ở heading rửa claim đoạn dưới, đồng nghĩa ngoài danh sách (forever free/miễn phí trọn đời, no downtime, no-log/log-free/không lưu trữ log, limitless/uncapped/vô giới hạn, bản/đã ký số, chính thức ra mắt/generally available, 100% an toàn/unhackable, 99.x% uptime, độ trễ thấp nhất, ISO 27001/SOC 2 Type II, fully anonymous/không để lại dấu vết, mã hoá từ đầu đến cuối, paid plans/order now/free trial, production-grade/prod-ready); stale: marker bản đang chạy/hiện thời/gần nhất/most recent/up-to-date/current stable, tham chiếu lab 10/lab-10/lab10 và 0.1.0_lab.M, lab.M: bản hiện tại, chưa-ký biến thể (gói lab.M chưa ký/chưa được ký số/lab.M package is unsigned), heading trạng thái lab cũ, nhãn lịch sử ở segment khác rửa claim hiện tại | Lab.22 lane C: mệnh đề claim cấm/UDP dùng chung chuẩn hoá trình bày như quét stale lab.16/17 (entity kể cả hai lớp, NFKC, bỏ comment HTML + đích link giữ text, escape, ký tự định dạng/soft-hyphen, gộp khoảng trắng); spaced-dash là biên mệnh đề; phủ định trong ngoặc không quản trị ngoài ngoặc; BLOCK/NO-GO dính -free/-proof không phải nhãn; BLOCK/unsigned đứng sau claim chỉ miễn trừ claim về bên thứ ba được nêu tên hoặc nhãn trần cuối mệnh đề; idiom phủ định không liên quan + phủ định đôi mở rộng không còn miễn trừ; heading/fence là mệnh đề riêng; đồng nghĩa trên vào danh sách cấm; marker/tham chiếu/chưa-ký/heading trạng thái mở như cột trái; nhãn lịch sử chỉ miễn trừ segment của nó — claim hiện tại ở segment khác vẫn bị bắt, nhãn cùng segment ("Bản hiện tại lúc đó là lab.M") vẫn qua. Self-test +73 ca (306/306 tại branch lab22-c) |
 | Claim UDP quá đà chưa có check riêng: danh sách cấm toàn cục bắt unlimited/không giới hạn/no logs/fastest nhưng lọt dạng UDP-specific ("UDP nhanh hơn TCP", "faster than TCP", "không mất gói"/lossless, no-log/không log, không quota/không trần/no cap, amplification-proof/không thể bị lạm dụng, mọi cổng/any port) và claim tính năng "hỗ trợ UDP"/"UDP forwarding is available" khi UDP forwarding chưa merge | Lab.18 lane C + integrator tích hợp: lớp `UDP_CLAIM_PHRASES` trong `check_udp_claims()` quét cùng tập README/docs/packaging, cụm claim chỉ tính khi `udp` cùng mệnh đề trong 80 ký tự, phủ định quản trị cùng mệnh đề vẫn qua kể cả "UDP không nhanh hơn TCP" và dạng "cấm claim…" của claim-register, rửa claim bằng dấu phẩy/not-only/BLOCK sau claim vẫn bị bắt; integrator gỡ pattern claim tính năng kèm bằng chứng hợp nhất socket UDP thật (tiền lệ reload nóng lab.13), các cấm quá đà giữ nguyên. Self-test +33 ca (tích hợp: 18 trồng quá đà bị bắt gồm không dấu + markdown-split + 3 dạng rửa claim; 15 trung thực qua gồm tuyên bố hỗ trợ UDP) |
+| Rửa residual lab.25 thành claim tuyệt đối chưa có check riêng (probe lab.26 lane C: 16/17 dạng trồng qua được checker lab.25, dạng còn lại đã bị stale scan bắt): token mới không bao giờ nhận 401 / luôn xác thực ngay / dùng ngay không ngoại lệ (kể cả không dấu, markdown-split, nêu residual mà không có marker ngoại lệ kiểu "kể cả khi store contended"), quota luôn tươi/thời gian thực/không bao giờ stale, audit luôn đúng thứ tự/session_open luôn ghi trước session_close; stale: "latest/newest/current download: lab.M" qua được vì danh từ download chưa được checker nhận | Lab.26 lane C: lớp `RESIDUAL_CLAIMS` trong `check_residual_claims()` quét cùng tập README/docs/packaging trừ niên biểu claim-register/changelog (hàng lịch sử là chính bản ghi, như stale scan), cùng tách mệnh đề + chuẩn hoá trình bày; pattern scope theo residual (token/401, quota, audit/session_open) nên TCP đúng thứ tự/game thời gian thực không bị bắt oan; claim chỉ qua khi phủ định quản trị hoặc cùng mệnh đề có ngoại lệ tường minh nêu residual ("trừ đúng lúc store contended: một 401", "except under store contention: one 401") — câu "dùng ngay / work immediately" ở README vi/en + token-quota được bổ sung đúng ngoại lệ contended đã ghi ở claim-register lab.25, sự thật residual không đổi; stale marker thêm danh từ download. Self-test +37 ca (343/343 tại branch lab26-c: 20 dạng residual trồng bị bắt + 3 stale download bị bắt + 14 dạng trung thực qua gồm sự thật residual, dạng dùng-ngay có ngoại lệ và hàng niên biểu lịch sử) |
 
 ## SBOM: phạm vi và số đếm
 
@@ -104,8 +107,10 @@ python3 scripts/check-deterministic.py --bin-dir <thư-mục-bin-đóng-gói>
 python3 scripts/check-deterministic.py --bin-dir dist/arm64 --budget-only
 ```
 
-`--self-test` (306/306 tại branch lab22-c lane C chưa hợp
-nhất, gồm +73 ca rửa claim/stale ở bảng trên; 233/233 tại
+`--self-test` (343/343 tại branch lab26-c lane C chưa hợp
+nhất, gồm +37 ca rửa residual lab.25/stale download ở bảng
+trên; 306/306 tại branch lab22-c lane C chưa hợp nhất, gồm
++73 ca rửa claim/stale ở bảng trên; 233/233 tại
 lab.21 tích hợp, gồm +33 ca claim
 UDP ở bảng trên — 18 dạng quá đà bị bắt, 15 dạng trung thực qua
 gồm tuyên bố hỗ trợ UDP sau khi gỡ cấm kèm bằng chứng; 200/200
