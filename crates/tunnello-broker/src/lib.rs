@@ -118,7 +118,9 @@ pub use udp::{
     MAX_UDP_RATE_SOURCE_PACKETS, MAX_UDP_REPLY_ALLOWANCE_BYTES, MAX_UDP_REPLY_FACTOR,
 };
 
-use tunnello_obs::doctor::{DoctorInputs, DoctorThresholds, QuotaUsage, StoreStatus};
+use tunnello_obs::doctor::{
+    DoctorInputs, DoctorThresholds, HandshakePoolStatus, QuotaUsage, StoreStatus,
+};
 use tunnello_obs::{
     quota_counts, run_doctor, AuthFailureReason, CheckId, Component, Health, HealthCheckStatus,
     Metrics, Protocol, SessionResult, StreamResult,
@@ -214,6 +216,25 @@ pub const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 256;
 /// so no single surface can be configured effectively unbounded.
 /// 0 is never unlimited.
 pub const MAX_CONCURRENT_HANDSHAKES: usize = 4096;
+
+/// Hard cap on concurrent post-Hello admissions running on
+/// blocking threads (lab.24 lane A). Admission is quota + slug
+/// claim + store lease/freeze persistence: synchronous store work
+/// that used to run on the async connection task, so a hung store
+/// (external writer lock, stalled disk under `synchronous=FULL`)
+/// held the handshake permit past the overall deadline and could
+/// block async workers. Admission now runs via `spawn_blocking`
+/// under this gate and shares the overall handshake deadline;
+/// on timeout the client is refused fail-closed (transient
+/// `internal`, retry with backoff), the handshake permit is
+/// released, and a reaper rolls back a late-completing claim.
+/// The store serialises on one connection mutex, so 32 concurrent
+/// admissions already far exceed the serialisation point — more
+/// would only queue blocking threads. Excess admissions queue
+/// asynchronously (bounded by the handshake pool) until their
+/// deadline, never as unbounded blocking tasks. Not
+/// operator-configurable in this lane.
+pub const MAX_CONCURRENT_ADMISSIONS: usize = 32;
 
 /// One operator-issued token as stored by the broker: hash only, never the
 /// raw token.
@@ -1278,6 +1299,15 @@ pub(crate) struct BrokerState {
     /// per accepted tunnel connection, held until its Hello is
     /// acked, then released for the next handshake.
     handshake_semaphore: Arc<Semaphore>,
+    /// Configured handshake-pool capacity (clamped), for
+    /// metrics/doctor occupancy: in-use = capacity - available.
+    handshake_pool_capacity: usize,
+    /// Bounds blocking post-Hello admissions (lab.24 lane A);
+    /// see [`MAX_CONCURRENT_ADMISSIONS`]. A gate permit is held
+    /// until the blocking admission (or its late-claim rollback)
+    /// actually finishes, so a hung store cannot accumulate
+    /// unbounded blocking tasks behind released handshakes.
+    admission_semaphore: Arc<Semaphore>,
     public_semaphore: Arc<Semaphore>,
     stats: Arc<StatsInner>,
     next_owner: AtomicU64,
@@ -1976,6 +2006,20 @@ impl BrokerState {
             .collect()
     }
 
+    /// Handshake-pool occupancy + storm counters for
+    /// metrics/doctor (lab.24 lane A). Atomics/semaphore only —
+    /// never touches the store, so it stays readable while the
+    /// store is the thing that is hung.
+    pub(crate) fn handshake_pool_status(&self) -> HandshakePoolStatus {
+        let available = self.handshake_semaphore.available_permits();
+        HandshakePoolStatus {
+            capacity: self.handshake_pool_capacity as u64,
+            in_use: self.handshake_pool_capacity.saturating_sub(available) as u64,
+            rejected_total: self.metrics.handshake_pool_rejected_total(),
+            admission_timeouts_total: self.metrics.handshake_admission_timeouts_total(),
+        }
+    }
+
     pub(crate) fn doctor_report(&self) -> DoctorReport {
         let usage = self.quota_usage_vec();
         run_doctor(&DoctorInputs {
@@ -1991,6 +2035,7 @@ impl BrokerState {
             } else {
                 StoreStatus::Degraded
             },
+            handshake_pool: Some(self.handshake_pool_status()),
             clock_offset_seconds: None,
             disk: None,
             thresholds: DoctorThresholds::default(),
@@ -2000,6 +2045,11 @@ impl BrokerState {
     /// Refresh gauges from live state before a metrics/health render
     /// or dashboard page, so exposition can never drift from reality.
     pub(crate) fn refresh_obs(&self) {
+        // Pool gauge first: it is semaphore/atomics only, so a
+        // scrape still records saturation even if the store-backed
+        // quota refresh below is slow (lab.24 lane A).
+        let pool = self.handshake_pool_status();
+        self.metrics.set_handshake_pool(pool.capacity, pool.in_use);
         let stats = self.stats_snapshot();
         self.metrics.set_active_sessions(stats.sessions as u64);
         let counts = quota_counts(&self.quota_usage_vec(), &DoctorThresholds::default());
@@ -3091,6 +3141,15 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
                 .max_concurrent_handshakes
                 .clamp(1, MAX_CONCURRENT_HANDSHAKES),
         )),
+        handshake_pool_capacity: config
+            .max_concurrent_handshakes
+            .clamp(1, MAX_CONCURRENT_HANDSHAKES),
+        admission_semaphore: Arc::new(Semaphore::new(
+            config
+                .max_concurrent_handshakes
+                .clamp(1, MAX_CONCURRENT_HANDSHAKES)
+                .min(MAX_CONCURRENT_ADMISSIONS),
+        )),
         public_semaphore: Arc::new(Semaphore::new(4096)),
         stats: Arc::new(StatsInner {
             bytes_in: AtomicU64::new(0),
@@ -3459,6 +3518,10 @@ async fn ws_accept_loop(
             Err(_) => {
                 state.note_anomaly(AK::WsRateLimited);
                 state.metrics.inc_session(SessionResult::RateLimited);
+                // Distinct pool-storm counter (lab.24 lane A): the
+                // session/anomaly counters above also count per-IP
+                // limiting, so doctor/alerts need this exact one.
+                state.metrics.inc_handshake_pool_rejected();
                 tokio::spawn(async move {
                     let mut stream = stream;
                     let _ = stream
@@ -3825,12 +3888,125 @@ async fn handle_ws_conn<S>(
         return;
     }
 
-    // Per-token quota admission (monthly meter + concurrent-session cap),
-    // aggregate across every session of this token. The client sees one
-    // generic code; the reason goes to audit only.
-    let quota_runtime = match state.quota.acquire_session(&record, limits) {
-        Ok(runtime) => runtime,
-        Err(refusal) => {
+    // --- Post-Hello admission (lab.24 lane A) ------------------------------
+    // Quota + slug claim + store lease/freeze persistence is
+    // synchronous store work. It used to run here on the async
+    // task, past the overall handshake deadline: a hung store
+    // (external writer lock vs the 5 s SQLite busy timeout, or a
+    // stalled disk under synchronous=FULL) held the handshake
+    // permit for ~5 s per statement plus unbounded store-mutex
+    // queueing, and could block async workers. Admission now runs
+    // on a blocking thread under the bounded admission gate and
+    // shares the SAME overall deadline measured from accept.
+    // On timeout the client is refused fail-closed with the
+    // transient `internal` code (retry with backoff), the
+    // handshake permit is released immediately, and a reaper
+    // rolls back a late-completing claim (lease + registry +
+    // quota) so nothing leaks as a ghost session or stolen slug.
+    // The gate permit travels with the reaper until rollback
+    // finishes, bounding blocking threads even if the store
+    // never recovers. The client sees one generic code per
+    // refusal class; reasons go to audit/metrics only.
+    let owner = state.next_owner.fetch_add(1, Ordering::SeqCst);
+    let gate_permit = match tokio::time::timeout_at(
+        handshake_deadline,
+        state.admission_semaphore.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            // Gate queue outlived the deadline (or the semaphore
+            // closed, which never happens in practice): same
+            // fail-closed admission timeout, no blocking task
+            // was ever spawned for this peer.
+            state.metrics.inc_handshake_admission_timeout();
+            state.metrics.inc_session(SessionResult::InternalError);
+            reject("internal", "admission timed out; retry with backoff");
+            drop(handshake_permit);
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+    };
+    let admission_state = state.clone();
+    let admission_record = record.clone();
+    let mut admission_join = tokio::task::spawn_blocking(move || {
+        admit_session(&admission_state, &admission_record, limits, owner)
+    });
+    let admission_outcome = tokio::select! {
+        _ = broker_shutdown_rx.changed() => None,
+        r = tokio::time::timeout_at(handshake_deadline, &mut admission_join) => Some(r),
+    };
+    let admission = match admission_outcome {
+        Some(Ok(Ok(outcome))) => {
+            drop(gate_permit);
+            outcome
+        }
+        Some(Ok(Err(_join_error))) => {
+            // Blocking admission panicked: fail closed, never ack
+            // a session whose quota/slug state is unknown.
+            drop(gate_permit);
+            state.metrics.inc_session(SessionResult::InternalError);
+            eprintln!("tunnello-broker: WARNING admission task failed; refusing session");
+            reject("internal", "admission failed; retry with backoff");
+            drop(handshake_permit);
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+        other => {
+            // Deadline (or shutdown) while admission is still
+            // running on the blocking thread. It cannot be
+            // cancelled, so hand it to a reaper that rolls back
+            // a late success; the gate permit stays held until
+            // rollback completes. Detached on purpose: shutdown
+            // must not hang on a hung store (the slug lease TTL
+            // bounds any residue if the process exits first).
+            let timed_out = matches!(other, Some(Err(_)));
+            if timed_out {
+                state.metrics.inc_handshake_admission_timeout();
+            }
+            state.metrics.inc_session(SessionResult::InternalError);
+            let reaper_state = state.clone();
+            tokio::spawn(async move {
+                let _gate_permit = gate_permit;
+                match admission_join.await {
+                    Ok(AdmissionOutcome::Admitted {
+                        slug,
+                        quota_runtime,
+                    }) => {
+                        let rollback_state = reaper_state.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            rollback_late_admission(&rollback_state, &slug, owner, &quota_runtime);
+                        })
+                        .await;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        eprintln!(
+                            "tunnello-broker: WARNING late admission task failed;                              lease expiry bounds any residue"
+                        );
+                    }
+                }
+            });
+            reject(
+                "internal",
+                if timed_out {
+                    "admission timed out; retry with backoff"
+                } else {
+                    "broker is shutting down"
+                },
+            );
+            drop(handshake_permit);
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+    };
+    let (slug, quota_runtime) = match admission {
+        AdmissionOutcome::Admitted {
+            slug,
+            quota_runtime,
+        } => (slug, quota_runtime),
+        AdmissionOutcome::QuotaRefused(refusal) => {
             state.note_anomaly(AK::QuotaRefused);
             state.metrics.inc_session(SessionResult::QuotaExceeded);
             state.audit(
@@ -3839,22 +4015,182 @@ async fn handle_ws_conn<S>(
                 &format!("reason={refusal}"),
             );
             reject("quota_exceeded", "quota exceeded");
+            drop(handshake_permit);
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+        AdmissionOutcome::SlugUnavailable(e) => {
+            if let Some(fixed) = &record.slug {
+                if is_blocked_slug_with_allowlist(
+                    fixed,
+                    &state.extra_blocked_slugs,
+                    &state.allowed_slugs,
+                ) {
+                    state.note_anomaly(AK::BlockedSlug);
+                }
+            }
+            state.metrics.inc_session(SessionResult::SlugUnavailable);
+            reject("slug_unavailable", &e.to_string());
+            drop(handshake_permit);
             let _ = timeout(Duration::from_secs(2), writer).await;
             return;
         }
     };
-    // From here every exit path must release the quota session slot:
-    // slug-claim failure releases directly, later paths go through
-    // cleanup_session (which releases exactly once via the handle).
+    // From here every exit path must release the quota session
+    // slot through cleanup_session (exactly once via the handle).
 
-    // --- Slug allocation (atomic) -------------------------------------------
-    // Local registry claim first, then (with a store) the shared HA
-    // lease: the lease is what stops the *peer* broker serving the
-    // same slug, and its transaction also enforces the per-token
-    // session cap across both brokers. A lease refusal rolls the
-    // local claim back without freezing the slug. Store errors are
-    // fail-closed: a broker that cannot lease must not serve.
-    let owner = state.next_owner.fetch_add(1, Ordering::SeqCst);
+    let session = Arc::new(SessionHandle::new(
+        slug.clone(),
+        format!("sess-{}", generate_slug()),
+        owner,
+        record.id.clone(),
+        record.token_hash.clone(),
+        kinds.clone(),
+        limits,
+        record.expires_at,
+        quota_runtime,
+        state.udp_bind_ip,
+        state.udp_idle_timeout,
+        state.udp_limits,
+        outbound_tx.clone(),
+        shutdown_tx,
+        force_close_tx,
+        state.stats.clone(),
+    ));
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+        sessions.insert(slug.clone(), session.clone());
+    }
+    state.metrics.session_opened();
+    // Claimed just before shutdown began but registered after its close
+    // sweep: close ourselves so the session loop exits and cleanup
+    // releases + persists the freeze before shutdown returns. Either the
+    // sweep saw this session in the map, or this check sees the flag the
+    // sweep set before sweeping — there is no window between them.
+    if state.is_shutting_down() {
+        session.request_close();
+    }
+
+    // --- Per-session TCP listener -------------------------------------------
+    let mut tcp_port: Option<u16> = None;
+    if kinds.contains(&TunnelKind::Tcp) {
+        match tokio::time::timeout_at(
+            handshake_deadline,
+            TcpListener::bind((state.tcp_bind_ip, 0)),
+        )
+        .await
+        {
+            Ok(Ok(listener)) => {
+                tcp_port = listener.local_addr().ok().map(|a| a.port());
+                *session.tcp_port.lock().unwrap() = tcp_port;
+                tokio::spawn(tcp_accept_loop(listener, session.clone(), state.clone()));
+            }
+            _ => {
+                cleanup_session(&state, &session);
+                reject("internal", "could not allocate a TCP port");
+                let _ = timeout(Duration::from_secs(2), writer).await;
+                return;
+            }
+        }
+    }
+
+    let hostname = format!("{slug}.{}", state.base_domain);
+    let ack = HelloAck {
+        version: PROTOCOL_VERSION,
+        session_id: session.session_id.clone(),
+        slug: slug.clone(),
+        hostname,
+        tcp_port,
+        limits,
+    };
+    let ack_frame = match Frame::json(Opcode::HelloAck, 0, &ack) {
+        Ok(f) => f,
+        Err(_) => {
+            cleanup_session(&state, &session);
+            let _ = outbound_tx.try_send(Outbound::CloseAfterFlush);
+            let _ = timeout(Duration::from_secs(2), writer).await;
+            return;
+        }
+    };
+    // The ack queue send shares the overall handshake deadline
+    // (lab.24 lane A): no fresh 10 s budget past it while the
+    // handshake permit is held. The outbound queue is empty at
+    // this point, so a healthy admission acks immediately.
+    if tokio::time::timeout_at(handshake_deadline, session.send_frame_await(ack_frame))
+        .await
+        .map(|r| r.is_err())
+        .unwrap_or(true)
+    {
+        cleanup_session(&state, &session);
+        session.request_close();
+        let _ = timeout(Duration::from_secs(2), writer).await;
+        return;
+    }
+
+    // No identity in logs/audit (metadata minimisation, SL-W3-1):
+    // no slug, session id, token id or source IP — tunnel kinds only.
+    eprintln!("{}", session_accepted_log(&kinds));
+    state.metrics.inc_session(SessionResult::Accepted);
+    state
+        .metrics
+        .observe_handshake_duration(handshake_started.elapsed().as_secs_f64());
+    // Handshake complete: release the pool permit before the
+    // audit write so a slow store cannot hold pool capacity
+    // hostage to bookkeeping (lab.24 lane A). The session permit
+    // alone bounds the established session from here.
+    drop(handshake_permit);
+    state.audit(
+        "session_open",
+        Some(&record.id),
+        &format!("tunnels={kinds:?}"),
+    );
+    run_session(
+        session.clone(),
+        ws_read,
+        state.ping_interval,
+        state.pong_deadline,
+    )
+    .await;
+
+    cleanup_session(&state, &session);
+    // Let a queued Error/Close flush, but never hang on a dead client.
+    if timeout(Duration::from_secs(2), writer).await.is_err() {
+        session.request_close();
+    }
+}
+
+/// Outcome of one post-Hello admission (lab.24 lane A). Runs on
+/// a blocking thread; see `handle_ws_conn` for the deadline,
+/// gate and late-claim rollback contract.
+enum AdmissionOutcome {
+    Admitted {
+        slug: String,
+        quota_runtime: Arc<TokenRuntime>,
+    },
+    QuotaRefused(QuotaRefusal),
+    SlugUnavailable(BrokerError),
+}
+
+/// Synchronous admission: per-token quota (monthly meter +
+/// concurrent-session cap, aggregate across sessions), then slug
+/// allocation. Local registry claim first, then (with a store)
+/// the shared HA lease: the lease is what stops the *peer*
+/// broker serving the same slug, and its transaction also
+/// enforces the per-token session cap across both brokers. A
+/// lease refusal rolls the local claim back without freezing the
+/// slug. Store errors are fail-closed: a broker that cannot
+/// lease must not serve. On slug failure the quota slot is
+/// released here; on success the caller owns it exactly once.
+fn admit_session(
+    state: &BrokerState,
+    record: &TokenRecord,
+    limits: Limits,
+    owner: u64,
+) -> AdmissionOutcome {
+    let quota_runtime = match state.quota.acquire_session(record, limits) {
+        Ok(runtime) => runtime,
+        Err(refusal) => return AdmissionOutcome::QuotaRefused(refusal),
+    };
     let slug: Result<String, BrokerError> = (|| {
         // Store-side freeze check (SEC-10 across brokers): the peer
         // may have frozen this fixed slug after we started.
@@ -3943,139 +4279,44 @@ async fn handle_ws_conn<S>(
             BrokerError::SlugUnavailable("could not allocate a slug".to_string())
         }))
     })();
-    if slug.is_ok() {
-        // A claim may have consumed a freeze entry; keep the file in sync.
-        state.persist_slug_freeze();
-    }
-    let slug = match slug {
-        Ok(s) => s,
+    match slug {
+        Ok(slug) => {
+            // A claim may have consumed a freeze entry; keep the
+            // persisted freeze table in sync.
+            state.persist_slug_freeze();
+            AdmissionOutcome::Admitted {
+                slug,
+                quota_runtime,
+            }
+        }
         Err(e) => {
-            if let Some(fixed) = &record.slug {
-                if is_blocked_slug_with_allowlist(
-                    fixed,
-                    &state.extra_blocked_slugs,
-                    &state.allowed_slugs,
-                ) {
-                    state.note_anomaly(AK::BlockedSlug);
-                }
-            }
-            state.metrics.inc_session(SessionResult::SlugUnavailable);
             state.quota.release_session(&quota_runtime);
-            reject("slug_unavailable", &e.to_string());
-            let _ = timeout(Duration::from_secs(2), writer).await;
-            return;
-        }
-    };
-
-    let session = Arc::new(SessionHandle::new(
-        slug.clone(),
-        format!("sess-{}", generate_slug()),
-        owner,
-        record.id.clone(),
-        record.token_hash.clone(),
-        kinds.clone(),
-        limits,
-        record.expires_at,
-        quota_runtime,
-        state.udp_bind_ip,
-        state.udp_idle_timeout,
-        state.udp_limits,
-        outbound_tx.clone(),
-        shutdown_tx,
-        force_close_tx,
-        state.stats.clone(),
-    ));
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        sessions.insert(slug.clone(), session.clone());
-    }
-    state.metrics.session_opened();
-    // Claimed just before shutdown began but registered after its close
-    // sweep: close ourselves so the session loop exits and cleanup
-    // releases + persists the freeze before shutdown returns. Either the
-    // sweep saw this session in the map, or this check sees the flag the
-    // sweep set before sweeping — there is no window between them.
-    if state.is_shutting_down() {
-        session.request_close();
-    }
-
-    // --- Per-session TCP listener -------------------------------------------
-    let mut tcp_port: Option<u16> = None;
-    if kinds.contains(&TunnelKind::Tcp) {
-        match TcpListener::bind((state.tcp_bind_ip, 0)).await {
-            Ok(listener) => {
-                tcp_port = listener.local_addr().ok().map(|a| a.port());
-                *session.tcp_port.lock().unwrap() = tcp_port;
-                tokio::spawn(tcp_accept_loop(listener, session.clone(), state.clone()));
-            }
-            Err(_) => {
-                cleanup_session(&state, &session);
-                reject("internal", "could not allocate a TCP port");
-                let _ = timeout(Duration::from_secs(2), writer).await;
-                return;
-            }
+            AdmissionOutcome::SlugUnavailable(e)
         }
     }
+}
 
-    let hostname = format!("{slug}.{}", state.base_domain);
-    let ack = HelloAck {
-        version: PROTOCOL_VERSION,
-        session_id: session.session_id.clone(),
-        slug: slug.clone(),
-        hostname,
-        tcp_port,
-        limits,
-    };
-    let ack_frame = match Frame::json(Opcode::HelloAck, 0, &ack) {
-        Ok(f) => f,
-        Err(_) => {
-            cleanup_session(&state, &session);
-            let _ = outbound_tx.try_send(Outbound::CloseAfterFlush);
-            let _ = timeout(Duration::from_secs(2), writer).await;
-            return;
+/// Roll back an admission that completed after its handshake
+/// deadline (lab.24 lane A): the client was already refused, so
+/// the late claim must not leak. Lease first (only if still
+/// ours), then the local registry release *with* freeze — the
+/// owning token may reclaim immediately, other tokens stay
+/// frozen out (SEC-10) — persist, and release the quota slot.
+/// Blocking store work; callers run it on a blocking thread.
+fn rollback_late_admission(
+    state: &BrokerState,
+    slug: &str,
+    owner: u64,
+    quota_runtime: &Arc<TokenRuntime>,
+) {
+    if let Some(store) = &state.store {
+        if let Err(e) = store.release_slug_lease(slug, &state.broker_id, owner) {
+            eprintln!("tunnello-broker: WARNING cannot release late-admission slug lease: {e}");
         }
-    };
-    if timeout(Duration::from_secs(10), session.send_frame_await(ack_frame))
-        .await
-        .map(|r| r.is_err())
-        .unwrap_or(true)
-    {
-        cleanup_session(&state, &session);
-        session.request_close();
-        let _ = timeout(Duration::from_secs(2), writer).await;
-        return;
     }
-
-    // No identity in logs/audit (metadata minimisation, SL-W3-1):
-    // no slug, session id, token id or source IP — tunnel kinds only.
-    eprintln!("{}", session_accepted_log(&kinds));
-    state.metrics.inc_session(SessionResult::Accepted);
-    state
-        .metrics
-        .observe_handshake_duration(handshake_started.elapsed().as_secs_f64());
-    state.audit(
-        "session_open",
-        Some(&record.id),
-        &format!("tunnels={kinds:?}"),
-    );
-
-    // Handshake complete: release the pool permit so the next
-    // peer can handshake; the session permit alone bounds the
-    // established session from here.
-    drop(handshake_permit);
-    run_session(
-        session.clone(),
-        ws_read,
-        state.ping_interval,
-        state.pong_deadline,
-    )
-    .await;
-
-    cleanup_session(&state, &session);
-    // Let a queued Error/Close flush, but never hang on a dead client.
-    if timeout(Duration::from_secs(2), writer).await.is_err() {
-        session.request_close();
-    }
+    state.registry.lock().unwrap().release(slug, owner);
+    state.persist_slug_freeze();
+    state.quota.release_session(quota_runtime);
 }
 
 fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>) {

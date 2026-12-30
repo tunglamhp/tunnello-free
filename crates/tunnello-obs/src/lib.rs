@@ -24,7 +24,7 @@ pub mod metrics;
 
 pub use doctor::{
     quota_counts, run_doctor, CertWindow, DiskSpace, DoctorCheck, DoctorInputs, DoctorReport,
-    DoctorThresholds, QuotaCounts, QuotaSource, QuotaUsage, StoreStatus,
+    DoctorThresholds, HandshakePoolStatus, QuotaCounts, QuotaSource, QuotaUsage, StoreStatus,
 };
 pub use health::{CheckId, CheckStatus as HealthCheckStatus, Health, HealthBody, Lifecycle};
 pub use logging::{is_sensitive_key, redact_json, redact_str, Level, LogEvent, REDACTED};

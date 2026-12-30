@@ -321,7 +321,14 @@ Mỗi chiều của mỗi stream có cửa sổ credit riêng:
   accept tới khi Hello được ack rồi thả, kết nối vượt pool nhận
   503 đồng nhất ngay khi accept trước mọi việc TLS/auth, và TLS
   + upgrade + Hello dùng chung một deadline tổng 10 giây đo từ
-  accept nên peer slowloris không mua thêm thời gian ở pha sau),
+  accept nên peer slowloris không mua thêm thời gian ở pha sau;
+  từ lab.24 deadline tổng đó bao luôn admission sau Hello
+  (quota + claim slug + lease/persist store, chạy trên blocking
+  thread dưới cổng admission đồng thời tối đa 32) và gửi
+  HelloAck — store treo/chậm quá deadline thì broker từ chối
+  fail-closed bằng `Error{code:"internal"}` (client retry
+  backoff), thả permit ngay và rollback claim hoàn thành muộn,
+  không giữ permit hay thread async hostage cho store),
   `max_tunnels` (1..=16, trần cứng `MAX_TUNNELS`; broker thực thi giá
   trị hẹp hơn giữa trần operator `serve --max-tunnels-per-session`
   mặc định 2 và cap của token),

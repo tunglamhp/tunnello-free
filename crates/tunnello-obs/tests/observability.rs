@@ -390,6 +390,12 @@ fn doctor_through_trait_warns_on_quota_and_cert() {
         cert_reload_error: false,
         quota: &quota,
         store: StoreStatus::Ok,
+        handshake_pool: Some(tunnello_obs::HandshakePoolStatus {
+            capacity: 256,
+            in_use: 0,
+            rejected_total: 0,
+            admission_timeouts_total: 0,
+        }),
         clock_offset_seconds: Some(1),
         disk: Some(DiskSpace {
             free_bytes: 50 * 1024 * 1024 * 1024,
