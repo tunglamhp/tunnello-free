@@ -938,6 +938,19 @@ impl TokenStore {
             .map_err(store_err)
     }
 
+    /// Non-queueing [`Self::data_version`] (lab.25): `None` when
+    /// another store user currently holds the connection mutex
+    /// (e.g. an admission/cleanup blocked in a busy-timeout wait),
+    /// so a bounded-wait caller on an async task can defer instead
+    /// of queueing behind a hung store with no bound.
+    pub fn try_data_version(&self) -> Option<Result<i64, BrokerError>> {
+        let conn = self.conn.try_lock().ok()?;
+        Some(
+            conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+                .map_err(store_err),
+        )
+    }
+
     /// Set the operator allowlist of exact ordinary slugs honoured
     /// when validating token records in this store.
     pub fn set_allowed_slugs(&self, allowed: Vec<String>) {
@@ -1073,6 +1086,24 @@ impl TokenStore {
     /// active rows only.
     pub fn list_tokens(&self, include_revoked: bool) -> Result<Vec<TokenRecord>, BrokerError> {
         let conn = self.conn.lock().unwrap();
+        Self::list_tokens_conn(&conn, include_revoked)
+    }
+
+    /// Non-queueing [`Self::list_tokens`] (lab.25): `None` when
+    /// the connection mutex is contended; see
+    /// [`Self::try_data_version`].
+    pub fn try_list_tokens(
+        &self,
+        include_revoked: bool,
+    ) -> Option<Result<Vec<TokenRecord>, BrokerError>> {
+        let conn = self.conn.try_lock().ok()?;
+        Some(Self::list_tokens_conn(&conn, include_revoked))
+    }
+
+    fn list_tokens_conn(
+        conn: &Connection,
+        include_revoked: bool,
+    ) -> Result<Vec<TokenRecord>, BrokerError> {
         let sql = if include_revoked {
             format!(
                 "SELECT {COLUMNS} FROM tokens t LEFT JOIN accounts a ON a.id = t.account_id \
@@ -1306,6 +1337,28 @@ impl TokenStore {
     pub fn list_usage(&self, period: &str) -> Result<Vec<(String, Usage)>, BrokerError> {
         validate_period(period)?;
         let conn = self.conn.lock().unwrap();
+        Self::list_usage_conn(&conn, period)
+    }
+
+    /// Non-queueing [`Self::list_usage`] (lab.25): `None` when
+    /// the connection mutex is contended; see
+    /// [`Self::try_data_version`]. An invalid period is still an
+    /// error, never masked as contention.
+    pub fn try_list_usage(
+        &self,
+        period: &str,
+    ) -> Option<Result<Vec<(String, Usage)>, BrokerError>> {
+        if let Err(e) = validate_period(period) {
+            return Some(Err(e));
+        }
+        let conn = self.conn.try_lock().ok()?;
+        Some(Self::list_usage_conn(&conn, period))
+    }
+
+    fn list_usage_conn(
+        conn: &Connection,
+        period: &str,
+    ) -> Result<Vec<(String, Usage)>, BrokerError> {
         let mut stmt = conn
             .prepare(
                 "SELECT token_id, bytes_in, bytes_out FROM usage_monthly \

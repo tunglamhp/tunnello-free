@@ -103,6 +103,20 @@ pub struct HandshakePoolStatus {
     /// Post-Hello admissions refused at the overall handshake
     /// deadline since process start (slow/hung store evidence).
     pub admission_timeouts_total: u64,
+    /// Configured blocking-store gate permits
+    /// (`serve --ws-max-admissions`, lab.25): every synchronous
+    /// store task run off async workers (admission, cleanup,
+    /// auth-reload/quota background work, session-open audit)
+    /// holds one. Zero is invalid configuration, never unlimited.
+    pub admission_gate_capacity: u64,
+    /// Gate permits held right now.
+    pub admission_gate_in_use: u64,
+    /// Auth reloads deferred since process start because the
+    /// store was contended (lab.25 bounded wait).
+    pub auth_reload_deferred_total: u64,
+    /// Quota reads served stale since process start because the
+    /// store was contended (lab.25 bounded wait).
+    pub quota_stale_total: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +184,11 @@ pub struct DoctorInputs<'a, Q: QuotaSource + ?Sized> {
     /// detail of a Warn/Fail check.
     pub cert_reload_error: bool,
     pub quota: &'a Q,
+    /// True when the quota usage above is the last cached read,
+    /// served because the store was contended at scrape time
+    /// (lab.25): never silently fresh — a passing quota check
+    /// downgrades to Warn and the detail names the staleness.
+    pub quota_stale: bool,
     pub store: StoreStatus,
     /// Handshake-pool probe; `None` warns (never silently ok),
     /// matching the clock/disk unprobed handling.
@@ -337,6 +356,11 @@ pub fn run_doctor<Q: QuotaSource + ?Sized>(inputs: &DoctorInputs<'_, Q>) -> Doct
     // Advisory only: an exhausted account warns, it never makes the
     // whole deployment "unhealthy". Invalid stored limits do fail,
     // because they mean quota enforcement cannot be trusted.
+    let stale_note = if inputs.quota_stale {
+        "; quota usage is stale (store contended at scrape time, serving the last cached read)"
+    } else {
+        ""
+    };
     let usage = inputs.quota.quota_usage();
     let counts = quota_counts(&usage, t);
     let worst_percent = usage
@@ -349,7 +373,7 @@ pub fn run_doctor<Q: QuotaSource + ?Sized>(inputs: &DoctorInputs<'_, Q>) -> Doct
             "quota",
             CheckStatus::Fail,
             format!(
-                "{} account(s) have an invalid zero quota limit; fix configuration",
+                "{} account(s) have an invalid zero quota limit; fix configuration{stale_note}",
                 counts.invalid_limit
             ),
         ));
@@ -358,11 +382,20 @@ pub fn run_doctor<Q: QuotaSource + ?Sized>(inputs: &DoctorInputs<'_, Q>) -> Doct
             "quota",
             CheckStatus::Warn,
             format!(
-                "{} account(s) at/above {}% of quota ({} exhausted); worst usage {:.0}%",
+                "{} account(s) at/above {}% of quota ({} exhausted); worst usage {:.0}%{stale_note}",
                 counts.warning + counts.exhausted,
                 (t.quota_warn_ratio * 100.0).round() as i64,
                 counts.exhausted,
                 worst_percent
+            ),
+        ));
+    } else if inputs.quota_stale {
+        checks.push(check(
+            "quota",
+            CheckStatus::Warn,
+            format!(
+                "{} account(s) within quota; worst usage {:.0}%{stale_note}",
+                counts.ok, worst_percent
             ),
         ));
     } else {
@@ -412,9 +445,15 @@ pub fn run_doctor<Q: QuotaSource + ?Sized>(inputs: &DoctorInputs<'_, Q>) -> Doct
         ),
         Some(pool) => {
             let detail = format!(
-                "handshake pool {}/{} permits in use; {} rejected at accept                  and {} admission timeout(s) since start",
-                pool.in_use, pool.capacity, pool.rejected_total,
-                pool.admission_timeouts_total
+                "handshake pool {}/{} permits in use; {} rejected at accept and {} admission timeout(s) since start; blocking-store gate {}/{} permits in use, {} auth reload(s) deferred and {} quota read(s) served stale since start",
+                pool.in_use,
+                pool.capacity,
+                pool.rejected_total,
+                pool.admission_timeouts_total,
+                pool.admission_gate_in_use,
+                pool.admission_gate_capacity,
+                pool.auth_reload_deferred_total,
+                pool.quota_stale_total
             );
             if pool.in_use >= pool.capacity {
                 check(
@@ -427,6 +466,10 @@ pub fn run_doctor<Q: QuotaSource + ?Sized>(inputs: &DoctorInputs<'_, Q>) -> Doct
             } else if pool.in_use * 5 >= pool.capacity * 4
                 || pool.rejected_total > 0
                 || pool.admission_timeouts_total > 0
+                || pool.admission_gate_capacity == 0
+                || pool.admission_gate_in_use >= pool.admission_gate_capacity
+                || pool.auth_reload_deferred_total > 0
+                || pool.quota_stale_total > 0
             {
                 check("handshake_pool", CheckStatus::Warn, detail)
             } else {
@@ -511,12 +554,17 @@ mod tests {
             cert_expected: true,
             cert_reload_error: false,
             quota,
+            quota_stale: false,
             store: StoreStatus::Ok,
             handshake_pool: Some(HandshakePoolStatus {
                 capacity: 256,
                 in_use: 0,
                 rejected_total: 0,
                 admission_timeouts_total: 0,
+                admission_gate_capacity: 32,
+                admission_gate_in_use: 0,
+                auth_reload_deferred_total: 0,
+                quota_stale_total: 0,
             }),
             clock_offset_seconds: Some(0),
             disk: Some(DiskSpace {
@@ -733,6 +781,10 @@ mod tests {
                 in_use,
                 rejected_total,
                 admission_timeouts_total,
+                admission_gate_capacity: 32,
+                admission_gate_in_use: 0,
+                auth_reload_deferred_total: 0,
+                quota_stale_total: 0,
             })
         };
         for (value, expected) in [
@@ -766,5 +818,39 @@ mod tests {
         assert!(detail.contains("256/256"), "{detail}");
         assert!(detail.contains("17 rejected"), "{detail}");
         assert!(detail.contains("4 admission timeout"), "{detail}");
+        assert!(detail.contains("blocking-store gate 0/32"), "{detail}");
+        // Lab.25: a saturated/zero gate or any deferred/stale
+        // bounded-wait evidence warns; stale quota downgrades a
+        // passing quota check to Warn and names the staleness.
+        for mutate in [
+            |p: &mut HandshakePoolStatus| p.admission_gate_in_use = 32,
+            |p: &mut HandshakePoolStatus| p.admission_gate_capacity = 0,
+            |p: &mut HandshakePoolStatus| p.auth_reload_deferred_total = 1,
+            |p: &mut HandshakePoolStatus| p.quota_stale_total = 1,
+        ] {
+            let mut input = inputs(&quota);
+            let mut value = pool(256, 0, 0, 0).unwrap();
+            mutate(&mut value);
+            input.handshake_pool = Some(value);
+            assert_eq!(
+                status(&run_doctor(&input), "handshake_pool"),
+                CheckStatus::Warn,
+                "{value:?}"
+            );
+        }
+        let usage = [QuotaUsage {
+            used_bytes: 10,
+            limit_bytes: Some(100),
+        }];
+        let mut input = inputs(&usage);
+        assert_eq!(status(&run_doctor(&input), "quota"), CheckStatus::Pass);
+        input.quota_stale = true;
+        let report = run_doctor(&input);
+        assert_eq!(status(&report, "quota"), CheckStatus::Warn);
+        assert!(
+            report.check("quota").unwrap().detail.contains("stale"),
+            "{}",
+            report.check("quota").unwrap().detail
+        );
     }
 }

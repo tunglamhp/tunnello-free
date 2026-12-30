@@ -389,12 +389,17 @@ fn doctor_through_trait_warns_on_quota_and_cert() {
         cert_expected: true,
         cert_reload_error: false,
         quota: &quota,
+        quota_stale: false,
         store: StoreStatus::Ok,
         handshake_pool: Some(tunnello_obs::HandshakePoolStatus {
             capacity: 256,
             in_use: 0,
             rejected_total: 0,
             admission_timeouts_total: 0,
+            admission_gate_capacity: 32,
+            admission_gate_in_use: 0,
+            auth_reload_deferred_total: 0,
+            quota_stale_total: 0,
         }),
         clock_offset_seconds: Some(1),
         disk: Some(DiskSpace {

@@ -161,6 +161,10 @@ pub(crate) struct SessionHandle {
     /// reload applies to live sessions.
     pub(crate) quota: Arc<TokenRuntime>,
     quota_released: AtomicBool,
+    /// Exactly-once cleanup claim (lab.25): the winner runs the
+    /// fast in-memory teardown plus the gated blocking store
+    /// cleanup; losers return immediately.
+    cleanup_claimed: AtomicBool,
     pub(crate) tcp_port: Mutex<Option<u16>>,
     outbound_tx: mpsc::Sender<Outbound>,
     /// Interface the per-session public UDP socket binds to, and
@@ -209,6 +213,7 @@ impl SessionHandle {
             expires_at,
             quota,
             quota_released: AtomicBool::new(false),
+            cleanup_claimed: AtomicBool::new(false),
             tcp_port: Mutex::new(None),
             outbound_tx,
             udp_bind_ip,
@@ -230,6 +235,12 @@ impl SessionHandle {
     /// double-release.
     pub(crate) fn release_quota_once(&self) -> bool {
         !self.quota_released.swap(true, Ordering::SeqCst)
+    }
+
+    /// True exactly once: the caller that wins owns session
+    /// cleanup (lab.25).
+    pub(crate) fn claim_cleanup(&self) -> bool {
+        !self.cleanup_claimed.swap(true, Ordering::SeqCst)
     }
 
     pub(crate) fn stream_count(&self) -> usize {

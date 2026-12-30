@@ -28,7 +28,7 @@ crate `tunnello-obs` và cách broker/dashboard đã gắn nó: `/metrics`,
 Định dạng text exposition của Prometheus (0.0.4), render bằng
 `Metrics::render_prometheus()`. Mọi giá trị label lấy từ enum đóng
 trong code — không có API nhận label tự do — nên số series bị chặn cứng
-ở `MAX_SERIES = 368` bất kể số tenant/phiên. Label duy nhất không phải
+ở `MAX_SERIES = 373` bất kể số tenant/phiên. Label duy nhất không phải
 enum là `version` trên `tunnello_build_info`, lấy từ hằng số biên dịch
 và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. Label
 `slot` của gauge generation theo slot (lab.17 lane B) cũng là enum đóng:
@@ -36,7 +36,7 @@ và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. L
 `https-custom-<chỉ số>` theo thứ tự cấu hình của operator (không bao
 giờ là tên miền khách), chỉ số bị chặn cứng 256 ngay trong module
 metrics — setter từ chối chỉ số từ 256 trở lên và không tạo series —
-nên trần 368 = 109 series cố định (gồm nhãn protocol `udp` lab.18 và 4 series pool bắt tay lab.24) + tối đa 259 series slot (3 cố định + 256
+nên trần 373 = 114 series cố định (gồm nhãn protocol `udp` lab.18, 4 series pool bắt tay lab.24 và 5 series cổng store lab.25) + tối đa 259 series slot (3 cố định + 256
 tên miền riêng, khớp trần cấu hình cert tên miền riêng của broker); chỉ
 slot đã cấu hình mới render.
 
@@ -62,6 +62,11 @@ slot đã cấu hình mới render.
 | `tunnello_handshake_pool_in_use` | gauge | — | Permit pool đang giữ (accept → ack/admission xong); bằng capacity = bão hoà, đăng nhập mới nhận 503 |
 | `tunnello_handshake_pool_rejected_total` | counter | — | Peer bị từ chối 503 ngay khi accept vì pool đầy (bão reconnect/slowloris), từ lúc khởi động |
 | `tunnello_handshake_admission_timeouts_total` | counter | — | Admission sau Hello bị từ chối ở deadline tổng (store chậm/treo hoặc cổng admission đầy), từ lúc khởi động; tăng = kiểm tra store trước khi nâng pool |
+| `tunnello_admission_gate_capacity` | gauge | — | Permit cổng store chặn (`--ws-max-admissions`, mặc định 32, trần cứng 128): admission + cleanup + auth-reload/quota nền + audit session_open chạy ngoài async worker dưới cổng này |
+| `tunnello_admission_gate_in_use` | gauge | — | Permit cổng store đang giữ; bằng capacity = việc store đang xếp hàng async/defer, kiểm tra store trước khi nâng cổng |
+| `tunnello_auth_reload_deferred_total` | counter | — | Reload token khi auth hụt bị hoãn vì store đang contended (upgrade từ chối 401 đồng nhất ngay, reload nền dưới cổng bắt kịp cho retry/poll kế), từ lúc khởi động |
+| `tunnello_quota_stale_total` | counter | — | Lượt đọc quota metrics/doctor phục vụ cache cũ vì store contended (scrape không xếp hàng sau store treo; doctor nêu stale), từ lúc khởi động |
+| `tunnello_store_task_failures_total` | counter | — | Task store blocking (admission/cleanup/auth-reload/quota/audit) bị panic, từ lúc khởi động; caller fail-closed hoặc ghi log + đếm, không mất việc lặng lẽ |
 
 Dashboard dùng `Metrics::snapshot()` (JSON tổng hợp, cùng hợp đồng
 không-danh-tính) thay vì parse exposition.
@@ -70,6 +75,7 @@ không-danh-tính) thay vì parse exposition.
 
 `crates/tunnello-obs/alerts/prometheus-rules.yml`: not-ready, metrics
 vắng mặt, pool bắt tay bão hoà / admission timeout (store chậm),
+cổng store bão hoà / bounded-wait defer-stale-failure (lab.25),
 cert hết hạn <45 ngày (warn) / <14 ngày (critical) /
 <3 ngày (last-chance) / nạp nóng bị từ chối / không báo cáo, quota cạn / sắp cạn, tỉ lệ lỗi stream >5%, auth failure
 >1/giây, p95 thời lượng >1 giây. Annotation không chứa danh tính
@@ -130,9 +136,9 @@ host dùng **cùng ngưỡng**:
 | Check | PASS | WARN | FAIL |
 |---|---|---|---|
 | cert | còn ≥45 ngày | còn 14–44 ngày, lần nạp nóng gần nhất bị từ chối, hoặc không có cert khi không kỳ vọng TLS | còn <14 ngày (chi tiết critical khi <3 ngày), đã hết hạn, chưa tới ngày hiệu lực, hoặc thiếu cert khi kỳ vọng TLS |
-| quota | mọi tài khoản <80% | có tài khoản ≥80% (kể cả cạn 100% — advisory, không làm doctor unhealthy) | có tài khoản lưu limit `0` (cấu hình sai) |
+| quota | mọi tài khoản <80% và số liệu tươi | có tài khoản ≥80% (kể cả cạn 100% — advisory, không làm doctor unhealthy), hoặc số liệu stale vì store contended lúc scrape (lab.25) | có tài khoản lưu limit `0` (cấu hình sai) |
 | store | probe ok | degraded | unavailable hoặc chưa probe (fail-closed) |
-| handshake_pool | occupancy <80%, chưa rejection/admission timeout nào | occupancy ≥80%, hoặc đã có rejection 503/admission timeout từ lúc khởi động, hoặc chưa probe | pool bão hoà (in_use = capacity, đăng nhập mới 503) hoặc capacity 0 (cấu hình sai) |
+| handshake_pool | occupancy <80%, chưa rejection/admission timeout/deferred/stale nào, cổng store còn chỗ | occupancy ≥80%, hoặc đã có rejection 503/admission timeout/auth-reload deferred/quota stale từ lúc khởi động, cổng store bão hoà/capacity 0, hoặc chưa probe; detail nêu pool + cổng store đang chạy | pool bão hoà (in_use = capacity, đăng nhập mới 503) hoặc capacity 0 (cấu hình sai) |
 | clock | lệch ≤2 giây | lệch 3–30 giây hoặc không có mốc tin cậy | lệch >30 giây |
 | disk | trống ≥20% và ≥512 MiB | trống 10–19% hoặc chưa probe | trống <10% hoặc <512 MiB |
 

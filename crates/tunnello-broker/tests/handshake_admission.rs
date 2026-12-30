@@ -32,7 +32,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use tunnello_broker::{
     start_broker, BrokerConfig, BrokerHandle, Limits, NewToken, TokenRecord, TokenStore,
-    TunnelKind, MAX_CONCURRENT_ADMISSIONS,
+    TunnelKind, DEFAULT_MAX_CONCURRENT_ADMISSIONS, MAX_CONCURRENT_ADMISSIONS,
 };
 use tunnello_proto::{
     generate_token, hash_token, ErrorPayload, Frame, Hello, HelloAck, Opcode, Token, TunnelRequest,
@@ -150,10 +150,12 @@ impl Client {
 
 #[tokio::test]
 async fn store_write_lock_admission_times_out_at_deadline_and_rolls_back() {
-    // Admission gate is a hard bound, not operator-widenable here:
-    // the store serialises on one connection mutex, so more
-    // concurrent blocking admissions only queue threads.
-    assert_eq!(MAX_CONCURRENT_ADMISSIONS, 32);
+    // Admission gate defaults to 32 with a hard cap of 128
+    // (lab.25 operator flag --ws-max-admissions): the store
+    // serialises on one connection mutex, so more concurrent
+    // blocking admissions only queue threads.
+    assert_eq!(DEFAULT_MAX_CONCURRENT_ADMISSIONS, 32);
+    assert_eq!(MAX_CONCURRENT_ADMISSIONS, 128);
 
     let dir = temp_dir("store-lock");
     let db = dir.join("tokens.db");

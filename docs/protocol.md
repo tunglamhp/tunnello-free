@@ -324,11 +324,16 @@ Mỗi chiều của mỗi stream có cửa sổ credit riêng:
   accept nên peer slowloris không mua thêm thời gian ở pha sau;
   từ lab.24 deadline tổng đó bao luôn admission sau Hello
   (quota + claim slug + lease/persist store, chạy trên blocking
-  thread dưới cổng admission đồng thời tối đa 32) và gửi
-  HelloAck — store treo/chậm quá deadline thì broker từ chối
-  fail-closed bằng `Error{code:"internal"}` (client retry
-  backoff), thả permit ngay và rollback claim hoàn thành muộn,
-  không giữ permit hay thread async hostage cho store),
+  thread dưới cổng store `serve --ws-max-admissions` mặc định
+  32, trần cứng 1..=128 từ lab.25) và gửi HelloAck — store
+  treo/chậm quá deadline thì broker từ chối fail-closed bằng
+  `Error{code:"internal"}` (client retry backoff), thả permit
+  ngay và rollback claim hoàn thành muộn, không giữ permit hay
+  thread async hostage cho store; từ lab.25 cleanup phiên,
+  audit session_open cũng chạy dưới cổng đó sau khi thả
+  permit, auth reload-on-miss và quota metrics/doctor dùng
+  bounded-wait (try-lock/cache stale + đếm deferred/stale +
+  làm mới nền dưới cổng) thay vì xếp hàng sau store treo),
   `max_tunnels` (1..=16, trần cứng `MAX_TUNNELS`; broker thực thi giá
   trị hẹp hơn giữa trần operator `serve --max-tunnels-per-session`
   mặc định 2 và cap của token),

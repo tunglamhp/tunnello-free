@@ -18,22 +18,31 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.24`, chưa phát hành chính
-> thức.** Kiểm chứng nội bộ: 624 test workspace (integrator
-> lab.24 trên máy thật lamqt-ev: 624/624, gồm socket
-> UDP thật round-trip + echo client↔đích local; deterministic
-> self-test 306/306; lab.23 tích hợp là 620 test, self-test
-> 306/306), pool handshake WebSocket
+> **Trạng thái: lab/preview `v0.1.0-lab.25`, chưa phát hành chính
+> thức, chưa merge/chưa có prerelease.** Kiểm chứng nội bộ:
+> 631 test workspace (VM vòng lab.25: 618 pass, 13 fail môi
+> trường UDP/DNS của VM — 6 udp_datagram + 3 doctor UDP + 2
+> resolver fake-DNS + 2 CLI fake-DNS, đúng phân loại lab.24;
+> lab.24 tích hợp là 624 test, máy thật lamqt-ev 624/624),
+> pool handshake WebSocket
 > `serve --ws-max-handshakes` 1..=4.096 (mặc định 256, 0
 > không bao giờ là không giới hạn; vượt pool nhận 503 ngay
 > khi accept, deadline tổng 10 giây bao TLS + upgrade +
-> Hello + hàng đợi cổng admission 32 (`spawn_blocking`) +
-> admission sau Hello (quota/claim slug/lease/persist) +
-> bind + HelloAck chống slowloris/store treo — quá hạn
-> fail-closed `internal`, thả permit ngay, rollback claim
-> hoàn thành muộn; metric pool capacity/in_use/rejected/
-> admission-timeouts + doctor `handshake_pool` Fail khi
-> bão hoà, Warn khi ≥80% hoặc đã có rejection/timeout),
+> Hello + hàng đợi cổng store (`spawn_blocking`,
+> `serve --ws-max-admissions` mặc định 32, trần cứng 128,
+> 0 không bao giờ là không giới hạn) + admission sau Hello
+> (quota/claim slug/lease/persist) + bind + HelloAck chống
+> slowloris/store treo — quá hạn fail-closed `internal`, thả
+> permit ngay, rollback claim hoàn thành muộn; từ lab.25
+> cleanup phiên + audit session_open cũng chạy dưới cổng đó
+> sau khi thả handshake/session permit, auth reload-on-miss
+> và quota metrics/doctor dùng bounded-wait (try-lock/cache
+> stale + counter deferred/stale + làm mới nền dưới cổng)
+> thay vì xếp hàng sau store treo; metric pool + cổng store
+> capacity/in_use/rejected/admission-timeouts/deferred/
+> stale/store-task-failures (trần series 373) + doctor
+> `handshake_pool` Fail khi bão hoà, Warn khi ≥80% hoặc đã
+> có rejection/timeout/deferred/stale, quota stale nêu tên),
 > sửa flake reload chứng chỉ
 > (candidate phải đứng yên ≥2 giây qua các poll mới được
 > xét, cặp cert/key trung gian giữa hai rename không còn
@@ -172,7 +181,7 @@ router, không cần IP tĩnh phía client.
   `scripts/ci-arm64.sh` + workflow CI (local 344/344 test qemu một
   lượt sạch; workflow chạy thật trên GitHub xanh, 348/348 test qemu)
   — [docs/arm64.md](docs/arm64.md).
-- **Kiểm tra xác định + SBOM validator (lab.8–lab.24)**:
+- **Kiểm tra xác định + SBOM validator (lab.8–lab.25)**:
   số package trong README tính lại từ `Cargo.lock`, claim cấm
   (lab.11: phủ định phải quản trị claim trong cùng mệnh đề,
   cách claim ≤100 ký tự — phủ định không liên quan nghĩa không
@@ -198,7 +207,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.24 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.25 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -219,13 +228,13 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.24 (đóng gói bằng `scripts/package.sh`
-trên lamqt-ev, checker `--bin-dir` khớp từng byte với số này):
-broker 5.475.024 B (trần 6 MiB; lab.23 tích hợp 5.436.112 B,
-+38.912 B — admission sau Hello dưới deadline tổng +
-metric/doctor/alert pool handshake),
-client 2.281.512 B (trần 3 MiB; bằng lab.23 tích hợp),
-acme 2.857.736 B (bằng lab.23 tích hợp). Build cần Rust ≥ 1.89.
+stripped lab.25 (đóng gói bằng `scripts/package.sh` trên VM
+vòng lab.25, checker `--bin-dir` khớp từng byte với số này):
+broker 5.548.776 B (trần 6 MiB; lab.24 tích hợp trên
+lamqt-ev 5.475.024 B, +73.752 B — cleanup/auth/quota
+bounded-wait + cổng store cấu hình được + series/doctor mới),
+client 2.283.184 B (trần 3 MiB; lab.24 2.281.512 B),
+acme 2.855.488 B (lab.24 2.857.736 B). Build cần Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
 trung vị 8,71 ms. Lab.4: cổng Argon2 tối đa 2 verify/hash đồng

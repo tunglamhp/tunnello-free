@@ -3591,6 +3591,9 @@ fn doctor_detail_vn(check: &tunnello_obs::DoctorCheck) -> String {
             _ => "Chứng chỉ hết hạn, chưa hiệu lực hoặc thiếu khi cần TLS.".into(),
         },
         ("quota", Pass) => "Mọi tài khoản còn dưới ngưỡng cảnh báo hạn mức.".into(),
+        ("quota", Warn) if check.detail.contains("stale") => {
+            "Số hạn mức đang là bản cache cũ vì kho token đang bận/treo lúc đo; broker sẽ tự làm mới nền, kiểm tra store nếu kéo dài.".into()
+        }
         ("quota", Warn) => "Có tài khoản gần hoặc đã cạn hạn mức tháng.".into(),
         ("quota", Fail) => "Có hạn mức lưu không hợp lệ; hãy sửa cấu hình.".into(),
         ("store", Pass) => "Kho token đọc/ghi được.".into(),
@@ -3601,7 +3604,7 @@ fn doctor_detail_vn(check: &tunnello_obs::DoctorCheck) -> String {
                 .into()
         }
         ("handshake_pool", Warn) => {
-            "Pool bắt tay từng đầy hoặc admission từng quá hạn (store chậm/treo); xem số đếm chi tiết và cân nhắc nâng --ws-max-handshakes."
+            "Pool bắt tay/cổng store từng đầy, admission từng quá hạn, hoặc auth reload/quota từng phải chờ store (store chậm/treo); xem số đếm chi tiết, cân nhắc nâng --ws-max-handshakes/--ws-max-admissions."
                 .into()
         }
         ("handshake_pool", Fail) => {
@@ -3625,7 +3628,7 @@ fn doctor_next_step(name: &str, status: DoctorStatus) -> &'static str {
         ("quota", _) => "Xem trang Quota để nâng hạn mức cho khách sắp cạn.",
         ("store", _) => "Kiểm tra tệp cơ sở dữ liệu và quyền truy cập của broker.",
         ("handshake_pool", _) => {
-            "Xem metric tunnello_handshake_pool_*; nâng --ws-max-handshakes (trần 4096) nếu bão reconnect hợp lệ, hoặc xử lý store chậm nếu admission timeout tăng."
+            "Xem metric tunnello_handshake_pool_* và tunnello_admission_gate_*; nâng --ws-max-handshakes (trần 4096) nếu bão reconnect hợp lệ, --ws-max-admissions (trần 128) nếu cổng store đầy mà store khoẻ, hoặc xử lý store chậm nếu admission timeout/deferred/stale tăng."
         }
         ("clock", _) => "Bật đồng bộ giờ trên máy chủ rồi kiểm tra lại.",
         ("disk", _) => "Giải phóng dung lượng hoặc mở rộng đĩa.",
