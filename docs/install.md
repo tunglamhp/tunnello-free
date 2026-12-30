@@ -2,8 +2,8 @@
 
 > **Trạng thái: lab/preview `v0.1.0-lab.25`, chưa phát hành chính thức.**
 > Tài liệu này mô tả cơ chế đóng gói/cài đặt đã test staging trong sandbox
-> (xem mục "Bằng chứng"). Lab.25 chưa merge/chưa có prerelease
-> (lab.24 đã có prerelease PR #33, main `eecef46`; gói chưa ký số
+> (xem mục "Bằng chứng"). Đã có GitHub prerelease lab.25
+> (PR #35, main `1bd1239`, CI 4/4 gồm ARM64 qemu; gói chưa ký số
 > `signed=0 signed2=0`), chưa ký số production, chưa cài systemd thật trên máy sạch. Những phần chưa chứng minh ghi rõ ở cuối — không suy diễn
 > thành "đã production".
 
@@ -105,7 +105,7 @@ bash scripts/package.sh --include-echo  # gói test/playbook (có tunnello-echo)
 
 ## Cài đặt
 
-### Từ GitHub release (bản lab `v0.1.0-lab.25` khi phát hành; bản chính thức chưa)
+### Từ GitHub release (bản lab `v0.1.0-lab.25`; bản chính thức chưa)
 
 ```bash
 # Tải installer + checksum, verify installer trước khi chạy:
@@ -482,7 +482,7 @@ Chưa chứng minh / BLOCK:
    `StateDirectory` trên hệ thống đích.
 3. **Gói lab `v0.1.0-lab.25`** (`signed=0 signed2=0`,
    tarball/hash ở trang release
-   prerelease lab.25 khi phát hành): chưa có bản phát hành chính thức/ký
+   prerelease lab.25): chưa có bản phát hành chính thức/ký
    số; cài từ release lab trên VPS/Internet thật chưa được kiểm chứng
    đầu-cuối.
 4. **WSS qua Internet chưa đo**: tunnel test là WSS loopback cùng máy
