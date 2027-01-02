@@ -421,7 +421,9 @@ UDP_MAX_DISTANCE = 80
 # fabricated "self-test 1/1" no longer launders the claim
 # (QC lab.29 residual). self_test() fails if the real case
 # count drifts from this constant; update both together.
-SELF_TEST_CASES = 491
+# Lab.31: +2 digit-boundary cases (493/4930, 4930/493 planted
+# by independent QC lab.30 as 491/4910 passing) -> 491 + 2.
+SELF_TEST_CASES = 493
 RESIDUAL_CLAIMS = [
     (r"không bao giờ (?:nhận|bị|gặp|trả về) (?:một )?"
      r"(?:HTTP )?401|khong bao gio (?:nhan|bi|gap) (?:mot )?401|"
@@ -814,6 +816,14 @@ RESIDUAL_CLAIMS = [
     # Lab.30: the denominator must be the true one
     # (SELF_TEST_CASES), not any N/N -- "self-test 1/1"
     # planted by QC lab.29 passed before this.
+    # Lab.31: digit boundaries on both numbers -- QC lab.30
+    # planted "self-test 491/4910" and it passed (no trailing
+    # boundary); the numerator form "4910/491" and the prefix
+    # form "1491/491" were already blocked by the "/" and the
+    # "self-test" anchor, measured before the fix. The
+    # trailing guard is (?!\w|\.\d), a superset of (?!\d):
+    # "493/493a" and "493/493.5" planted the same way also
+    # passed, while "493/493." / "493/493," still pass.
     (r"(?:checker chống trượt|checker chong truot|"
      r"guard chống trượt|guard chong truot|"
      r"checkpoint[- ]slip (?:guard|checker)|"
@@ -823,7 +833,8 @@ RESIDUAL_CLAIMS = [
      r"đã landing|da landing)",
      "checkpoint-slip checker exists claim without "
      "self-test denominator (lab.29)",
-     rf"self-test\s*{SELF_TEST_CASES}\s*/\s*{SELF_TEST_CASES}"),
+     rf"self-test\s*{SELF_TEST_CASES}(?!\d)\s*/\s*"
+     rf"{SELF_TEST_CASES}(?!\w|\.\d)"),
 ]
 NEGATION = re.compile(
     # BLOCK needs a word boundary (lab.11): "Unblocked: ..." and
@@ -3973,6 +3984,12 @@ def self_test():
          'Checker chống trượt checkpoint đã có, self-test 1/1 xanh.'),
         ("checker exists wrong denominator caught (lab.30)",
          'Checker chống trượt checkpoint đã có, self-test 999/999 xanh.'),
+        ("checker exists denominator suffix digit caught (lab.31)",
+         'Checker chống trượt checkpoint đã có, '
+         f'self-test {SELF_TEST_CASES}/{SELF_TEST_CASES}0 xanh.'),
+        ("checker exists numerator suffix digit caught (lab.31)",
+         'Checker chống trượt checkpoint đã có, '
+         f'self-test {SELF_TEST_CASES}0/{SELF_TEST_CASES} xanh.'),
         ("checkpoint qc qualifier residual closed all caught (lab.29)",
          'Checkpoint đóng đúng hạn, dữ liệu tới 12:02, residual đã đóng hết.'),
         ("checkpoint qualifier residual da dong het caught (lab.29)",
@@ -4060,7 +4077,8 @@ def self_test():
         ("checkpoint bounded diacritic-less passes (lab.29)",
          'Checkpoint dong dung han, du lieu toi 12:02, residual E con mo.'),
         ("checker exists with self-test passes (lab.29)",
-         'Checker chống trượt checkpoint đã có, self-test 491/491 xanh.'),
+         'Checker chống trượt checkpoint đã có, '
+         f'self-test {SELF_TEST_CASES}/{SELF_TEST_CASES} xanh.'),
         ("lane packet residual english passes (lab.29)",
          'Lane F packet closed 11:43, data as of 11:43, residual F-R7 still open.'),
         ("checkpoint bounded exception con mo passes (lab.29)",

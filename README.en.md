@@ -38,8 +38,9 @@ is configured). No inbound router ports, no static IP client-side.
 > flush/session_close audit of a cut cleanup can still be
 > lost, and at most 1 audit entry already mid-write can
 > land after being counted dropped), the checker existence
-> claim must cite the true self-test denominator 491/491
-> (a fabricated 1/1 is blocked), since lab.29 domain
+> claim must cite the true self-test denominator 493/493
+> (a fabricated 1/1 and the digit-boundary form 493/4930
+> are blocked), since lab.29 domain
 > verify/ACME-complete runs behind a gate of 4
 > concurrent tasks with a 10-second await deadline (excess or
 > timeout gets 503, distinct from the 20/hour/customer guard
@@ -300,8 +301,9 @@ is configured). No inbound router ports, no static IP client-side.
   idle/per-IP residual layers (the integrator narrowed the
   cap/deadline existence patterns when the mechanisms landed;
   absolute never/always shapes stay forbidden), (lab.29)
-  checkpoint-slip guard + (lab.30) fabricated self-test
-  denominators blocked, self-test 491/491, and
+  checkpoint-slip guard + (lab.30/31) fabricated self-test
+  denominators and their digit-boundary forms blocked,
+  self-test 493/493, and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the

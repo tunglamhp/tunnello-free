@@ -36,9 +36,9 @@ router, không cần IP tĩnh phía client.
 > phục giữa drain xanh; quota flush/session_close audit của
 > cleanup bị cắt vẫn có thể mất, tối đa 1 entry audit đang
 > ghi dở có thể landing sau khi đếm drop), checker claim
-> tồn tại đòi đúng mẫu số self-test thật 491/491 (mẫu số giả
-> 1/1 bị chặn), từ lab.29 domain verify/ACME-complete
-> qua cổng 4 tác vụ đồng thời + deadline await 10 giây (vượt
+> tồn tại đòi đúng mẫu số self-test thật 493/493 (mẫu số giả
+> 1/1 và dạng biên số 493/4930 bị chặn), từ lab.29
+> domain verify/ACME-complete qua cổng 4 tác vụ đồng thời + deadline await 10 giây (vượt
 > cổng/quá hạn nhận 503 phân biệt guard 20/giờ/khách 429),
 > guard map portal/dashboard trần cứng 10.000 mục không evict
 > mục đang khoá/đang từ chối (evict + fail-closed đều đếm;
@@ -263,8 +263,8 @@ router, không cần IP tĩnh phía client.
   dashboard/portal + relay idle/per-IP (integrator thu hẹp
   pattern tồn tại trần/deadline khi cơ chế landing, dạng tuyệt
   đối không bao giờ/luôn giữ cấm), (lab.29) guard chống trượt
-  checkpoint + (lab.30) mẫu số self-test giả bị chặn,
-  self-test 491/491, và
+  checkpoint + (lab.30/31) mẫu số self-test giả và dạng biên
+  số của nó bị chặn, self-test 493/493, và
   (lab.14, khi có
   `--bin-dir`) size README khớp từng byte binary đóng gói bị máy
   chặn;
