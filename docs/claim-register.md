@@ -488,6 +488,15 @@ sau sweep chưa đo riêng, đo đỏ động tiền-F `e6a3566` chưa chạy
 lại; checker vẫn danh sách đóng cú pháp, synonym ngoài danh
 sách vẫn có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME thật/
 CMS giữ nguyên — dòng lab.30 ở cuối bảng.
+Cập nhật lab.31 lane C (2027-01-02, branch `lab31-c` từ main
+`1dac8dc`, chưa hợp nhất/phát hành): vá BLOCK QC độc lập lab.30
+ở qualifier mẫu số của checker chống trượt — thêm biên số hai
+phía nên dạng biên 493/4930 và 4930/493 trồng bị chặn (QC trồng
+491/4910 lọt ở bản 491), hằng số SELF_TEST_CASES tự đối chiếu
+số ca thật, self-test 493/493 (491 + 2 ca biên). Residual:
+checker vẫn danh sách đóng cú pháp, synonym ngoài danh sách vẫn
+có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME thật/CMS giữ
+nguyên.
 Tài liệu này là nơi đối
 chiếu cho README + docs người thường tiếng Việt/tiếng Anh; tuyên bố nào không có dòng ở đây thì không được đưa
 vào nội dung công khai.

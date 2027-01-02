@@ -47,7 +47,9 @@ self-test 489/489; lab.30 siết claim tồn tại checker chống
 trượt phải nêu đúng mẫu số self-test thật (hằng số
 `SELF_TEST_CASES`, self-test tự đối chiếu số ca thật, mẫu số
 giả 1/1 và 999/999 trồng bị chặn — residual QC độc lập
-lab.29), self-test 491/491. Mục đích:
+lab.29), self-test 491/491; lab.31 vá biên số của qualifier
+(dạng 493/4930 và 4930/493 trồng bị chặn — BLOCK QC độc lập
+lab.30 trồng 491/4910 lọt), self-test 493/493. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
