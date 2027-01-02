@@ -1399,12 +1399,7 @@ fn issue_and_mail(
     };
     let mailer = dash.portal.mailer.clone();
     let state = state.clone();
-    let permit = match dash
-        .portal
-        .mail_send_semaphore
-        .clone()
-        .try_acquire_owned()
-    {
+    let permit = match dash.portal.mail_send_semaphore.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
             state.audit("portal_mail_mock_failed", None, "via=portal gate_full");

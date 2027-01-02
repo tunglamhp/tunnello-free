@@ -709,6 +709,8 @@ impl Metrics {
 
     pub fn domain_task_timeout_total(&self) -> u64 {
         self.domain_task_timeout_total.load(Ordering::Relaxed)
+    }
+
     /// One public refusal error-write dropped without writing
     /// because the lab.29 lane E error-write gate was full
     /// (connection closed at once instead). Aggregate only.
@@ -719,6 +721,8 @@ impl Metrics {
 
     pub fn http_error_write_rejected_total(&self) -> u64 {
         self.http_error_write_rejected_total.load(Ordering::Relaxed)
+    }
+
     /// Refusal-audit events coalesced into an existing queued
     /// row (lab.29 lane F). Accounting: emitted = written +
     /// coalesced + dropped. Aggregate only.
@@ -998,11 +1002,13 @@ impl Metrics {
         out.push_str(&format!(
             "tunnello_domain_task_timeout_total {}\n",
             self.domain_task_timeout_total.load(Ordering::Relaxed)
+        ));
         out.push_str("# HELP tunnello_http_error_write_rejected_total Public refusal error-writes dropped because the bounded error-write gate was full.\n");
         out.push_str("# TYPE tunnello_http_error_write_rejected_total counter\n");
         out.push_str(&format!(
             "tunnello_http_error_write_rejected_total {}\n",
             self.http_error_write_rejected_total.load(Ordering::Relaxed)
+        ));
         out.push_str("# HELP tunnello_refusal_audit_coalesced_total Refusal audit events coalesced into a queued row.\n");
         out.push_str("# TYPE tunnello_refusal_audit_coalesced_total counter\n");
         out.push_str(&format!(

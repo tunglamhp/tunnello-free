@@ -1492,7 +1492,6 @@ pub(crate) struct BrokerState {
     pub(crate) anomaly: AnomalyCounters,
 }
 
-
 /// Concurrent domain-verify/ACME-complete blocking tasks cap
 /// (lab.29 lane D). No queue: excess is refused fast with 503,
 /// distinct from the portal verify guard 20/hour/customer (429).
@@ -1544,6 +1543,9 @@ where
         Ok(Ok(value)) => DomainTaskOutcome::Completed(value),
         Ok(Err(_)) => DomainTaskOutcome::Failed,
         Err(_) => DomainTaskOutcome::TimedOut,
+    }
+}
+
 /// Distinct refusal-audit keys held in the coalesce queue
 /// (lab.29 lane F). Beyond this, new distinct keys are
 /// dropped and counted; repeats of a queued key always
@@ -1576,8 +1578,10 @@ pub(crate) struct CoalescedAudit {
 /// (lab.29 lane F). Accounting invariant, exact per unit:
 /// emitted = written + coalesced + dropped, where written
 /// counts events carried by rows the worker persisted.
+type RefusalAuditKey = (String, Option<String>, String);
+
 pub(crate) struct RefusalAuditCoalescer {
-    queue: Mutex<HashMap<(String, Option<String>, String), CoalescedAudit>>,
+    queue: Mutex<HashMap<RefusalAuditKey, CoalescedAudit>>,
     worker_running: AtomicBool,
     pub emitted: AtomicU64,
     pub coalesced: AtomicU64,
@@ -1686,8 +1690,7 @@ impl BrokerState {
         F: FnOnce() -> T + Send + 'static,
     {
         let outcome =
-            run_domain_task_bounded(&self.domain_task_semaphore, DOMAIN_TASK_DEADLINE, work)
-                .await;
+            run_domain_task_bounded(&self.domain_task_semaphore, DOMAIN_TASK_DEADLINE, work).await;
         match &outcome {
             DomainTaskOutcome::Busy => self.metrics.inc_domain_task_gate_rejected(),
             DomainTaskOutcome::TimedOut => self.metrics.inc_domain_task_timeout(),
@@ -1770,11 +1773,7 @@ impl BrokerState {
                         let joined = async {
                             let _permit = gate.acquire_owned().await.ok()?;
                             tokio::task::spawn_blocking(move || {
-                                blocking.audit(
-                                    &entry.event,
-                                    entry.token_id.as_deref(),
-                                    &detail,
-                                );
+                                blocking.audit(&entry.event, entry.token_id.as_deref(), &detail);
                             })
                             .await
                             .ok()
@@ -5376,7 +5375,13 @@ async fn http_accept_loop(
             .is_allowed()
         {
             state.note_anomaly(AK::PublicRateLimited);
-            spawn_http_error(&state, stream, 429, "Too Many Requests", "too many requests");
+            spawn_http_error(
+                &state,
+                stream,
+                429,
+                "Too Many Requests",
+                "too many requests",
+            );
             continue;
         }
         let permit = match state.try_acquire_public(peer.ip()) {
@@ -6533,14 +6538,19 @@ mod domain_task_bounded_tests {
                 }));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
-            assert_eq!(started.load(AtomicOrdering::SeqCst), MAX_DOMAIN_TASKS as u64);
+            assert_eq!(
+                started.load(AtomicOrdering::SeqCst),
+                MAX_DOMAIN_TASKS as u64
+            );
             let t0 = std::time::Instant::now();
             for _ in 0..8 {
-                let outcome =
-                    run_domain_task_bounded(&gate, Duration::from_secs(10), || 2).await;
+                let outcome = run_domain_task_bounded(&gate, Duration::from_secs(10), || 2).await;
                 assert_eq!(outcome, DomainTaskOutcome::Busy);
             }
-            assert!(t0.elapsed() < Duration::from_secs(2), "refusal must be fast");
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "refusal must be fast"
+            );
             for join in joins {
                 assert_eq!(join.await.unwrap(), DomainTaskOutcome::Completed(1));
             }
@@ -6586,6 +6596,11 @@ mod domain_task_bounded_tests {
             assert_eq!(outcome, DomainTaskOutcome::Failed);
             let after = run_domain_task_bounded(&gate, Duration::from_secs(5), || 3).await;
             assert_eq!(after, DomainTaskOutcome::Completed(3));
+        });
+    }
+}
+
+#[cfg(test)]
 mod refusal_audit_shutdown_tests {
     use super::*;
 
