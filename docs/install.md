@@ -1,6 +1,6 @@
 # Cài đặt Tunnello (một lệnh, verify checksum trước)
 
-> **Trạng thái: lab/preview `v0.1.0-lab.28`, chưa phát hành chính thức.**
+> **Trạng thái: lab/preview `v0.1.0-lab.29`, chưa phát hành chính thức.**
 > Tài liệu này mô tả cơ chế đóng gói/cài đặt đã test staging trong sandbox
 > (xem mục "Bằng chứng"). Đã có GitHub prerelease lab.28
 > (PR #41, main `b60c1cd`, CI 4/4 gồm ARM64 qemu; gói chưa ký số
@@ -105,14 +105,14 @@ bash scripts/package.sh --include-echo  # gói test/playbook (có tunnello-echo)
 
 ## Cài đặt
 
-### Từ GitHub release (bản lab `v0.1.0-lab.28`; bản chính thức chưa)
+### Từ GitHub release (bản lab `v0.1.0-lab.29` khi phát hành; bản chính thức chưa)
 
 ```bash
 # Tải installer + checksum, verify installer trước khi chạy:
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.28/install.sh
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.28/SHA256SUMS
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.29/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.29/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh phải OK
-bash install.sh --version 0.1.0-lab.28 --repo tunglamhp/tunnello-free
+bash install.sh --version 0.1.0-lab.29 --repo tunglamhp/tunnello-free
 ```
 
 Repo không hard-code trong script: `--repo` hoặc biến `TUNNELLO_REPO`
@@ -480,8 +480,8 @@ Chưa chứng minh / BLOCK:
    sandbox trong test + `systemd-analyze verify` tư vấn. Chưa chứng minh
    enable/start/restart, `LoadCredential`, capability bind 443, hay
    `StateDirectory` trên hệ thống đích.
-3. **Gói lab `v0.1.0-lab.28`** (`signed=0 signed2=0`,
-   tarball/hash ở trang release prerelease lab.28):
+3. **Gói lab `v0.1.0-lab.29`** (`signed=0 signed2=0`,
+   chưa merge/chưa có prerelease; lab.28 đã có prerelease):
    chưa có bản phát hành chính thức/ký
    số; cài từ release lab trên VPS/Internet thật chưa được kiểm chứng
    đầu-cuối.

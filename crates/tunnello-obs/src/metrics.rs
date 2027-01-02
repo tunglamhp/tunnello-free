@@ -50,10 +50,16 @@ pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
 /// lab.25) + admin handler gate 1 (rejected counter; lab.27
 /// lane A) + public relay pool 5 (capacity/in-use gauges,
 /// pool/per-IP refusal and idle-timeout counters; lab.27
-/// lane B) = 379. Only slots the broker actually
-/// configured ever render; the bound is the worst case at the
+/// lane B) + domain task gate 2 (gate-rejected/timeout
+/// counters; lab.29 lane D) + http error-write gate 2
+/// (refused/timeout counters; lab.29 lane E) + guard-map 2
+/// (evicted/fail-closed counters; lab.29 lane E) + mock-mail
+/// outbox 2 (rotation/dropped counters; lab.29 lane E) +
+/// refusal-audit/shutdown 3 (coalesced/dropped/drain-cut
+/// counters; lab.29 lane F) = 390. Only slots the broker actually configured ever
+/// render; the bound is the worst case at the
 /// custom-certificate configuration cap.
-pub const MAX_SERIES: usize = 120 + MAX_CERT_SLOT_SERIES;
+pub const MAX_SERIES: usize = 131 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -419,6 +425,17 @@ pub struct Metrics {
     /// exceeded its execution deadline, or it panicked.
     /// Aggregate only.
     admin_gate_rejected_total: AtomicU64,
+    domain_task_gate_rejected_total: AtomicU64,
+    domain_task_timeout_total: AtomicU64,
+    http_error_write_rejected_total: AtomicU64,
+    http_error_write_timeout_total: AtomicU64,
+    guard_map_evicted_total: AtomicU64,
+    guard_map_fail_closed_total: AtomicU64,
+    mail_outbox_rotation_total: AtomicU64,
+    mail_outbox_dropped_total: AtomicU64,
+    shutdown_drain_cut_total: AtomicU64,
+    refusal_audit_dropped_total: AtomicU64,
+    refusal_audit_coalesced_total: AtomicU64,
     /// Public relay pool (lab.27 lane B): capacity/in-use gauges
     /// for the shared HTTP/HTTPS/TCP visitor permit pool, plus
     /// since-start counters for visitors refused because the pool
@@ -467,6 +484,17 @@ impl Metrics {
             quota_stale_total: AtomicU64::new(0),
             store_task_failures_total: AtomicU64::new(0),
             admin_gate_rejected_total: AtomicU64::new(0),
+            domain_task_gate_rejected_total: AtomicU64::new(0),
+            domain_task_timeout_total: AtomicU64::new(0),
+            http_error_write_rejected_total: AtomicU64::new(0),
+            http_error_write_timeout_total: AtomicU64::new(0),
+            guard_map_evicted_total: AtomicU64::new(0),
+            guard_map_fail_closed_total: AtomicU64::new(0),
+            mail_outbox_rotation_total: AtomicU64::new(0),
+            mail_outbox_dropped_total: AtomicU64::new(0),
+            shutdown_drain_cut_total: AtomicU64::new(0),
+            refusal_audit_dropped_total: AtomicU64::new(0),
+            refusal_audit_coalesced_total: AtomicU64::new(0),
             public_pool_capacity: AtomicI64::new(0),
             public_pool_in_use: AtomicI64::new(0),
             public_pool_rejected_total: AtomicU64::new(0),
@@ -669,6 +697,129 @@ impl Metrics {
 
     pub fn admin_gate_rejected_total(&self) -> u64 {
         self.admin_gate_rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// One domain-verify/ACME-complete task refused fast (503)
+    /// because the lab.29 lane D gate (4 concurrent) was full.
+    /// Aggregate only, no tenant/domain identity.
+    pub fn inc_domain_task_gate_rejected(&self) {
+        self.domain_task_gate_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn domain_task_gate_rejected_total(&self) -> u64 {
+        self.domain_task_gate_rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// One domain-verify/ACME-complete task whose await hit the
+    /// lab.29 lane D 10 s deadline (the blocking work keeps its
+    /// gate permit until it truly finishes).
+    pub fn inc_domain_task_timeout(&self) {
+        self.domain_task_timeout_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn domain_task_timeout_total(&self) -> u64 {
+        self.domain_task_timeout_total.load(Ordering::Relaxed)
+    }
+
+    /// One public refusal error-write dropped without writing
+    /// because the lab.29 lane E error-write gate was full
+    /// (connection closed at once instead). Aggregate only.
+    pub fn inc_http_error_write_rejected(&self) {
+        self.http_error_write_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn http_error_write_rejected_total(&self) -> u64 {
+        self.http_error_write_rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// One refusal error-write whose write hit
+    /// `HTTP_ERROR_WRITE_TIMEOUT` (lab.29 lane E integrator):
+    /// the slow reader is cut, counted, never held. Aggregate
+    /// only.
+    pub fn inc_http_error_write_timeout(&self) {
+        self.http_error_write_timeout_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn http_error_write_timeout_total(&self) -> u64 {
+        self.http_error_write_timeout_total.load(Ordering::Relaxed)
+    }
+
+    /// Guard-map evictions / full-locked fail-closed refusals
+    /// (lab.29 lane E integrator). The counters live in the
+    /// broker guard modules (no metrics handle there); the
+    /// broker syncs the process totals in at scrape time via
+    /// these setters, so the series are monotonic counters.
+    /// Aggregate only: no key, IP or username ever labels them.
+    pub fn set_guard_map_counters(&self, evicted: u64, fail_closed: u64) {
+        self.guard_map_evicted_total
+            .store(evicted, Ordering::Relaxed);
+        self.guard_map_fail_closed_total
+            .store(fail_closed, Ordering::Relaxed);
+    }
+
+    pub fn guard_map_evicted_total(&self) -> u64 {
+        self.guard_map_evicted_total.load(Ordering::Relaxed)
+    }
+
+    pub fn guard_map_fail_closed_total(&self) -> u64 {
+        self.guard_map_fail_closed_total.load(Ordering::Relaxed)
+    }
+
+    /// Mock-mail outbox rotation deletions / refused writes
+    /// (lab.29 lane E integrator), synced at scrape time from
+    /// the transport counters like the guard-map pair above.
+    /// Aggregate only: no recipient or token ever labels them.
+    pub fn set_mail_outbox_counters(&self, rotation: u64, dropped: u64) {
+        self.mail_outbox_rotation_total
+            .store(rotation, Ordering::Relaxed);
+        self.mail_outbox_dropped_total
+            .store(dropped, Ordering::Relaxed);
+    }
+
+    pub fn mail_outbox_rotation_total(&self) -> u64 {
+        self.mail_outbox_rotation_total.load(Ordering::Relaxed)
+    }
+
+    pub fn mail_outbox_dropped_total(&self) -> u64 {
+        self.mail_outbox_dropped_total.load(Ordering::Relaxed)
+    }
+
+    /// Refusal-audit events coalesced into an existing queued
+    /// row (lab.29 lane F). Accounting: emitted = written +
+    /// coalesced + dropped. Aggregate only.
+    pub fn inc_refusal_audit_coalesced_by(&self, n: u64) {
+        self.refusal_audit_coalesced_total
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn refusal_audit_coalesced_total(&self) -> u64 {
+        self.refusal_audit_coalesced_total.load(Ordering::Relaxed)
+    }
+
+    /// Refusal-audit events dropped because the bounded
+    /// coalesce queue was full of distinct keys (lab.29 lane F).
+    pub fn inc_refusal_audit_dropped_by(&self, n: u64) {
+        self.refusal_audit_dropped_total
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn refusal_audit_dropped_total(&self) -> u64 {
+        self.refusal_audit_dropped_total.load(Ordering::Relaxed)
+    }
+
+    /// Connection/relay tasks cut by the shutdown drain
+    /// deadline instead of finishing (lab.29 lane F).
+    pub fn inc_shutdown_drain_cut(&self, n: u64) {
+        self.shutdown_drain_cut_total
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn shutdown_drain_cut_total(&self) -> u64 {
+        self.shutdown_drain_cut_total.load(Ordering::Relaxed)
     }
 
     /// Public relay pool occupancy at scrape time (lab.27).
@@ -905,6 +1056,72 @@ impl Metrics {
             "tunnello_admin_gate_rejected_total {}\n",
             self.admin_gate_rejected_total.load(Ordering::Relaxed)
         ));
+        out.push_str("# HELP tunnello_domain_task_gate_rejected_total Domain verify/ACME-complete tasks refused 503 by the bounded domain task gate.\n");
+        out.push_str("# TYPE tunnello_domain_task_gate_rejected_total counter\n");
+        out.push_str(&format!(
+            "tunnello_domain_task_gate_rejected_total {}\n",
+            self.domain_task_gate_rejected_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_domain_task_timeout_total Domain verify/ACME-complete tasks whose await hit the domain task deadline.\n");
+        out.push_str("# TYPE tunnello_domain_task_timeout_total counter\n");
+        out.push_str(&format!(
+            "tunnello_domain_task_timeout_total {}\n",
+            self.domain_task_timeout_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_http_error_write_rejected_total Public refusal error-writes dropped because the bounded error-write gate was full.\n");
+        out.push_str("# TYPE tunnello_http_error_write_rejected_total counter\n");
+        out.push_str(&format!(
+            "tunnello_http_error_write_rejected_total {}\n",
+            self.http_error_write_rejected_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_http_error_write_timeout_total Public refusal error-writes cut by the error-write timeout.\n");
+        out.push_str("# TYPE tunnello_http_error_write_timeout_total counter\n");
+        out.push_str(&format!(
+            "tunnello_http_error_write_timeout_total {}\n",
+            self.http_error_write_timeout_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_guard_map_evicted_total Guard-map entries evicted under the hard cap (expired first, then oldest non-locked/non-refusing).\n");
+        out.push_str("# TYPE tunnello_guard_map_evicted_total counter\n");
+        out.push_str(&format!(
+            "tunnello_guard_map_evicted_total {}\n",
+            self.guard_map_evicted_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_guard_map_fail_closed_total Guard-map admissions/failure-records refused fail-closed because every slot was locked/refusing.\n");
+        out.push_str("# TYPE tunnello_guard_map_fail_closed_total counter\n");
+        out.push_str(&format!(
+            "tunnello_guard_map_fail_closed_total {}\n",
+            self.guard_map_fail_closed_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_mail_outbox_rotation_total Mock-mail outbox files deleted by rotation under the file/byte caps.\n");
+        out.push_str("# TYPE tunnello_mail_outbox_rotation_total counter\n");
+        out.push_str(&format!(
+            "tunnello_mail_outbox_rotation_total {}\n",
+            self.mail_outbox_rotation_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_mail_outbox_dropped_total Mock-mail outbox writes refused (oversize, caps, scan or write failure).\n");
+        out.push_str("# TYPE tunnello_mail_outbox_dropped_total counter\n");
+        out.push_str(&format!(
+            "tunnello_mail_outbox_dropped_total {}\n",
+            self.mail_outbox_dropped_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_refusal_audit_coalesced_total Refusal audit events coalesced into a queued row.\n");
+        out.push_str("# TYPE tunnello_refusal_audit_coalesced_total counter\n");
+        out.push_str(&format!(
+            "tunnello_refusal_audit_coalesced_total {}\n",
+            self.refusal_audit_coalesced_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_refusal_audit_dropped_total Refusal audit events dropped because the bounded coalesce queue was full.\n");
+        out.push_str("# TYPE tunnello_refusal_audit_dropped_total counter\n");
+        out.push_str(&format!(
+            "tunnello_refusal_audit_dropped_total {}\n",
+            self.refusal_audit_dropped_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_shutdown_drain_cut_total Connection/relay tasks cut by the shutdown drain deadline.\n");
+        out.push_str("# TYPE tunnello_shutdown_drain_cut_total counter\n");
+        out.push_str(&format!(
+            "tunnello_shutdown_drain_cut_total {}\n",
+            self.shutdown_drain_cut_total.load(Ordering::Relaxed)
+        ));
         out.push_str("# HELP tunnello_public_pool_capacity Concurrent public visitor connections admitted by the relay pool.\n");
         out.push_str("# TYPE tunnello_public_pool_capacity gauge\n");
         out.push_str(&format!(
@@ -1113,6 +1330,25 @@ impl Metrics {
             quota_stale_total: self.quota_stale_total.load(Ordering::Relaxed),
             store_task_failures_total: self.store_task_failures_total.load(Ordering::Relaxed),
             admin_gate_rejected_total: self.admin_gate_rejected_total.load(Ordering::Relaxed),
+            domain_task_gate_rejected_total: self
+                .domain_task_gate_rejected_total
+                .load(Ordering::Relaxed),
+            domain_task_timeout_total: self.domain_task_timeout_total.load(Ordering::Relaxed),
+            http_error_write_rejected_total: self
+                .http_error_write_rejected_total
+                .load(Ordering::Relaxed),
+            http_error_write_timeout_total: self
+                .http_error_write_timeout_total
+                .load(Ordering::Relaxed),
+            guard_map_evicted_total: self.guard_map_evicted_total.load(Ordering::Relaxed),
+            guard_map_fail_closed_total: self.guard_map_fail_closed_total.load(Ordering::Relaxed),
+            mail_outbox_rotation_total: self.mail_outbox_rotation_total.load(Ordering::Relaxed),
+            mail_outbox_dropped_total: self.mail_outbox_dropped_total.load(Ordering::Relaxed),
+            refusal_audit_coalesced_total: self
+                .refusal_audit_coalesced_total
+                .load(Ordering::Relaxed),
+            refusal_audit_dropped_total: self.refusal_audit_dropped_total.load(Ordering::Relaxed),
+            shutdown_drain_cut_total: self.shutdown_drain_cut_total.load(Ordering::Relaxed),
             public_pool_capacity: self.public_pool_capacity.load(Ordering::Relaxed),
             public_pool_in_use: self.public_pool_in_use.load(Ordering::Relaxed),
             public_pool_rejected_total: self.public_pool_rejected_total.load(Ordering::Relaxed),
@@ -1188,6 +1424,25 @@ pub struct MetricsSnapshot {
     /// Dashboard/portal handler-gate refusals (lab.27).
     /// Aggregate only, no tenant identity.
     pub admin_gate_rejected_total: u64,
+    /// Domain task gate refusals/timeouts (lab.29 lane D).
+    /// Aggregate only, no tenant/domain identity.
+    pub domain_task_gate_rejected_total: u64,
+    pub domain_task_timeout_total: u64,
+    /// Error-write gate refusals (lab.29 lane E). Aggregate only.
+    pub http_error_write_rejected_total: u64,
+    pub http_error_write_timeout_total: u64,
+    /// Guard-map evicted/fail-closed + mock-mail outbox
+    /// rotation/dropped counters (lab.29 lane E integrator).
+    /// Aggregate only.
+    pub guard_map_evicted_total: u64,
+    pub guard_map_fail_closed_total: u64,
+    pub mail_outbox_rotation_total: u64,
+    pub mail_outbox_dropped_total: u64,
+    /// Refusal-audit coalesce/drop + shutdown drain-cut
+    /// counters (lab.29 lane F). Aggregate only.
+    pub refusal_audit_coalesced_total: u64,
+    pub refusal_audit_dropped_total: u64,
+    pub shutdown_drain_cut_total: u64,
     /// Public relay pool occupancy + refusal/idle counters
     /// (lab.27). Aggregate only; no source IP is ever recorded.
     pub public_pool_capacity: i64,

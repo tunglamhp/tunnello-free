@@ -221,6 +221,51 @@ struct PortalSession {
     mfa_verified_at: i64,
 }
 
+/// Hard cap on entries in every portal guard map (lab.29
+/// lane E). `len() <= GUARD_MAP_CAP` after every operation,
+/// not only after the periodic retain: expired entries go
+/// first, then non-locked/non-refusing entries oldest-first;
+/// a locked entry is never evicted by churn, and a new key
+/// is refused (admit) or not recorded (login failure) when
+/// every slot is locked/refusing rather than evicting one.
+pub(crate) const GUARD_MAP_CAP: usize = 10_000;
+
+/// Concurrent detached mock-mail outbox writes cap (lab.29
+/// lane E): excess issuance is refused and audited instead of
+/// spawning unbounded blocking writes.
+pub(crate) const MAX_MAIL_SEND_TASKS: usize = 4;
+
+/// Guard-map eviction / fail-closed counters (lab.29 lane E
+/// integrator). Process totals, aggregate only (no key ever
+/// recorded); synced into `/metrics` at scrape time. Evicted
+/// counts every entry removed to stay under the cap (expired
+/// retain + oldest-first batch, portal and dashboard maps).
+/// Fail-closed counts admissions and failure-records refused
+/// because every slot was locked/refusing: the named
+/// behaviour is that a new key is then treated as locked
+/// (`guard_locked` / dashboard `login_locked`) until a slot
+/// frees, never silently unrecorded-and-allowed.
+static GUARD_MAP_EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GUARD_MAP_FAIL_CLOSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn guard_map_counters() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        GUARD_MAP_EVICTED.load(Ordering::Relaxed),
+        GUARD_MAP_FAIL_CLOSED.load(Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn note_guard_evicted(n: usize) {
+    if n > 0 {
+        GUARD_MAP_EVICTED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn note_guard_fail_closed() {
+    GUARD_MAP_FAIL_CLOSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[derive(Default)]
 struct GuardEntry {
     failures: Vec<Instant>,
@@ -262,6 +307,10 @@ pub(crate) struct PortalState {
     /// Serializes the active-token count + create so concurrent
     /// creates cannot race past `PORTAL_MAX_ACTIVE_TOKENS`.
     token_create_lock: Mutex<()>,
+    /// Bounds detached mock-mail outbox writes (lab.29 lane E):
+    /// at most 4 concurrent blocking writes, excess is refused
+    /// and audited instead of spawning unbounded.
+    mail_send_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     next_seq: std::sync::atomic::AtomicU64,
     /// Argon2 PHC of a random throwaway password: unknown/disabled
     /// logins verify against it so timing matches a real account.
@@ -292,6 +341,9 @@ impl PortalState {
             passkey_ceremonies: crate::portal_webauthn::CeremonyStore::default(),
             passkey_start_guard: Mutex::new(HashMap::new()),
             token_create_lock: Mutex::new(()),
+            mail_send_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_MAIL_SEND_TASKS,
+            )),
             next_seq: std::sync::atomic::AtomicU64::new(1),
             dummy_hash: dummy,
             login_policy,
@@ -376,13 +428,23 @@ impl PortalState {
         guard: &Mutex<HashMap<K, GuardEntry>>,
         key: &K,
     ) -> bool {
-        guard
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(|e| e.locked_until)
-            .map(|until| until > Instant::now())
-            .unwrap_or(false)
+        let guard = guard.lock().unwrap();
+        let now = Instant::now();
+        match guard.get(key) {
+            Some(entry) => entry.locked_until.map(|until| until > now).unwrap_or(false),
+            // Full-locked fail-closed (lab.29 lane E
+            // integrator): when every slot is locked, a new
+            // key is treated as locked until a slot frees,
+            // instead of being allowed with its failures
+            // silently unrecorded. The scan only runs when
+            // the map is at cap.
+            None => {
+                guard.len() >= GUARD_MAP_CAP
+                    && guard
+                        .values()
+                        .all(|e| e.locked_until.map(|u| u > now).unwrap_or(false))
+            }
+        }
     }
 
     fn login_locked(&self, ip: IpAddr, username: &str) -> bool {
@@ -390,24 +452,61 @@ impl PortalState {
             || Self::guard_locked(&self.login_guard_user, &username.to_string())
     }
 
-    fn record_login_failure(&self, ip: IpAddr, username: &str) {
-        Self::record_guard_failure(&self.login_guard, ip, self.login_policy);
-        Self::record_guard_failure(
+    /// Returns false when a failure could not be recorded
+    /// because its map was full-locked (counted fail-closed;
+    /// the key is treated as locked by `guard_locked`).
+    fn record_login_failure(&self, ip: IpAddr, username: &str) -> bool {
+        let ip_recorded = Self::record_guard_failure(&self.login_guard, ip, self.login_policy);
+        let user_recorded = Self::record_guard_failure(
             &self.login_guard_user,
             username.to_string(),
             self.login_policy,
         );
+        ip_recorded && user_recorded
     }
 
-    fn record_guard_failure<K: std::hash::Hash + Eq>(
+    fn record_guard_failure<K: std::hash::Hash + Eq + Clone>(
         guard: &Mutex<HashMap<K, GuardEntry>>,
         key: K,
         policy: LoginPolicy,
-    ) {
+    ) -> bool {
         let mut guard = guard.lock().unwrap();
-        if guard.len() > 10_000 {
+        if !guard.contains_key(&key) && guard.len() >= GUARD_MAP_CAP {
             let now = Instant::now();
-            guard.retain(|_, e| e.locked_until.map(|u| u > now).unwrap_or(false));
+            let before = guard.len();
+            guard.retain(|_, e| {
+                e.locked_until.map(|u| u > now).unwrap_or(false)
+                    || e.failures
+                        .iter()
+                        .any(|t| now.duration_since(*t) < policy.window)
+            });
+            note_guard_evicted(before - guard.len());
+            // Evict non-locked entries in one batch (oldest
+            // failure first, down to cap-1000 so churn is
+            // amortised, not O(n^2)); never evict locked.
+            if guard.len() >= GUARD_MAP_CAP {
+                let mut candidates: Vec<(Option<Instant>, K)> = guard
+                    .iter()
+                    .filter(|(_, e)| e.locked_until.map(|u| u <= now).unwrap_or(true))
+                    .map(|(k, e)| (e.failures.first().copied(), k.clone()))
+                    .collect();
+                candidates.sort_by_key(|(t, _)| *t);
+                for (_, k) in candidates {
+                    if guard.len() < GUARD_MAP_CAP - 999 {
+                        break;
+                    }
+                    if guard.remove(&k).is_some() {
+                        note_guard_evicted(1);
+                    }
+                }
+                if guard.len() >= GUARD_MAP_CAP {
+                    // Full-locked: counted, and `guard_locked`
+                    // treats the new key as locked. Never a
+                    // silent unrecorded failure.
+                    note_guard_fail_closed();
+                    return false;
+                }
+            }
         }
         let entry = guard.entry(key).or_default();
         let now = Instant::now();
@@ -426,6 +525,7 @@ impl PortalState {
             entry.lock_level = entry.lock_level.saturating_add(1);
             entry.failures.clear();
         }
+        true
     }
 
     fn record_login_success(&self, ip: IpAddr, username: &str) {
@@ -435,18 +535,49 @@ impl PortalState {
 
     /// Sliding-window admission: true when this attempt is within
     /// `max` events in `window` (and records it).
-    fn admit<K: std::hash::Hash + Eq>(
+    fn admit<K: std::hash::Hash + Eq + Clone>(
         guard: &Mutex<HashMap<K, Vec<Instant>>>,
         key: K,
         max: usize,
         window: Duration,
     ) -> bool {
         let mut guard = guard.lock().unwrap();
-        if guard.len() > 10_000 {
-            let now = Instant::now();
-            guard.retain(|_, v| v.iter().any(|t| now.duration_since(*t) < window));
-        }
         let now = Instant::now();
+        if !guard.contains_key(&key) && guard.len() >= GUARD_MAP_CAP {
+            let before = guard.len();
+            guard.retain(|_, v| v.iter().any(|t| now.duration_since(*t) < window));
+            note_guard_evicted(before - guard.len());
+            // Evict non-refusing entries in one batch (count
+            // below max, oldest activity first, down to
+            // cap-1000 so churn is amortised); never evict an
+            // entry that is currently refusing, or churn could
+            // reset a victim's guard. All refusing -> refuse.
+            if guard.len() >= GUARD_MAP_CAP {
+                let mut candidates: Vec<(Option<Instant>, K)> = guard
+                    .iter()
+                    .filter(|(_, v)| {
+                        v.iter()
+                            .filter(|t| now.duration_since(**t) < window)
+                            .count()
+                            < max
+                    })
+                    .map(|(k, v)| (v.last().copied(), k.clone()))
+                    .collect();
+                candidates.sort_by_key(|(t, _)| *t);
+                for (_, k) in candidates {
+                    if guard.len() < GUARD_MAP_CAP - 999 {
+                        break;
+                    }
+                    if guard.remove(&k).is_some() {
+                        note_guard_evicted(1);
+                    }
+                }
+                if guard.len() >= GUARD_MAP_CAP {
+                    note_guard_fail_closed();
+                    return false;
+                }
+            }
+        }
         let entry = guard.entry(key).or_default();
         entry.retain(|t| now.duration_since(*t) < window);
         if entry.len() >= max {
@@ -1334,7 +1465,15 @@ fn issue_and_mail(
     };
     let mailer = dash.portal.mailer.clone();
     let state = state.clone();
+    let permit = match dash.portal.mail_send_semaphore.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            state.audit("portal_mail_mock_failed", None, "via=portal gate_full");
+            return false;
+        }
+    };
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         if mailer.send(mail).is_err() {
             state.audit("portal_mail_mock_failed", None, "via=portal");
         }
@@ -2549,10 +2688,23 @@ async fn domain_verify(
         .with_header("Retry-After", "3600".to_string());
     }
     let blocking_state = state.clone();
-    let result =
-        tokio::task::spawn_blocking(move || blocking_state.verify_domain(&token_id, &domain)).await;
+    let result = state
+        .run_domain_task(move || blocking_state.verify_domain(&token_id, &domain))
+        .await;
     match result {
-        Ok(Ok(row)) if row.status == crate::DomainStatus::Verified => domains_page(
+        crate::DomainTaskOutcome::Busy | crate::DomainTaskOutcome::TimedOut => domains_page(
+            state,
+            dash,
+            theme,
+            customer,
+            Some((
+                503,
+                "Hệ thống đang kiểm tra tên miền cho nhiều khách hoặc DNS phản hồi chậm. Hãy thử lại sau ít giây.".into(),
+            )),
+        )
+        .with_header("Retry-After", "5".to_string()),
+        crate::DomainTaskOutcome::Completed(Ok(row))
+            if row.status == crate::DomainStatus::Verified => domains_page(
             state,
             dash,
             theme,
@@ -2565,7 +2717,7 @@ async fn domain_verify(
                 ),
             )),
         ),
-        Ok(Ok(row)) => domains_page(
+        crate::DomainTaskOutcome::Completed(Ok(row)) => domains_page(
             state,
             dash,
             theme,
@@ -2579,7 +2731,7 @@ async fn domain_verify(
                 ),
             )),
         ),
-        Ok(Err(_)) => domains_page(
+        crate::DomainTaskOutcome::Completed(Err(_)) => domains_page(
             state,
             dash,
             theme,
@@ -2589,7 +2741,7 @@ async fn domain_verify(
                 "Không tìm thấy tên miền này trong tài khoản của bạn.".into(),
             )),
         ),
-        Err(_) => domains_page(
+        crate::DomainTaskOutcome::Failed => domains_page(
             state,
             dash,
             theme,
@@ -4454,5 +4606,107 @@ mod tests {
             3,
             Duration::from_secs(60)
         ));
+    }
+}
+
+#[cfg(test)]
+mod guard_cap_tests {
+    use super::*;
+
+    /// E1.1: 50,000 distinct keys, len never exceeds cap.
+    #[test]
+    fn admit_map_never_exceeds_cap_under_churn() {
+        let guard: Mutex<HashMap<String, Vec<Instant>>> = Mutex::new(HashMap::new());
+        for i in 0..50_000 {
+            PortalState::admit(&guard, format!("k{i}"), 20, Duration::from_secs(3600));
+            if i % 5_000 == 0 {
+                assert!(guard.lock().unwrap().len() <= GUARD_MAP_CAP);
+            }
+        }
+        assert!(guard.lock().unwrap().len() <= GUARD_MAP_CAP);
+    }
+
+    /// E1.2: a refusing entry is not evicted by churn.
+    #[test]
+    fn refusing_entry_survives_churn() {
+        let guard: Mutex<HashMap<String, Vec<Instant>>> = Mutex::new(HashMap::new());
+        for _ in 0..20 {
+            assert!(PortalState::admit(
+                &guard,
+                "victim".to_string(),
+                20,
+                Duration::from_secs(3600)
+            ));
+        }
+        assert!(!PortalState::admit(
+            &guard,
+            "victim".to_string(),
+            20,
+            Duration::from_secs(3600)
+        ));
+        for i in 0..30_000 {
+            PortalState::admit(&guard, format!("churn{i}"), 20, Duration::from_secs(3600));
+        }
+        assert!(guard.lock().unwrap().len() <= GUARD_MAP_CAP);
+        assert!(
+            !PortalState::admit(&guard, "victim".to_string(), 20, Duration::from_secs(3600)),
+            "victim guard must not be reset by churn eviction"
+        );
+    }
+
+    /// E1 integrator: a full-locked map refuses to record a
+    /// new key's failure, counts it fail-closed, and treats
+    /// the new key as locked (never silently unrecorded).
+    #[test]
+    fn full_locked_map_fails_closed_and_counts() {
+        let guard: Mutex<HashMap<String, GuardEntry>> = Mutex::new(HashMap::new());
+        {
+            let mut map = guard.lock().unwrap();
+            for i in 0..GUARD_MAP_CAP {
+                map.insert(
+                    format!("locked{i}"),
+                    GuardEntry {
+                        failures: Vec::new(),
+                        locked_until: Some(Instant::now() + Duration::from_secs(3600)),
+                        lock_level: 1,
+                    },
+                );
+            }
+        }
+        let (_, fail_closed_before) = guard_map_counters();
+        let recorded = PortalState::record_guard_failure(
+            &guard,
+            "new-key".to_string(),
+            LoginPolicy::default(),
+        );
+        assert!(!recorded, "full-locked failure record must refuse");
+        assert_eq!(guard.lock().unwrap().len(), GUARD_MAP_CAP);
+        assert!(!guard.lock().unwrap().contains_key("new-key"));
+        let (_, fail_closed_after) = guard_map_counters();
+        assert!(
+            fail_closed_after > fail_closed_before,
+            "fail-closed refusal must be counted"
+        );
+        assert!(
+            PortalState::guard_locked(&guard, &"new-key".to_string()),
+            "new key must be treated as locked while map is full-locked"
+        );
+        assert!(PortalState::guard_locked(&guard, &"locked0".to_string()));
+    }
+
+    /// E1 integrator: eviction under churn is counted.
+    #[test]
+    fn eviction_under_churn_is_counted() {
+        let guard: Mutex<HashMap<String, Vec<Instant>>> = Mutex::new(HashMap::new());
+        let (evicted_before, _) = guard_map_counters();
+        for i in 0..(GUARD_MAP_CAP + 5_000) {
+            PortalState::admit(&guard, format!("c{i}"), 20, Duration::from_secs(3600));
+        }
+        let (evicted_after, _) = guard_map_counters();
+        assert!(
+            evicted_after >= evicted_before + 1_000,
+            "batch eviction must be counted: {evicted_before} -> {evicted_after}"
+        );
+        assert!(guard.lock().unwrap().len() <= GUARD_MAP_CAP);
     }
 }

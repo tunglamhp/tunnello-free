@@ -1369,6 +1369,18 @@ pub(crate) struct BrokerState {
     /// persisted) when its connection task runs cleanup, so shutdown
     /// returning before that loses the freeze across a restart (SEC-10).
     conn_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Live public visitor relay tasks (lab.29 lane F), so
+    /// shutdown drains/cuts them under the same deadline as
+    /// connection tasks instead of leaving them detached.
+    /// Finished handles are pruned on each spawn.
+    relay_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Bounded coalescing queue for refusal-path audit
+    /// (lab.29 lane F): quota_refused/auth_lockout no longer
+    /// write synchronously while a handshake permit is held.
+    refusal_audit: Arc<RefusalAuditCoalescer>,
+    /// Second termination signal: cut the current drain
+    /// phase immediately (counted/logged by the caller).
+    force_drain: AtomicBool,
     /// Set when shutdown begins: no new slug claims after this point.
     shutting_down: AtomicBool,
     /// Broker shutdown signal, cloned per connection so a connection
@@ -1389,6 +1401,18 @@ pub(crate) struct BrokerState {
     /// actually finishes, so a hung store cannot accumulate
     /// unbounded blocking tasks behind released handshakes.
     admission_semaphore: Arc<Semaphore>,
+    /// Bounds concurrent domain-verify/ACME-complete blocking
+    /// tasks (lab.29 lane D): at most MAX_DOMAIN_TASKS run at
+    /// once, excess is refused fast (503), and the await has a
+    /// DOMAIN_TASK_DEADLINE; the permit lives inside the
+    /// blocking task so a deadline never frees it early.
+    domain_task_semaphore: Arc<Semaphore>,
+    /// Bounds spawned public refusal error-writes (lab.29
+    /// lane E): at most MAX_HTTP_ERROR_WRITES write tasks at
+    /// once (each already has a 5 s write deadline); excess
+    /// connections are closed at once and counted instead of
+    /// spawning unbounded tasks under a refusal flood.
+    error_write_semaphore: Arc<Semaphore>,
     /// Configured blocking-store gate capacity (clamped), for
     /// metrics/doctor occupancy: in-use = capacity - available.
     admission_gate_capacity: usize,
@@ -1471,7 +1495,324 @@ pub(crate) struct BrokerState {
     pub(crate) anomaly: AnomalyCounters,
 }
 
+/// Concurrent domain-verify/ACME-complete blocking tasks cap
+/// (lab.29 lane D). No queue: excess is refused fast with 503,
+/// distinct from the portal verify guard 20/hour/customer (429).
+pub(crate) const MAX_DOMAIN_TASKS: usize = 4;
+
+/// Await deadline for one domain-verify/ACME-complete task
+/// (lab.29 lane D), counted from gate admission. DNS is 5 s per
+/// query with CNAME hops and SERVFAIL retry, so an ungated await
+/// could hold a handler for tens of seconds; on deadline the
+/// caller answers 503 and the blocking work keeps its gate
+/// permit until it truly finishes, so later tasks are refused
+/// instead of piling onto a hung resolver. A task that
+/// completes after the deadline may still apply its result;
+/// the domain state stays readable and a retry is idempotent.
+pub(crate) const DOMAIN_TASK_DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DomainTaskOutcome<T> {
+    Completed(T),
+    /// Gate full: refused fast, nothing queued.
+    Busy,
+    /// Deadline hit; blocking work keeps the permit.
+    TimedOut,
+    /// Blocking task panicked or was cancelled.
+    Failed,
+}
+
+/// Run one synchronous domain task bounded: try-acquire gate
+/// (permit moves into the blocking task), `spawn_blocking`,
+/// deadline. Never queues, never blocks the async worker.
+pub(crate) async fn run_domain_task_bounded<T, F>(
+    gate: &Arc<Semaphore>,
+    deadline: Duration,
+    work: F,
+) -> DomainTaskOutcome<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = match gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return DomainTaskOutcome::Busy,
+    };
+    let join = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    match timeout(deadline, join).await {
+        Ok(Ok(value)) => DomainTaskOutcome::Completed(value),
+        Ok(Err(_)) => DomainTaskOutcome::Failed,
+        Err(_) => DomainTaskOutcome::TimedOut,
+    }
+}
+
+/// Distinct refusal-audit keys held in the coalesce queue
+/// (lab.29 lane F). Beyond this, new distinct keys are
+/// dropped and counted; repeats of a queued key always
+/// coalesce, so a flood of one refusal kind is one row.
+pub(crate) const REFUSAL_AUDIT_QUEUE_CAP: usize = 1_024;
+
+/// Shutdown drain budgets (lab.29 lane F), per phase, sum
+/// <= 5 s: listener tasks aborted and awaited within
+/// LISTENER_DRAIN_DEADLINE, connection + relay tasks get
+/// CONN_DRAIN_GRACE to finish cleanup before the rest are
+/// cut (aborted) and counted, then the refusal-audit queue
+/// gets AUDIT_FLUSH_DEADLINE before its remainder is counted
+/// as dropped. The final slug-freeze persist after these
+/// phases is a separate named step (small file write), not
+/// hidden inside the sum. A second termination signal sets
+/// the force flag and cuts the current phase immediately
+/// (counted, logged); final cleanup still runs exactly once.
+/// Cut tasks may lose their final cleanup persist; the
+/// freeze table is still persisted by shutdown itself.
+pub(crate) const LISTENER_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
+pub(crate) const CONN_DRAIN_GRACE: Duration = Duration::from_secs(3);
+pub(crate) const AUDIT_FLUSH_DEADLINE: Duration = Duration::from_millis(500);
+
+#[derive(Clone)]
+pub(crate) struct CoalescedAudit {
+    pub event: String,
+    pub token_id: Option<String>,
+    pub detail: String,
+    pub count: u64,
+    pub first_unix: i64,
+    pub last_unix: i64,
+}
+
+/// Bounded coalescing queue for refusal-path audit events
+/// (lab.29 lane F). Accounting invariant, exact per unit at
+/// quiescence (queue empty, nothing in flight):
+/// emitted = written + coalesced + dropped, where written
+/// counts persisted rows (the first event of each row),
+/// coalesced counts extra events merged into a row, and
+/// dropped counts events never persisted. A failed or
+/// shutdown-abandoned row transfers its coalesced extras to
+/// dropped, so the invariant survives failures too. While
+/// rows are queued/in flight the missing term is exactly
+/// those row carriers.
+pub(crate) struct RefusalAuditCoalescer {
+    inner: Mutex<RefusalAuditInner>,
+    worker_running: AtomicBool,
+    state: Mutex<Option<std::sync::Weak<BrokerState>>>,
+    pub emitted: AtomicU64,
+    pub coalesced: AtomicU64,
+    pub dropped: AtomicU64,
+    pub written: AtomicU64,
+}
+
+struct RefusalAuditInner {
+    queue: HashMap<(String, Option<String>, String), CoalescedAudit>,
+    inflight_rows: usize,
+    inflight_events: u64,
+    closed: bool,
+}
+
+impl RefusalAuditCoalescer {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(RefusalAuditInner {
+                queue: HashMap::new(),
+                inflight_rows: 0,
+                inflight_events: 0,
+                closed: false,
+            }),
+            worker_running: AtomicBool::new(false),
+            state: Mutex::new(None),
+            emitted: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn set_state(&self, state: std::sync::Weak<BrokerState>) {
+        *self.state.lock().unwrap() = Some(state);
+    }
+
+    pub(crate) fn state(&self) -> Option<Arc<BrokerState>> {
+        self.state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+    }
+
+    /// Non-blocking emit. Returns true when a worker must be
+    /// started by the caller.
+    pub(crate) fn emit(&self, event: &str, token_id: Option<&str>, detail: &str) -> bool {
+        self.emitted.fetch_add(1, Ordering::SeqCst);
+        let now = now_unix_secs();
+        let key = (
+            event.to_string(),
+            token_id.map(|t| t.to_string()),
+            detail.to_string(),
+        );
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                return false;
+            }
+            if let Some(entry) = inner.queue.get_mut(&key) {
+                entry.count += 1;
+                entry.last_unix = now;
+                self.coalesced.fetch_add(1, Ordering::SeqCst);
+            } else if inner.queue.len() >= REFUSAL_AUDIT_QUEUE_CAP {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                return false;
+            } else {
+                inner.queue.insert(
+                    key.clone(),
+                    CoalescedAudit {
+                        event: key.0.clone(),
+                        token_id: key.1.clone(),
+                        detail: key.2.clone(),
+                        count: 1,
+                        first_unix: now,
+                        last_unix: now,
+                    },
+                );
+            }
+        }
+        !self.worker_running.swap(true, Ordering::SeqCst)
+    }
+
+    pub(crate) fn take_all(&self) -> Vec<CoalescedAudit> {
+        let mut inner = self.inner.lock().unwrap();
+        let entries: Vec<CoalescedAudit> = inner.queue.drain().map(|(_, v)| v).collect();
+        inner.inflight_rows += entries.len();
+        inner.inflight_events += entries.iter().map(|e| e.count).sum::<u64>();
+        entries
+    }
+
+    pub(crate) fn queued_len(&self) -> usize {
+        self.inner.lock().unwrap().queue.len()
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !self.worker_running.load(Ordering::SeqCst)
+            && inner.queue.is_empty()
+            && inner.inflight_rows == 0
+    }
+
+    /// Worker persisted one row of `count` events. Returns
+    /// false when shutdown already counted the row dropped
+    /// (the write may still have landed; accounting stays
+    /// exact and the row is never double-counted).
+    pub(crate) fn mark_written(&self, count: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.inflight_rows = inner.inflight_rows.saturating_sub(1);
+        inner.inflight_events = inner.inflight_events.saturating_sub(count);
+        if inner.closed {
+            return false;
+        }
+        self.written.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// Worker failed to persist one row of `count` events:
+    /// its coalesced extras transfer to dropped.
+    pub(crate) fn mark_failed(&self, count: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.inflight_rows = inner.inflight_rows.saturating_sub(1);
+        inner.inflight_events = inner.inflight_events.saturating_sub(count);
+        if inner.closed {
+            return false;
+        }
+        self.coalesced.fetch_sub(count - 1, Ordering::SeqCst);
+        self.dropped.fetch_add(count, Ordering::SeqCst);
+        true
+    }
+
+    /// Shutdown close: every queued/in-flight event that was
+    /// not confirmed written is counted dropped (coalesced
+    /// extras transfer). Returns events newly counted
+    /// dropped. Idempotent; later emits drop counted.
+    pub(crate) fn close_count_dropped(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return 0;
+        }
+        inner.closed = true;
+        let mut added = 0u64;
+        let mut extras = 0u64;
+        for entry in inner.queue.drain().map(|(_, v)| v) {
+            added += entry.count;
+            extras += entry.count - 1;
+        }
+        added += inner.inflight_events;
+        extras += inner
+            .inflight_events
+            .saturating_sub(inner.inflight_rows as u64);
+        inner.inflight_rows = 0;
+        inner.inflight_events = 0;
+        self.coalesced.fetch_sub(extras, Ordering::SeqCst);
+        self.dropped.fetch_add(added, Ordering::SeqCst);
+        added
+    }
+
+    /// Worker exit handshake: clear running, then report
+    /// whether new entries arrived meanwhile (caller loops).
+    pub(crate) fn worker_idle(&self) -> bool {
+        self.worker_running.store(false, Ordering::SeqCst);
+        if self.queued_len() > 0 {
+            !self.worker_running.swap(true, Ordering::SeqCst)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn worker_abandoned(&self) {
+        self.worker_running.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Await tasks until `deadline` or the force flag (second
+/// termination signal); abort and count the rest. Returns
+/// how many were cut.
+pub(crate) async fn drain_tasks_bounded(
+    mut tasks: Vec<JoinHandle<()>>,
+    deadline: Duration,
+    force: &AtomicBool,
+) -> usize {
+    let start = std::time::Instant::now();
+    loop {
+        tasks.retain(|t| !t.is_finished());
+        if tasks.is_empty() {
+            return 0;
+        }
+        if start.elapsed() >= deadline || force.load(Ordering::SeqCst) {
+            let cut = tasks.len();
+            for task in tasks {
+                task.abort();
+            }
+            return cut;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 impl BrokerState {
+    /// Domain-verify/ACME-complete through the lab.29 lane D
+    /// gate, with refusal/timeout counters (aggregate only).
+    pub(crate) async fn run_domain_task<T, F>(&self, work: F) -> DomainTaskOutcome<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let outcome =
+            run_domain_task_bounded(&self.domain_task_semaphore, DOMAIN_TASK_DEADLINE, work).await;
+        match &outcome {
+            DomainTaskOutcome::Busy => self.metrics.inc_domain_task_gate_rejected(),
+            DomainTaskOutcome::TimedOut => self.metrics.inc_domain_task_timeout(),
+            _ => {}
+        }
+        outcome
+    }
     fn session_count(&self) -> usize {
         self.sessions.lock().unwrap().len()
     }
@@ -1498,6 +1839,83 @@ impl BrokerState {
 
     pub(crate) fn audit(&self, event: &str, token_id: Option<&str>, detail: &str) {
         self.audit_actor(event, token_id, detail, None);
+    }
+
+    /// Refusal-path audit (lab.29 lane F): non-blocking emit
+    /// into the bounded coalesce queue; a detached worker
+    /// writes rows through the admission gate on a blocking
+    /// thread, so a hung store never holds a handshake permit
+    /// or delays the refusal response. Coalesced rows carry
+    /// `count=N first=.. last=..` in the detail.
+    pub(crate) fn audit_refusal(&self, event: &str, token_id: Option<&str>, detail: &str) {
+        let before_dropped = self.refusal_audit.dropped.load(Ordering::SeqCst);
+        let start_worker = self.refusal_audit.emit(event, token_id, detail);
+        let dropped_now = self.refusal_audit.dropped.load(Ordering::SeqCst) - before_dropped;
+        if dropped_now > 0 {
+            self.metrics.inc_refusal_audit_dropped_by(dropped_now);
+        }
+        if !start_worker {
+            return;
+        }
+        let Some(state) = self.refusal_audit.state() else {
+            self.refusal_audit.worker_abandoned();
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            // No runtime here (sync caller): rows stay queued
+            // for the next emit inside the runtime, or are
+            // counted dropped at shutdown close.
+            self.refusal_audit.worker_abandoned();
+            return;
+        }
+        tokio::spawn(async move {
+            loop {
+                let entries = state.refusal_audit.take_all();
+                if entries.is_empty() {
+                    if state.refusal_audit.worker_idle() {
+                        continue;
+                    }
+                    break;
+                }
+                for entry in entries {
+                    let detail = if entry.count > 1 {
+                        format!(
+                            "{} count={} first={} last={}",
+                            entry.detail, entry.count, entry.first_unix, entry.last_unix
+                        )
+                    } else {
+                        entry.detail.clone()
+                    };
+                    let count = entry.count;
+                    let gate = state.admission_semaphore.clone();
+                    let blocking = state.clone();
+                    let joined = async {
+                        let _permit = gate.acquire_owned().await.ok()?;
+                        tokio::task::spawn_blocking(move || {
+                            blocking.audit(&entry.event, entry.token_id.as_deref(), &detail);
+                        })
+                        .await
+                        .ok()
+                    }
+                    .await;
+                    if joined.is_some() {
+                        if state.refusal_audit.mark_written(count) && count > 1 {
+                            state.metrics.inc_refusal_audit_coalesced_by(count - 1);
+                        }
+                    } else if state.refusal_audit.mark_failed(count) {
+                        state.metrics.inc_refusal_audit_dropped_by(count);
+                        state.metrics.inc_store_task_failure();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Track a public visitor relay task for shutdown drain.
+    pub(crate) fn track_relay_task(&self, task: JoinHandle<()>) {
+        let mut tasks = self.relay_tasks.lock().unwrap();
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
     }
 
     /// Audit attributed to a dashboard user (RBAC actor + role).
@@ -1529,7 +1947,10 @@ impl BrokerState {
                 "tunnello-broker: WARNING anomaly {} reached {total} events in this process",
                 kind.as_str()
             );
-            self.audit(
+            // Detached gated/coalesce (lab.29 lane F): the
+            // threshold row never blocks the caller on a
+            // hung store or holds a permit while writing.
+            self.audit_refusal(
                 "anomaly",
                 None,
                 &format!("kind={} total={total}", kind.as_str()),
@@ -2370,6 +2791,15 @@ impl BrokerState {
         self.metrics.set_handshake_pool(pool.capacity, pool.in_use);
         self.metrics
             .set_admission_gate(pool.admission_gate_capacity, pool.admission_gate_in_use);
+        // Guard-map + mock-mail outbox process counters
+        // (lab.29 lane E integrator) live in their modules;
+        // sync the totals in at scrape time.
+        let (guard_evicted, guard_fail_closed) = crate::portal::guard_map_counters();
+        self.metrics
+            .set_guard_map_counters(guard_evicted, guard_fail_closed);
+        let (_, _, mail_dropped, mail_rotation) = crate::mail::outbox_totals();
+        self.metrics
+            .set_mail_outbox_counters(mail_rotation, mail_dropped);
         let public_available = self.public_semaphore.available_permits();
         self.metrics.set_public_pool(
             self.public_pool_capacity as u64,
@@ -2918,6 +3348,14 @@ impl BrokerHandle {
     /// different token for a just-released slug (SEC-10). Returning early
     /// raced that cleanup: the freeze file already existed (created empty
     /// at claim time) while the freeze entry itself was not yet on disk.
+    /// Second termination signal during drain: cut the
+    /// current phase now. Final cleanup in `shutdown` still
+    /// runs exactly once (its swap guard); cut tasks are
+    /// counted/logged by the drain phases.
+    pub fn force_shutdown(&self) {
+        self.state.force_drain.store(true, Ordering::SeqCst);
+    }
+
     pub async fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
@@ -2942,8 +3380,13 @@ impl BrokerHandle {
         for task in &tasks {
             task.abort();
         }
-        for task in tasks {
-            let _ = timeout(Duration::from_secs(2), task).await;
+        let cut =
+            drain_tasks_bounded(tasks, LISTENER_DRAIN_DEADLINE, &self.state.force_drain).await;
+        if cut > 0 {
+            self.state.metrics.inc_shutdown_drain_cut(cut as u64);
+            eprintln!(
+                "tunnello-broker: WARNING shutdown cut {cut} listener task(s) at drain deadline"
+            );
         }
         // Accept loops are dead, so no new connection tasks can spawn.
         // Close again for any session that registered while the loops
@@ -2953,12 +3396,40 @@ impl BrokerHandle {
         // shutdown signal, the session loop breaks on request_close, and
         // the writer flush is time-boxed in the connection handler.
         close_sessions(&self.state);
-        let conn_tasks: Vec<JoinHandle<()>> = {
+        let mut drain_tasks: Vec<JoinHandle<()>> = {
             let mut guard = self.state.conn_tasks.lock().unwrap();
             std::mem::take(&mut *guard)
         };
-        for task in conn_tasks {
-            let _ = task.await;
+        {
+            let mut guard = self.state.relay_tasks.lock().unwrap();
+            drain_tasks.extend(std::mem::take(&mut *guard));
+        }
+        let cut = drain_tasks_bounded(drain_tasks, CONN_DRAIN_GRACE, &self.state.force_drain).await;
+        if cut > 0 {
+            self.state.metrics.inc_shutdown_drain_cut(cut as u64);
+            eprintln!(
+                "tunnello-broker: WARNING shutdown cut {cut} connection/relay task(s) after drain grace"
+            );
+        }
+        // Refusal-audit flush phase: bounded wait for the
+        // gated worker, then the remainder is counted
+        // dropped so emitted = written + coalesced + dropped
+        // holds at exit. Force (second signal) skips the wait.
+        let audit_start = std::time::Instant::now();
+        while !self.state.refusal_audit.is_idle()
+            && audit_start.elapsed() < AUDIT_FLUSH_DEADLINE
+            && !self.state.force_drain.load(Ordering::SeqCst)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let audit_dropped = self.state.refusal_audit.close_count_dropped();
+        if audit_dropped > 0 {
+            self.state
+                .metrics
+                .inc_refusal_audit_dropped_by(audit_dropped);
+            eprintln!(
+                "tunnello-broker: WARNING shutdown counted {audit_dropped} refusal-audit event(s) dropped at drain deadline"
+            );
         }
         let _ = self.state.health.mark_stopped();
         self.state.metrics.set_up(false);
@@ -3494,6 +3965,9 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         slug_freeze_persist_lock: Mutex::new(()),
         sessions: Mutex::new(HashMap::new()),
         conn_tasks: Mutex::new(Vec::new()),
+        relay_tasks: Mutex::new(Vec::new()),
+        refusal_audit: Arc::new(RefusalAuditCoalescer::new()),
+        force_drain: AtomicBool::new(false),
         shutting_down: AtomicBool::new(false),
         shutdown_rx: shutdown_rx.clone(),
         session_semaphore: Arc::new(Semaphore::new(config.max_sessions)),
@@ -3513,6 +3987,8 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
                 .max_concurrent_admissions
                 .clamp(1, MAX_CONCURRENT_ADMISSIONS),
         )),
+        domain_task_semaphore: Arc::new(Semaphore::new(MAX_DOMAIN_TASKS)),
+        error_write_semaphore: Arc::new(Semaphore::new(MAX_HTTP_ERROR_WRITES)),
         admission_gate_capacity: config
             .max_concurrent_admissions
             .clamp(1, MAX_CONCURRENT_ADMISSIONS),
@@ -3592,6 +4068,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         )),
         anomaly: AnomalyCounters::new(),
     });
+    state.refusal_audit.set_state(Arc::downgrade(&state));
     // Verified custom domains route from the first request; a store
     // that cannot be read refuses startup instead of silently
     // dropping (or inventing) domain routing.
@@ -4046,7 +4523,7 @@ async fn handle_ws_conn<S>(
         }
         let fail = |state: &BrokerState| {
             if state.record_auth_failure(peer_ip, &hash_prefix) {
-                state.audit("auth_lockout", None, "reason=brute_force_guard");
+                state.audit_refusal("auth_lockout", None, "reason=brute_force_guard");
             }
         };
         let presented = presented_raw
@@ -4400,13 +4877,15 @@ async fn handle_ws_conn<S>(
         AdmissionOutcome::QuotaRefused(refusal) => {
             state.note_anomaly(AK::QuotaRefused);
             state.metrics.inc_session(SessionResult::QuotaExceeded);
-            state.audit(
+            // Permit released before the refusal audit emit
+            // (lab.29 lane F); the emit itself never blocks.
+            drop(handshake_permit);
+            state.audit_refusal(
                 "quota_refused",
                 Some(&record.id),
                 &format!("reason={refusal}"),
             );
             reject("quota_exceeded", "quota exceeded");
-            drop(handshake_permit);
             let _ = timeout(Duration::from_secs(2), writer).await;
             return;
         }
@@ -5052,12 +5531,13 @@ async fn http_accept_loop(
             .is_allowed()
         {
             state.note_anomaly(AK::PublicRateLimited);
-            tokio::spawn(async move {
-                let mut stream = stream;
-                let _ =
-                    write_http_error(&mut stream, 429, "Too Many Requests", "too many requests")
-                        .await;
-            });
+            spawn_http_error(
+                &state,
+                stream,
+                429,
+                "Too Many Requests",
+                "too many requests",
+            );
             continue;
         }
         let permit = match state.try_acquire_public(peer.ip()) {
@@ -5067,18 +5547,17 @@ async fn http_accept_loop(
                     PublicRefusal::PerIp => (429, "Too Many Requests", "too many requests"),
                     PublicRefusal::Pool => (503, "Service Unavailable", "broker busy"),
                 };
-                tokio::spawn(async move {
-                    let mut stream = stream;
-                    let _ = write_http_error(&mut stream, status, reason, body).await;
-                });
+                spawn_http_error(&state, stream, status, reason, body);
                 continue;
             }
         };
         let state = state.clone();
-        tokio::spawn(async move {
+        let relay_state = state.clone();
+        let task = tokio::spawn(async move {
             let _permit = permit;
             handle_http_conn(stream, peer, state, None, "http").await;
         });
+        relay_state.track_relay_task(task);
     }
 }
 
@@ -5124,7 +5603,8 @@ async fn https_accept_loop(
         };
         let state = state.clone();
         let tls_acceptor = tls_acceptor.clone();
-        tokio::spawn(async move {
+        let relay_state = state.clone();
+        let task = tokio::spawn(async move {
             let _permit = permit;
             let deadline = state.handshake_timeout;
             let accepted = timeout(deadline, tls_acceptor.accept(stream)).await;
@@ -5144,6 +5624,7 @@ async fn https_accept_loop(
             };
             handle_http_conn(tls_stream, peer, state, Some(sni), "https").await;
         });
+        relay_state.track_relay_task(task);
     }
 }
 
@@ -5192,7 +5673,8 @@ async fn tcp_accept_loop(
         };
         let session = session.clone();
         let conn_state = state.clone();
-        tokio::spawn(async move {
+        let relay_state = state.clone();
+        let task = tokio::spawn(async move {
             let _permit = permit;
             match session.open_stream(TunnelKind::Tcp).await {
                 Ok(conn) => {
@@ -5215,8 +5697,49 @@ async fn tcp_accept_loop(
                 }
             }
         });
+        relay_state.track_relay_task(task);
     }
     // Listener dropped here: the public TCP port closes with the session.
+}
+
+/// Concurrent spawned public refusal error-writes cap
+/// (lab.29 lane E).
+pub(crate) const MAX_HTTP_ERROR_WRITES: usize = 256;
+
+/// Deadline for one refusal error-write (lab.29 lane E
+/// integrator, naming the lab.27 bound): a refused visitor
+/// that never reads is cut at this deadline and counted
+/// (`tunnello_http_error_write_timeout_total` on the spawned
+/// gate path), never holding its write task indefinitely.
+pub(crate) const HTTP_ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Spawn one refusal error-write under the lane E gate; when
+/// the gate is full the stream is dropped (closed) at once
+/// and counted, never queued.
+fn spawn_http_error(
+    state: &Arc<BrokerState>,
+    mut stream: tokio::net::TcpStream,
+    status: u16,
+    reason: &'static str,
+    body: &'static str,
+) {
+    let permit = match state.error_write_semaphore.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            state.metrics.inc_http_error_write_rejected();
+            drop(stream);
+            return;
+        }
+    };
+    let metrics = state.metrics.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        if let Err(e) = write_http_error(&mut stream, status, reason, body).await {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                metrics.inc_http_error_write_timeout();
+            }
+        }
+    });
 }
 
 async fn write_http_error<S>(
@@ -5235,7 +5758,7 @@ where
     // Bounded (lab.27): a refused visitor that never reads must
     // not hold its error-write task forever; the refusal paths
     // spawn these without a pool permit.
-    match timeout(Duration::from_secs(5), async {
+    match timeout(HTTP_ERROR_WRITE_TIMEOUT, async {
         stream.write_all(response.as_bytes()).await?;
         stream.shutdown().await
     })
@@ -6146,5 +6669,212 @@ mod http_head_fuzz_tests {
         let ok = b"POST /x HTTP/1.1\r\nHost: a.b\r\nContent-Length: 5\r\nX-A: 1\r\n\r\nhello";
         let head_len = find_subslice(ok, b"\r\n\r\n").unwrap() + 4;
         assert!(parse_http_head(ok, head_len, peer, "http").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod domain_task_bounded_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// D1: gate full -> excess refused fast, nothing queued.
+    #[test]
+    fn gate_full_refuses_fast_without_queueing() {
+        let rt = runtime();
+        rt.block_on(async {
+            let gate = Arc::new(Semaphore::new(MAX_DOMAIN_TASKS));
+            let started = Arc::new(AtomicU64::new(0));
+            let mut joins = Vec::new();
+            for _ in 0..MAX_DOMAIN_TASKS {
+                let gate = gate.clone();
+                let started = started.clone();
+                joins.push(tokio::spawn(async move {
+                    run_domain_task_bounded(&gate, Duration::from_secs(10), move || {
+                        started.fetch_add(1, AtomicOrdering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(900));
+                        1
+                    })
+                    .await
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(
+                started.load(AtomicOrdering::SeqCst),
+                MAX_DOMAIN_TASKS as u64
+            );
+            let t0 = std::time::Instant::now();
+            for _ in 0..8 {
+                let outcome = run_domain_task_bounded(&gate, Duration::from_secs(10), || 2).await;
+                assert_eq!(outcome, DomainTaskOutcome::Busy);
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "refusal must be fast"
+            );
+            for join in joins {
+                assert_eq!(join.await.unwrap(), DomainTaskOutcome::Completed(1));
+            }
+            // Gate recovered: a new task completes.
+            let after = run_domain_task_bounded(&gate, Duration::from_secs(5), || 3).await;
+            assert_eq!(after, DomainTaskOutcome::Completed(3));
+        });
+    }
+
+    /// D2: deadline cuts the await; permit stays with the
+    /// blocking work past the deadline, then frees.
+    #[test]
+    fn deadline_times_out_and_permit_held_until_work_ends() {
+        let rt = runtime();
+        rt.block_on(async {
+            let gate = Arc::new(Semaphore::new(1));
+            let t0 = std::time::Instant::now();
+            let outcome = run_domain_task_bounded(&gate, Duration::from_millis(200), || {
+                std::thread::sleep(Duration::from_millis(1100));
+                7
+            })
+            .await;
+            assert_eq!(outcome, DomainTaskOutcome::TimedOut);
+            assert!(t0.elapsed() < Duration::from_millis(800));
+            let busy = run_domain_task_bounded(&gate, Duration::from_millis(200), || 8).await;
+            assert_eq!(busy, DomainTaskOutcome::Busy, "no second task queued");
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let after = run_domain_task_bounded(&gate, Duration::from_secs(5), || 9).await;
+            assert_eq!(after, DomainTaskOutcome::Completed(9));
+        });
+    }
+
+    /// Panic fails closed and releases the gate.
+    #[test]
+    fn panicking_domain_task_fails_closed() {
+        let rt = runtime();
+        rt.block_on(async {
+            let gate = Arc::new(Semaphore::new(1));
+            let outcome = run_domain_task_bounded(&gate, Duration::from_secs(5), || -> i32 {
+                panic!("simulated resolver panic")
+            })
+            .await;
+            assert_eq!(outcome, DomainTaskOutcome::Failed);
+            let after = run_domain_task_bounded(&gate, Duration::from_secs(5), || 3).await;
+            assert_eq!(after, DomainTaskOutcome::Completed(3));
+        });
+    }
+}
+
+#[cfg(test)]
+mod refusal_audit_shutdown_tests {
+    use super::*;
+
+    /// F-R5: coalesce accounting exact per unit.
+    #[test]
+    fn refusal_audit_coalesce_accounting() {
+        let c = RefusalAuditCoalescer::new();
+        for _ in 0..100 {
+            c.emit("quota_refused", Some("tok1"), "reason=monthly");
+        }
+        assert_eq!(c.emitted.load(Ordering::SeqCst), 100);
+        assert_eq!(c.coalesced.load(Ordering::SeqCst), 99);
+        assert_eq!(c.dropped.load(Ordering::SeqCst), 0);
+        let entries = c.take_all();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].count, 100);
+        assert!(c.mark_written(entries[0].count));
+        // Exact per unit: 100 emitted = 1 written row +
+        // 99 coalesced + 0 dropped.
+        assert_eq!(
+            c.emitted.load(Ordering::SeqCst),
+            c.written.load(Ordering::SeqCst)
+                + c.coalesced.load(Ordering::SeqCst)
+                + c.dropped.load(Ordering::SeqCst)
+        );
+    }
+
+    /// F-R5: distinct-key flood drops counted, queue bounded.
+    #[test]
+    fn refusal_audit_queue_cap_drops_counted() {
+        let c = RefusalAuditCoalescer::new();
+        for i in 0..(REFUSAL_AUDIT_QUEUE_CAP + 50) {
+            c.emit("auth_lockout", None, &format!("reason=r{i}"));
+        }
+        assert_eq!(c.queued_len(), REFUSAL_AUDIT_QUEUE_CAP);
+        assert_eq!(c.dropped.load(Ordering::SeqCst), 50);
+        assert_eq!(
+            c.emitted.load(Ordering::SeqCst),
+            REFUSAL_AUDIT_QUEUE_CAP as u64 + 50
+        );
+    }
+
+    /// F-R2: drain deadline cuts a stuck task, fast tasks pass.
+    #[test]
+    fn drain_deadline_cuts_stuck_task() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let fast = tokio::spawn(async {});
+            let stuck = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let force = AtomicBool::new(false);
+            let t0 = std::time::Instant::now();
+            let cut =
+                drain_tasks_bounded(vec![fast, stuck], Duration::from_millis(300), &force).await;
+            assert_eq!(cut, 1);
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            let done = tokio::spawn(async {});
+            assert_eq!(
+                drain_tasks_bounded(vec![done], Duration::from_secs(2), &force).await,
+                0
+            );
+            // Second-signal force cuts immediately, counted.
+            let stuck = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            force.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            assert_eq!(
+                drain_tasks_bounded(vec![stuck], Duration::from_secs(60), &force).await,
+                1
+            );
+            assert!(t0.elapsed() < Duration::from_secs(2));
+        });
+    }
+
+    /// F-R6: shutdown close counts queued + in-flight as
+    /// dropped; invariant exact; late emits drop counted.
+    #[test]
+    fn refusal_audit_close_counts_dropped_exact() {
+        let c = RefusalAuditCoalescer::new();
+        for _ in 0..10 {
+            c.emit("quota_refused", Some("tok1"), "reason=monthly");
+        }
+        for _ in 0..3 {
+            c.emit("auth_lockout", None, "reason=brute_force_guard");
+        }
+        let inflight = c.take_all();
+        assert_eq!(inflight.len(), 2);
+        c.emit("anomaly", None, "kind=public_rate_limited total=100");
+        assert_eq!(c.close_count_dropped(), 14);
+        assert_eq!(c.close_count_dropped(), 0);
+        c.emit("quota_refused", Some("tok1"), "reason=monthly");
+        assert_eq!(c.emitted.load(Ordering::SeqCst), 15);
+        assert_eq!(
+            c.emitted.load(Ordering::SeqCst),
+            c.written.load(Ordering::SeqCst)
+                + c.coalesced.load(Ordering::SeqCst)
+                + c.dropped.load(Ordering::SeqCst)
+        );
+        // A late worker completion never double-counts.
+        assert!(!c.mark_written(10));
+        assert_eq!(c.written.load(Ordering::SeqCst), 0);
     }
 }

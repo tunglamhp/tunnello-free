@@ -27,6 +27,73 @@ use crate::BrokerError;
 /// bound (lab.4 resource-budget rule).
 pub const MOCK_MAIL_CAPTURE_CAP: usize = 100;
 
+/// Hard caps on the mock mail outbox directory (lab.29 lane
+/// E): at most this many `.eml` files and this many total
+/// bytes after every write. Oldest files are evicted first
+/// (the outbox is a staging inspection aid, mirroring the
+/// in-memory capture cap); a single message larger than the
+/// byte cap is refused instead of written.
+pub const MOCK_MAIL_OUTBOX_FILE_CAP: usize = 100;
+pub const MOCK_MAIL_OUTBOX_BYTE_CAP: u64 = 16 * 1024 * 1024;
+
+/// Outbox write accounting (lab.29 lane E integrator).
+/// Every outbox write attempt is `emitted`; it ends exactly
+/// one of `written` (file landed) or `dropped` (refused:
+/// oversize, caps unmet, scan failure, write failure), and
+/// `rotation` counts older files deleted to make room.
+/// Invariants at quiescence: `emitted = written + dropped`
+/// and, from an empty directory with no external deletion,
+/// `emitted = retained_on_disk + dropped + rotation`.
+/// Aggregate only: no recipient/token is ever recorded.
+#[derive(Default)]
+pub struct OutboxCounters {
+    emitted: std::sync::atomic::AtomicU64,
+    written: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+    rotation: std::sync::atomic::AtomicU64,
+}
+
+impl OutboxCounters {
+    pub const fn new() -> Self {
+        Self {
+            emitted: std::sync::atomic::AtomicU64::new(0),
+            written: std::sync::atomic::AtomicU64::new(0),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+            rotation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// (emitted, written, dropped, rotation)
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.emitted.load(Ordering::Relaxed),
+            self.written.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+            self.rotation.load(Ordering::Relaxed),
+        )
+    }
+
+    fn inc(counter: &std::sync::atomic::AtomicU64) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Process totals across transports, synced into `/metrics`
+/// at scrape time (rotation/dropped series).
+static OUTBOX_TOTALS: OutboxCounters = OutboxCounters::new();
+
+pub fn outbox_totals() -> (u64, u64, u64, u64) {
+    OUTBOX_TOTALS.snapshot()
+}
+
+/// One process-wide lock around scan-rotate-write (lab.29
+/// lane E integrator): concurrent writers (the portal gate
+/// allows 4) must not each scan the same state and then all
+/// write past the caps. Mock staging only, so serialising
+/// outbox writes process-wide is the named trade-off.
+static OUTBOX_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 /// One outbound message. `body` contains a single-use token link;
 /// treat the whole value as secret material.
 #[derive(Clone)]
@@ -53,6 +120,7 @@ impl std::fmt::Debug for OutboundMail {
 pub struct MockSmtpTransport {
     outbox_dir: Option<PathBuf>,
     captured: Mutex<Vec<OutboundMail>>,
+    counters: OutboxCounters,
 }
 
 impl std::fmt::Debug for MockSmtpTransport {
@@ -73,6 +141,7 @@ impl MockSmtpTransport {
         Self {
             outbox_dir: None,
             captured: Mutex::new(Vec::new()),
+            counters: OutboxCounters::new(),
         }
     }
 
@@ -84,11 +153,18 @@ impl MockSmtpTransport {
         Self {
             outbox_dir: Some(dir),
             captured: Mutex::new(Vec::new()),
+            counters: OutboxCounters::new(),
         }
     }
 
     pub fn outbox_dir(&self) -> Option<&std::path::Path> {
         self.outbox_dir.as_deref()
+    }
+
+    /// (emitted, written, dropped, rotation) for this
+    /// transport's outbox writes; see [`OutboxCounters`].
+    pub fn outbox_counters(&self) -> (u64, u64, u64, u64) {
+        self.counters.snapshot()
     }
 
     /// Snapshot of captured messages, oldest first. Test/staging
@@ -110,7 +186,7 @@ impl MockSmtpTransport {
             }
         }
         if let Some(dir) = &self.outbox_dir {
-            write_outbox_file(dir, &mail)?;
+            write_outbox_file(dir, &mail, &self.counters)?;
         }
         let mut captured = self.captured.lock().unwrap();
         captured.push(mail);
@@ -122,7 +198,55 @@ impl MockSmtpTransport {
     }
 }
 
-fn write_outbox_file(dir: &std::path::Path, mail: &OutboundMail) -> Result<(), BrokerError> {
+fn write_outbox_file(
+    dir: &std::path::Path,
+    mail: &OutboundMail,
+    counters: &OutboxCounters,
+) -> Result<(), BrokerError> {
+    write_outbox_file_capped(
+        dir,
+        mail,
+        MOCK_MAIL_OUTBOX_FILE_CAP,
+        MOCK_MAIL_OUTBOX_BYTE_CAP,
+        counters,
+    )
+}
+
+fn write_outbox_file_capped(
+    dir: &std::path::Path,
+    mail: &OutboundMail,
+    file_cap: usize,
+    byte_cap: u64,
+    counters: &OutboxCounters,
+) -> Result<(), BrokerError> {
+    OutboxCounters::inc(&counters.emitted);
+    OutboxCounters::inc(&OUTBOX_TOTALS.emitted);
+    let result = write_outbox_file_locked(dir, mail, file_cap, byte_cap, counters);
+    match &result {
+        Ok(()) => {
+            OutboxCounters::inc(&counters.written);
+            OutboxCounters::inc(&OUTBOX_TOTALS.written);
+        }
+        Err(_) => {
+            OutboxCounters::inc(&counters.dropped);
+            OutboxCounters::inc(&OUTBOX_TOTALS.dropped);
+        }
+    }
+    result
+}
+
+fn write_outbox_file_locked(
+    dir: &std::path::Path,
+    mail: &OutboundMail,
+    file_cap: usize,
+    byte_cap: u64,
+    counters: &OutboxCounters,
+) -> Result<(), BrokerError> {
+    // Scan-rotate-write is one critical section (lab.29 lane
+    // E integrator): without it, concurrent writers could
+    // each pass the cap check on the same scan and together
+    // write past the file/byte caps.
+    let _write_guard = OUTBOX_WRITE_LOCK.lock().unwrap();
     std::fs::create_dir_all(dir)
         .map_err(|e| BrokerError::Config(format!("mock mail outbox: {e}")))?;
     #[cfg(unix)]
@@ -144,6 +268,59 @@ fn write_outbox_file(dir: &std::path::Path, mail: &OutboundMail) -> Result<(), B
          Content-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
         mail.to, mail.subject, mail.body
     );
+    if content.len() as u64 > byte_cap {
+        return Err(BrokerError::Config(
+            "mock mail outbox: single message exceeds byte cap; refusing".to_string(),
+        ));
+    }
+    // Evict oldest .eml files until the new file fits both
+    // caps (lab.29 lane E). Only regular .eml files count;
+    // symlinks are never followed or deleted here. A scan
+    // failure is fail-closed (lab.29 lane E integrator): an
+    // unreadable directory/entry/metadata refuses the write
+    // and is counted dropped, never treated as empty.
+    {
+        let mut existing: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| BrokerError::Config(format!("mock mail outbox scan: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| BrokerError::Config(format!("mock mail outbox scan: {e}")))?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("eml") {
+                continue;
+            }
+            let meta = entry
+                .metadata()
+                .map_err(|e| BrokerError::Config(format!("mock mail outbox scan: {e}")))?;
+            if meta.is_file() {
+                existing.push((
+                    meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                    meta.len(),
+                    path,
+                ));
+            }
+        }
+        existing.sort();
+        let mut total_bytes: u64 = existing.iter().map(|(_, len, _)| *len).sum();
+        let mut count = existing.len();
+        for (_, len, path) in existing {
+            if count < file_cap && total_bytes + content.len() as u64 <= byte_cap {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                count -= 1;
+                total_bytes = total_bytes.saturating_sub(len);
+                OutboxCounters::inc(&counters.rotation);
+                OutboxCounters::inc(&OUTBOX_TOTALS.rotation);
+            }
+        }
+        if count >= file_cap || total_bytes + content.len() as u64 > byte_cap {
+            return Err(BrokerError::Config(
+                "mock mail outbox: caps reached and eviction failed; refusing".to_string(),
+            ));
+        }
+    }
     // Create with mode 0600 from the first byte (lab.6 pentest:
     // write-then-chmod left a window where the token-bearing file
     // was world-readable under a default umask), and never follow
@@ -159,8 +336,12 @@ fn write_outbox_file(dir: &std::path::Path, mail: &OutboundMail) -> Result<(), B
         .open(&path)
         .map_err(|e| BrokerError::Config(format!("mock mail outbox write: {e}")))?;
     use std::io::Write as _;
-    file.write_all(content.as_bytes())
-        .map_err(|e| BrokerError::Config(format!("mock mail outbox write: {e}")))?;
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        // Never leave a truncated .eml behind on write failure.
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(BrokerError::Config(format!("mock mail outbox write: {e}")));
+    }
     Ok(())
 }
 
@@ -233,6 +414,124 @@ mod tests {
             let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode();
             assert_eq!(dir_mode & 0o777, 0o700);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod outbox_cap_tests {
+    use super::*;
+
+    fn mail() -> OutboundMail {
+        OutboundMail {
+            to: "a@example.com".to_string(),
+            subject: "s".to_string(),
+            body: "b".repeat(200),
+        }
+    }
+
+    /// E3: file + byte caps hold after every write, oldest evicted.
+    #[test]
+    fn outbox_file_and_byte_caps_hold() {
+        let dir = std::env::temp_dir().join(format!("lab29-mail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let counters = OutboxCounters::new();
+        for _ in 0..30 {
+            write_outbox_file_capped(&dir, &mail(), 10, 2_000, &counters).unwrap();
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let meta = entry.metadata().unwrap();
+                count += 1;
+                bytes += meta.len();
+            }
+            assert!(count <= 10, "count {count}");
+            assert!(bytes <= 2_000, "bytes {bytes}");
+        }
+        // Single message over byte cap is refused.
+        assert!(write_outbox_file_capped(&dir, &mail(), 10, 50, &counters).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn disk_eml_count(dir: &std::path::Path) -> u64 {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("eml"))
+            .count() as u64
+    }
+
+    /// E3 integrator: accounting reconciles exactly,
+    /// emitted = retained + dropped + rotation.
+    #[test]
+    fn outbox_accounting_reconciles() {
+        let dir = std::env::temp_dir().join(format!("lab29-mail-acct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let counters = OutboxCounters::new();
+        for _ in 0..30 {
+            write_outbox_file_capped(&dir, &mail(), 10, 100_000, &counters).unwrap();
+        }
+        assert!(write_outbox_file_capped(&dir, &mail(), 10, 50, &counters).is_err());
+        let (emitted, written, dropped, rotation) = counters.snapshot();
+        let retained = disk_eml_count(&dir);
+        assert_eq!((emitted, written, dropped, rotation), (31, 30, 1, 20));
+        assert_eq!(emitted, retained + dropped + rotation);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// E3 integrator: exact byte-cap boundary (at cap
+    /// writes, one byte under refuses and counts dropped).
+    #[test]
+    fn outbox_byte_cap_boundary() {
+        let dir = std::env::temp_dir().join(format!("lab29-mail-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let counters = OutboxCounters::new();
+        write_outbox_file_capped(&dir, &mail(), 10, 100_000, &counters).unwrap();
+        let size = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len();
+        let dir2 = std::env::temp_dir().join(format!("lab29-mail-bound2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        write_outbox_file_capped(&dir2, &mail(), 10, size, &counters).unwrap();
+        assert!(write_outbox_file_capped(&dir2, &mail(), 10, size - 1, &counters).is_err());
+        let (emitted, written, dropped, _) = counters.snapshot();
+        assert_eq!((emitted, written, dropped), (3, 2, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// E3 integrator: concurrent writers cannot race past
+    /// the caps; accounting still reconciles exactly.
+    #[test]
+    fn outbox_concurrent_writers_hold_caps() {
+        let dir = std::env::temp_dir().join(format!("lab29-mail-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let transport = std::sync::Arc::new(MockSmtpTransport::with_outbox_dir(dir.clone()));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let t = transport.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    t.send(mail()).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (emitted, written, dropped, rotation) = transport.outbox_counters();
+        let retained = disk_eml_count(&dir);
+        assert_eq!((emitted, written, dropped), (200, 200, 0));
+        assert!(
+            retained <= MOCK_MAIL_OUTBOX_FILE_CAP as u64,
+            "retained {retained}"
+        );
+        assert_eq!(emitted, retained + dropped + rotation);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

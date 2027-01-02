@@ -10,6 +10,8 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 use tunnello_broker::{
     create_token_record_with_policy, enroll_totp, expires_at_from_ttl,
@@ -2652,6 +2654,16 @@ async fn serve(args: &Args) -> Result<(), String> {
     #[cfg(unix)]
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| format!("cannot register SIGHUP handler: {e}"))?;
+    // Termination handlers registered first for the same
+    // reason (lab.29 lane F): a SIGTERM/SIGINT during startup
+    // queues for the drain instead of hitting the default
+    // terminate disposition.
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("cannot register SIGTERM handler: {e}"))?;
+    #[cfg(unix)]
+    let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| format!("cannot register SIGINT handler: {e}"))?;
     // Validate the admin connection ceiling (and that it has a
     // dashboard to apply to) before opening the token store.
     let admin_max_connections = parse_admin_max_connections_flag(args)?;
@@ -3084,10 +3096,54 @@ async fn serve(args: &Args) -> Result<(), String> {
             }
         })
     };
+    // Termination signals (lab.29 lane F): first SIGINT or
+    // SIGTERM starts the bounded drain; a second one during
+    // drain forces the current phase to cut immediately
+    // (counted in the log line and the drain-cut metric),
+    // while final cleanup still runs exactly once inside
+    // `broker.shutdown()`.
+    let term_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let term_notify = term_notify.clone();
+        let broker = broker.clone();
+        let term_count = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            let mut sigterm = sigterm;
+            #[cfg(unix)]
+            let mut sigint = sigint;
+            loop {
+                #[cfg(unix)]
+                {
+                    tokio::select! {
+                        _ = sigint.recv() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if tokio::signal::ctrl_c().await.is_err() {
+                        break;
+                    }
+                }
+                let n = term_count.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                if n == 1 {
+                    eprintln!(
+                        "tunnello-broker: termination signal count=1, draining (second signal forces cut)"
+                    );
+                    term_notify.notify_one();
+                } else {
+                    eprintln!(
+                        "tunnello-broker: WARNING termination signal count={n}, forcing drain cut"
+                    );
+                    broker.force_shutdown();
+                }
+            }
+        });
+    }
     loop {
         tokio::select! {
-            r = tokio::signal::ctrl_c() => {
-                r.map_err(|e| format!("signal error: {e}"))?;
+            _ = term_notify.notified() => {
                 break;
             }
             _ = async {
@@ -3275,7 +3331,15 @@ fn main() -> ExitCode {
                     .enable_all()
                     .build();
                 match runtime {
-                    Ok(rt) => rt.block_on(serve(&args)),
+                    Ok(rt) => {
+                        let result = rt.block_on(serve(&args));
+                        // Bounded exit (lab.29 lane F): a blocking
+                        // task stuck on a hung store is detached
+                        // after 500 ms instead of holding process
+                        // exit past the shutdown drain budget.
+                        rt.shutdown_timeout(std::time::Duration::from_millis(500));
+                        result
+                    }
                     Err(e) => Err(format!("cannot start runtime: {e}")),
                 }
             }
