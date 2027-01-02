@@ -21,10 +21,16 @@ residual lab.25 + stale download, lab.27 lane C (branch
 siết dạng rửa residual dashboard/portal store đồng bộ + relay
 idle/per-IP, integrator thu hẹp pattern tồn tại khi lane A/B
 landing cổng/trần/deadline, lab.28 lane C (branch
-`lab28-c`, chưa hợp nhất/phát hành) siết dạng rửa residual
-serve poll/audit đường từ chối/domain verify/HA heartbeat/
-audit prune (audit lane B lab.26 mục 3-6, chưa landing trên
-cây lab.27). Mục đích:
+`lab28-c`, hợp nhất vào branch `lab28` chưa merge/phát hành)
+siết dạng rửa residual serve poll/audit đường từ chối/domain
+verify/HA heartbeat/audit prune (audit lane B lab.26 mục 3-6);
+integrator lab.28 thu hẹp pattern tồn tại serve-poll
+spawn_blocking/gated/bỏ-qua-nhịp, heartbeat
+spawn_blocking/single-flight và prune batch/LIMIT/nhả
+mutex/spawn_blocking/single-flight khi lane A/B landing cơ
+chế, giữ cấm tuyệt đối và cấm tính năng chưa có (data_version,
+heartbeat gated/async, prune gated, audit từ chối detached,
+domain verify gated timeout), self-test 448/448. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
@@ -102,7 +108,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.27 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.28 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
