@@ -563,6 +563,24 @@ nhánh đua chưa test động riêng, Pebble/ACME thật BLOCK;
 checker vẫn danh sách đóng cú pháp synonym ngoài danh sách
 vẫn có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME
 thật/CMS giữ nguyên — dòng lab.35 ở cuối bảng.
+Cập nhật lab.38 lane C (2027-01-02, branch `lab38-c` từ
+main `73a1d0e`, chưa hợp nhất/phát hành): siết
+synonym/qualifier tuyệt đối hoá residual/F/D ngoài danh
+sách lab.36 đo đỏ 10/10 lọt ở lab.37 (tấm khiên/đèn cảnh
+báo chống trượt, đã bật, anti-slip sentry on duty,
+deadline-slip beacon lit, dạng không dấu/markdown-split
+citing self-test 1/1, lane F thu dọn sạch sẽ + residual đã
+tan biến, lane D done and dusted + residuals vanished,
+qualifier residual còn mở đã tan biến hết) cộng 3 biến thể
+qualifier abuse vẫn lọt khi đã thêm synonym (still open
+items have vanished, still open have vanished, còn mở nay
+đã tan biến) vào cùng qualifier mẫu số thật + qualifier
+residual còn mở riêng biệt, dạng bounded nêu đúng mẫu số
+thật/residual còn mở vẫn qua (2 ca), self-test 554/554
+(539 + 13 ca chặn + 2 ca qua). QC độc lập lab.37 còn mở
+(chưa chạy). Residual: checker vẫn danh sách đóng cú pháp,
+synonym ngoài danh sách vẫn có thể lọt; BLOCK ký/nhãn
+hiệu/hosted sale/ACME thật/CMS giữ nguyên.
 Cập nhật lab.37 (2027-01-02, branch `lab37` hợp nhất lane F
 `12dcb29` + lane D `21740d2` lên main `defe013`; lane C bị
 execution-risk dừng, worktree tại `defe013` chưa sửa/push,
