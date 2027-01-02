@@ -488,6 +488,53 @@ sau sweep chưa đo riêng, đo đỏ động tiền-F `e6a3566` chưa chạy
 lại; checker vẫn danh sách đóng cú pháp, synonym ngoài danh
 sách vẫn có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME thật/
 CMS giữ nguyên — dòng lab.30 ở cuối bảng.
+Cập nhật lab.31 lane C (2027-01-02, branch `lab31-c` từ main
+`1dac8dc`, chưa hợp nhất/phát hành): vá BLOCK QC độc lập lab.30
+ở qualifier mẫu số của checker chống trượt — thêm biên số hai
+phía nên dạng biên 493/4930 và 4930/493 trồng bị chặn (QC trồng
+491/4910 lọt ở bản 491), hằng số SELF_TEST_CASES tự đối chiếu
+số ca thật, self-test 493/493 (491 + 2 ca biên). Residual:
+checker vẫn danh sách đóng cú pháp, synonym ngoài danh sách vẫn
+có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME thật/CMS giữ
+nguyên.
+Cập nhật lab.31 (2027-01-02, branch `lab31` hợp nhất lane D
+`4f0c608` + lane F `e20ba60` + lane C `292aacd` lên main
+`1dac8dc`; gói vẫn chưa ký `signed=0 signed2=0`): deadline
+sản xuất 10 giây của domain task đo qua HTTP thật (resolver
+treo: `/healthz` 200, verify 503 + Retry-After 5 ở mốc
+9,5–15 giây, counter timeout tăng đúng 1, hồi phục sau khi
+nhả; xanh sẵn trên baseline, chỉ thiếu test), ACME-complete
+mock retry sau issued_mock hết hạn nhận lỗi nêu tên phải
+begin lại (đo đỏ baseline lỗi chung 0/1; không re-issue lặng,
+audit không tăng, token khác không thấy trạng thái hết hạn;
+`cert_not_after = NULL` vẫn lỗi chung, chưa test riêng);
+audit từ chối đang ghi lúc close kế toán đúng ở quiescence
+(đo đỏ baseline phát 40 đối chiếu 41 sai lệch 1, sau vá
+1 hàng DB + coalesce 0 + drop 39 = 40) và slug claim đóng
+tại sweep shutdown (admission xếp hàng sau store treo: lease
+muộn tối đa 1 trên baseline thành 0 sau vá); checker biên số
+493/493, dạng trồng 493/4930 và 4930/493 bị chặn (BLOCK QC
+độc lập lab.30 trồng 491/4910 lọt ở bản 491 đã vá, chờ QC
+độc lập trồng lại trên cây hợp nhất). 682 test workspace
+(676 lab.30 + 2 lane D + 4 lane F), máy thật lamqt-ev TMPDIR
+VeraCrypt 681/682, fail duy nhất flake quota SQLite busy
+VeraCrypt, chạy riêng TMPDIR tmpfs lặp xanh, clippy
+all-targets `-D warnings` + fmt sạch; broker stripped
+5.708.624 B, client 2.281.512 B, acme 2.857.736 B.
+Residual: tối đa 1 hàng audit pending tại lúc shutdown
+return có thể landing sau return (tiến trình thoát ngay thì
+hàng đó mất, dropped metric chưa gồm hàng chưa resolve),
+quota usage flush/session_close audit/lease release của
+cleanup bị cắt vẫn có thể mất hoặc landing muộn (lease
+bound heartbeat stale/TTL 30 giây, owner reclaim sau
+drain-treo chưa đo riêng), admission đã claim trước sweep
+nhưng lease landing sau sweep còn bound bởi rollback chưa
+đo động riêng; D `cert_not_after = NULL` lỗi chung chưa
+test riêng, Pebble/ACME thật vẫn BLOCK; checker vẫn danh
+sách đóng cú pháp, synonym ngoài danh sách vẫn có thể lọt,
+QC độc lập trồng lại BLOCK-1 trên cây hợp nhất còn mở;
+BLOCK ký/nhãn hiệu/hosted sale/ACME thật/CMS giữ nguyên —
+dòng lab.31 ở cuối bảng.
 Tài liệu này là nơi đối
 chiếu cho README + docs người thường tiếng Việt/tiếng Anh; tuyên bố nào không có dòng ở đây thì không được đưa
 vào nội dung công khai.
@@ -612,3 +659,4 @@ miền riêng chưa có kênh cảnh báo); domain trong drill là pending (chư
 | Lab.29 — domain task gate + guard/mail/error-write trần cứng + shutdown drain deadline + refusal audit coalesce (branch `lab29` hợp nhất lane D `3f14fc9`+`72a72b5` + lane E `f827305` + lane F `848556e`+`56791d8` + integrator vá E, từ main lab.28 `e6a3566`; gói vẫn chưa ký `signed=0 signed2=0`): domain verify/ACME-complete cổng 4 đồng thời không hàng đợi, deadline await 10 giây, vượt cổng/quá hạn 503 Retry-After phân biệt guard 20/giờ/khách 429, permit trong blocking task; guard map portal/dashboard `len() <= 10.000` sau mọi thao tác, evict lô mục hết hạn/không khoá/không từ chối cũ nhất, không evict locked/refusing, counter evict/fail-closed, đầy-toàn-khoá thì khoá mới bị coi như đang khoá; mail outbox mock ≤100 file + ≤16 MiB sau mọi lần ghi, khoá quét-xoá-ghi chống race vượt trần, cổng ghi spawn_blocking 4, counter rotation/drop đối soát phát = còn trên đĩa + drop + rotation, quét lỗi fail-closed; spawn error-write công khai trần 256 đầy đóng kết nối + đếm, deadline ghi 5 giây hằng số có tên + counter timeout; shutdown drain từng pha tổng ≤5 giây (listener 1 giây, conn/relay grace 3 giây abort cắt có counter, flush audit 0,5 giây, runtime 0,5 giây), SIGINT/SIGTERM lần hai ép cắt có đếm, relay HTTP/HTTPS/TCP được track; audit quota_refused/auth_lockout/note_anomaly emit không chặn vào hàng coalesce trần 1.024 khoá, worker gated spawn_blocking ghi count/first/last, phát = ghi + coalesce + drop; trần series 379 → 390; checker thu hẹp tồn tại domain gated/deadline + refusal detached cả ba sự kiện, thêm guard chống trượt checkpoint, giữ cấm tuyệt đối | Lane D domain_task_bounded 3/3 + mutation tắt cổng 1/3, tắt deadline 2/3, khôi phục 3/3; lane E guard_cap 2/2 + outbox_cap 1/1, integrator E targeted thêm 5 (full-locked fail-closed + đếm, evict đếm, outbox đối soát/biên byte/race 8 luồng×25) trong targeted hợp nhất 16/16; lane F refusal_audit 4/4 + e2e SIGTERM loopback rc=0 0,053 giây; full workspace máy thật 669/670, fail duy nhất flake quota SQLite busy VeraCrypt, tmpfs 1/1; clippy/fmt sạch; checker self-test 489/489 (sau vá QC
 qualifier residual-còn-mở, bản đầu 471) | Residual: D3 lượt 21/D4 Pebble-idempotent/D5 healthz khi cổng treo chưa đo riêng; evict mục chưa-khoá reset đếm mục đó; đo đỏ động store-treo baseline F + restart x20 chưa chạy lại; shutdown cắt task có thể mất persist cleanup cuối; domain task hoàn thành sau deadline vẫn có thể áp kết quả; checker vẫn danh sách đóng cú pháp; chưa đo Internet/VPS/ARM64 thật/thiết bị thật; BLOCK ký số thật/nhãn hiệu/hosted sale NO-GO/ACME thật/CMS giữ nguyên |
 | Lab.30 — residual D/F + checker mẫu số thật (branch `lab30` hợp nhất lane D `3dd5120` + lane F `2d3f402` từ baseline `9ea367e` lên main `d5991dc`, integrator vá checker; gói vẫn chưa ký `signed=0 signed2=0`): D4 complete_acme_mock idempotent khi đã issued_mock chưa hết hạn (retry + double-complete đồng thời cùng Ok, không re-issue/audit lần hai), D3/D5/D6 đo HTTP thật (429+Retry-After 3600 lượt 21/22, cổng đầy 503+Retry-After 5, healthz 200 khi resolver treo, counter rejected/timeout đúng và không reset); F sweep slug task bị cắt vào freeze trước final persist, persist lock tách store merge, final persist deadline 500 ms spawn_blocking, audit coalescer gate chặn ghi muộn sau drop cho entry chưa bắt đầu; checker qualifier tồn tại đòi đúng SELF_TEST_CASES=491, self-test tự đối chiếu số ca thật | Lane D targeted 9/9 (đo đỏ D4 0/1 baseline), lane F targeted 3/3 + unit refusal_audit 5/5 + hồi quy slug_freeze 5/5 + store_hang 1/1 (đo đỏ store treo toàn drain 10,01 giây baseline → 3,52 giây sau vá, F-R8 0,66 giây, restart x20 xanh); integrator full workspace máy thật TMPDIR VeraCrypt 675/676, fail duy nhất flake quota SQLite busy VeraCrypt, tmpfs 1/1 (676 = 670+2+4), clippy/fmt sạch, checker self-test 491/491 gồm ca trồng mẫu số giả 1/1 + 999/999 bị chặn; broker stripped 5.705.552 B, client 2.281.512 B, acme 2.857.736 B | Residual: D deadline 10 giây HTTP chưa đo, retry issued_mock hết hạn chưa test riêng, ACME/Pebble thật BLOCK; F 1 entry audit mid-write có thể landing sau đếm drop, quota flush/session_close/lease của cleanup bị cắt có thể mất, owner reclaim sau drain-treo + admission sau sweep chưa đo, đo đỏ tiền-F chưa chạy lại; checker danh sách đóng cú pháp; chưa đo Internet/VPS/ARM64 thật/thiết bị thật; BLOCK ký số thật/nhãn hiệu/hosted sale NO-GO/ACME thật/CMS giữ nguyên |
+| Lab.31 — residual D/F + checker biên số (branch `lab31` hợp nhất lane D `4f0c608` + lane F `e20ba60` + lane C `292aacd` lên main `1dac8dc`; gói vẫn chưa ký `signed=0 signed2=0`): deadline sản xuất 10 giây domain task đo HTTP thật (503 + Retry-After 5, healthz 200, timeout counter +1, hồi phục), issued_mock hết hạn lỗi nêu tên phải begin lại (NULL vẫn lỗi chung), audit đang ghi lúc close kế toán sai lệch 1 thành 0 ở quiescence (1 hàng pending tại return còn có thể landing sau), slug claims đóng tại sweep (lease muộn sau sweep 1 thành 0), checker 493/493 dạng biên 493/4930 + 4930/493 trồng bị chặn, QC trồng lại còn mở | 682 test workspace (681/682 VeraCrypt, flake quota SQLite busy, tmpfs lặp xanh), clippy/fmt sạch, broker 5.708.624 B client 2.281.512 B acme 2.857.736 B | Residual: 1 hàng audit pending sau return, quota flush/session_close/lease cleanup bị cắt, cert_not_after NULL chưa test riêng, checker synonym ngoài danh sách, BLOCK ký/nhãn hiệu/hosted/ACME/CMS giữ nguyên |

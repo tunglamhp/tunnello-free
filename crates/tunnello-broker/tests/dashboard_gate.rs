@@ -382,6 +382,7 @@ async fn portal_flood_under_store_hang_keeps_healthz_and_fails_closed() {
 /// self-release so a failing test cannot hang the suite.
 struct HangingResolver {
     entered: AtomicUsize,
+    exited: AtomicUsize,
     released: Mutex<bool>,
     cvar: Condvar,
 }
@@ -399,6 +400,8 @@ impl HangingResolver {
             let (guard, _) = self.cvar.wait_timeout(released, left).unwrap();
             released = guard;
         }
+        drop(released);
+        self.exited.fetch_add(1, Ordering::SeqCst);
     }
 
     fn release(&self) {
@@ -452,6 +455,7 @@ async fn healthz_and_counters_survive_saturated_domain_gate_then_recover() {
         .expect("register domain");
     let resolver = Arc::new(HangingResolver {
         entered: AtomicUsize::new(0),
+        exited: AtomicUsize::new(0),
         released: Mutex::new(false),
         cvar: Condvar::new(),
     });
@@ -553,6 +557,152 @@ async fn healthz_and_counters_survive_saturated_domain_gate_then_recover() {
         "gate-rejected counter not reset by recovery"
     );
     assert_eq!(timeouts_after, 0, "timeout counter unchanged by recovery");
+    assert_eq!(health_after.status, 200, "healthz after recovery");
+    broker.shutdown().await;
+}
+
+/// Lab.31 D residual (a): the production 10 s domain-task
+/// deadline over real HTTP. One verify parks in a hanging
+/// resolver past the deadline: the caller must get 503 +
+/// Retry-After 5 at ~10 s (not earlier, not queued forever),
+/// `/healthz` stays prompt while parked, the timeout counter
+/// increments exactly once (gate-rejected stays 0), and after
+/// the resolver recovers a new verify completes with the
+/// counter unchanged. This measures the real production
+/// deadline; no shortened test deadline is injected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn domain_task_production_deadline_times_out_over_http_then_recovers() {
+    let store = TokenStore::open_in_memory().expect("store");
+    let (token, _raw) = store
+        .create_token(NewToken {
+            slug: Some("shop-a".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .expect("token");
+    store
+        .register_domain(
+            &token.id,
+            "shop.example.com",
+            VerificationMethod::Txt,
+            "tunnels.example.net",
+        )
+        .expect("register domain");
+    let resolver = Arc::new(HangingResolver {
+        entered: AtomicUsize::new(0),
+        exited: AtomicUsize::new(0),
+        released: Mutex::new(false),
+        cvar: Condvar::new(),
+    });
+    let mut dashboard = DashboardConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        hash_admin_password(ADMIN_PASSWORD).unwrap(),
+    );
+    dashboard.demo_label = true;
+    let broker: BrokerHandle = start_broker(BrokerConfig {
+        tokens: vec![token.clone()],
+        store: Some(store),
+        dashboard: Some(dashboard),
+        base_domain: "tunnels.example.net".to_string(),
+        dns_resolver: Some(resolver.clone()),
+        ..BrokerConfig::default()
+    })
+    .await
+    .expect("broker starts");
+    let admin = broker.admin_addr().expect("admin listener");
+    let (cookie, csrf) = admin_login(admin).await;
+    let form = form_encode(&[
+        ("csrf", &csrf),
+        ("token_id", &token.id),
+        ("domain", "shop.example.com"),
+    ]);
+
+    // One verify parks in the hanging resolver.
+    let started = Instant::now();
+    let hanging = {
+        let cookie = cookie.clone();
+        let form = form.clone();
+        tokio::spawn(async move {
+            http(admin, "POST", "/domains/verify", Some(&cookie), Some(&form)).await
+        })
+    };
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while resolver.entered.load(Ordering::SeqCst) < 1 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "domain task entered resolver"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Health stays prompt while the task is parked.
+    let health_started = Instant::now();
+    let health = http(admin, "GET", "/healthz", None, None).await;
+    let health_elapsed = health_started.elapsed();
+    assert_eq!(health.status, 200, "healthz while domain task parked");
+    assert!(
+        health_elapsed < Duration::from_secs(2),
+        "healthz must stay prompt; took {health_elapsed:?}"
+    );
+
+    // The parked verify answers at the production deadline.
+    let timed_out = hanging.await.expect("hanging verify task");
+    let elapsed = started.elapsed();
+    assert_eq!(timed_out.status, 503, "deadline answers 503");
+    assert_eq!(timed_out.header("retry-after"), Some("5"));
+    assert!(
+        elapsed >= Duration::from_millis(9_500),
+        "must wait for the 10 s production deadline; took {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "must answer at the deadline, not hang; took {elapsed:?}"
+    );
+
+    let metrics = http(admin, "GET", "/metrics", None, None).await;
+    assert_eq!(
+        metric_value(&metrics.body, "tunnello_domain_task_timeout_total "),
+        1,
+        "timeout counter increments exactly once over real HTTP"
+    );
+    assert_eq!(
+        metric_value(&metrics.body, "tunnello_domain_task_gate_rejected_total "),
+        0,
+        "deadline is not a gate rejection"
+    );
+
+    // Recover: release the resolver, wait for the blocking task
+    // to truly finish (permit freed), then verify again.
+    resolver.release();
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while resolver.exited.load(Ordering::SeqCst) < 1 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "blocking task finished after release"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // The mismatch path may consult the resolver again after the
+    // first lookup returns; give the blocking task a bounded
+    // moment to drop its gate permit before the recovery call.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let recovery = http(admin, "POST", "/domains/verify", Some(&cookie), Some(&form)).await;
+    assert_eq!(
+        recovery.status, 400,
+        "verify completes as DNS mismatch after recovery"
+    );
+    let metrics = http(admin, "GET", "/metrics", None, None).await;
+    assert_eq!(
+        metric_value(&metrics.body, "tunnello_domain_task_timeout_total "),
+        1,
+        "timeout counter not reset by recovery"
+    );
+    assert_eq!(
+        metric_value(&metrics.body, "tunnello_domain_task_gate_rejected_total "),
+        0,
+        "recovery verify was not gate-rejected"
+    );
+    let health_after = http(admin, "GET", "/healthz", None, None).await;
     assert_eq!(health_after.status, 200, "healthz after recovery");
     broker.shutdown().await;
 }

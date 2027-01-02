@@ -3732,6 +3732,24 @@ impl TokenStore {
         }))
     }
 
+    /// True when this token's domain holds an `issued_mock`
+    /// whose mock validity has already ended (lab.31 D): the
+    /// retry error names the expiry and the fresh `begin`
+    /// instead of the generic no-pending-challenge error, so a
+    /// caller is never left guessing whether it must re-begin.
+    /// Another token's row, a revoked row, or a non-issued row
+    /// is not expiry evidence and stays generic.
+    fn expired_issued_mock(&self, token_id: &str, domain: &str) -> Result<bool, BrokerError> {
+        let now = now_unix_secs();
+        Ok(self.get_domain(domain)?.is_some_and(|row| {
+            row.token_id == token_id
+                && !row.is_revoked()
+                && row.status == DomainStatus::Verified
+                && row.cert_status == CertStatus::IssuedMock
+                && matches!(row.cert_not_after, Some(not_after) if not_after <= now)
+        }))
+    }
+
     /// Complete a mock ACME challenge. DNS-01 is checked through the
     /// resolver; HTTP-01 through the injected fetcher (absent fetcher
     /// fails honestly). Success stamps `issued_mock` — never a real
@@ -3742,8 +3760,10 @@ impl TokenStore {
     /// landed late, or a concurrent second completion of the same
     /// challenge, observes the same unexpired `issued_mock` row as
     /// success — no re-issue, no second audit row. An expired
-    /// `issued_mock`, a failed challenge, or another token's row
-    /// still errors, so a fresh `begin` is required there.
+    /// `issued_mock` errors by name (lab.31 D: never returned as
+    /// success, never silently re-issued) and a failed challenge
+    /// or another token's row still errors generically, so a
+    /// fresh `begin` is required there.
     pub fn complete_acme_mock(
         &self,
         token_id: &str,
@@ -3776,6 +3796,12 @@ impl TokenStore {
         let Some((type_raw, token, key_authorization, txt_value, expires_at)) = challenge else {
             if let Some(row) = self.issued_mock_row(token_id, &domain)? {
                 return Ok(row);
+            }
+            if self.expired_issued_mock(token_id, &domain)? {
+                return Err(BrokerError::Store(
+                    "custom domain: issued_mock certificate expired; begin a new ACME challenge"
+                        .into(),
+                ));
             }
             return Err(BrokerError::Store(
                 "custom domain: no pending ACME challenge for this domain and token".into(),
@@ -3816,6 +3842,12 @@ impl TokenStore {
             // observe its issued_mock instead of erroring (D4).
             if let Some(row) = self.issued_mock_row(token_id, &domain)? {
                 return Ok(row);
+            }
+            if self.expired_issued_mock(token_id, &domain)? {
+                return Err(BrokerError::Store(
+                    "custom domain: issued_mock certificate expired; begin a new ACME challenge"
+                        .into(),
+                ));
             }
             return Err(BrokerError::Store(
                 "custom domain: challenge changed during completion".into(),
