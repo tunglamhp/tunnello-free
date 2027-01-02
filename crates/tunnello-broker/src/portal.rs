@@ -230,6 +230,42 @@ struct PortalSession {
 /// every slot is locked/refusing rather than evicting one.
 pub(crate) const GUARD_MAP_CAP: usize = 10_000;
 
+/// Concurrent detached mock-mail outbox writes cap (lab.29
+/// lane E): excess issuance is refused and audited instead of
+/// spawning unbounded blocking writes.
+pub(crate) const MAX_MAIL_SEND_TASKS: usize = 4;
+
+/// Guard-map eviction / fail-closed counters (lab.29 lane E
+/// integrator). Process totals, aggregate only (no key ever
+/// recorded); synced into `/metrics` at scrape time. Evicted
+/// counts every entry removed to stay under the cap (expired
+/// retain + oldest-first batch, portal and dashboard maps).
+/// Fail-closed counts admissions and failure-records refused
+/// because every slot was locked/refusing: the named
+/// behaviour is that a new key is then treated as locked
+/// (`guard_locked` / dashboard `login_locked`) until a slot
+/// frees, never silently unrecorded-and-allowed.
+static GUARD_MAP_EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GUARD_MAP_FAIL_CLOSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn guard_map_counters() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        GUARD_MAP_EVICTED.load(Ordering::Relaxed),
+        GUARD_MAP_FAIL_CLOSED.load(Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn note_guard_evicted(n: usize) {
+    if n > 0 {
+        GUARD_MAP_EVICTED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn note_guard_fail_closed() {
+    GUARD_MAP_FAIL_CLOSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[derive(Default)]
 struct GuardEntry {
     failures: Vec<Instant>,
@@ -305,7 +341,9 @@ impl PortalState {
             passkey_ceremonies: crate::portal_webauthn::CeremonyStore::default(),
             passkey_start_guard: Mutex::new(HashMap::new()),
             token_create_lock: Mutex::new(()),
-            mail_send_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            mail_send_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_MAIL_SEND_TASKS,
+            )),
             next_seq: std::sync::atomic::AtomicU64::new(1),
             dummy_hash: dummy,
             login_policy,
@@ -390,13 +428,23 @@ impl PortalState {
         guard: &Mutex<HashMap<K, GuardEntry>>,
         key: &K,
     ) -> bool {
-        guard
-            .lock()
-            .unwrap()
-            .get(key)
-            .and_then(|e| e.locked_until)
-            .map(|until| until > Instant::now())
-            .unwrap_or(false)
+        let guard = guard.lock().unwrap();
+        let now = Instant::now();
+        match guard.get(key) {
+            Some(entry) => entry.locked_until.map(|until| until > now).unwrap_or(false),
+            // Full-locked fail-closed (lab.29 lane E
+            // integrator): when every slot is locked, a new
+            // key is treated as locked until a slot frees,
+            // instead of being allowed with its failures
+            // silently unrecorded. The scan only runs when
+            // the map is at cap.
+            None => {
+                guard.len() >= GUARD_MAP_CAP
+                    && guard
+                        .values()
+                        .all(|e| e.locked_until.map(|u| u > now).unwrap_or(false))
+            }
+        }
     }
 
     fn login_locked(&self, ip: IpAddr, username: &str) -> bool {
@@ -404,29 +452,35 @@ impl PortalState {
             || Self::guard_locked(&self.login_guard_user, &username.to_string())
     }
 
-    fn record_login_failure(&self, ip: IpAddr, username: &str) {
-        Self::record_guard_failure(&self.login_guard, ip, self.login_policy);
-        Self::record_guard_failure(
+    /// Returns false when a failure could not be recorded
+    /// because its map was full-locked (counted fail-closed;
+    /// the key is treated as locked by `guard_locked`).
+    fn record_login_failure(&self, ip: IpAddr, username: &str) -> bool {
+        let ip_recorded = Self::record_guard_failure(&self.login_guard, ip, self.login_policy);
+        let user_recorded = Self::record_guard_failure(
             &self.login_guard_user,
             username.to_string(),
             self.login_policy,
         );
+        ip_recorded && user_recorded
     }
 
     fn record_guard_failure<K: std::hash::Hash + Eq + Clone>(
         guard: &Mutex<HashMap<K, GuardEntry>>,
         key: K,
         policy: LoginPolicy,
-    ) {
+    ) -> bool {
         let mut guard = guard.lock().unwrap();
         if !guard.contains_key(&key) && guard.len() >= GUARD_MAP_CAP {
             let now = Instant::now();
+            let before = guard.len();
             guard.retain(|_, e| {
                 e.locked_until.map(|u| u > now).unwrap_or(false)
                     || e.failures
                         .iter()
                         .any(|t| now.duration_since(*t) < policy.window)
             });
+            note_guard_evicted(before - guard.len());
             // Evict non-locked entries in one batch (oldest
             // failure first, down to cap-1000 so churn is
             // amortised, not O(n^2)); never evict locked.
@@ -441,10 +495,16 @@ impl PortalState {
                     if guard.len() < GUARD_MAP_CAP - 999 {
                         break;
                     }
-                    guard.remove(&k);
+                    if guard.remove(&k).is_some() {
+                        note_guard_evicted(1);
+                    }
                 }
                 if guard.len() >= GUARD_MAP_CAP {
-                    return;
+                    // Full-locked: counted, and `guard_locked`
+                    // treats the new key as locked. Never a
+                    // silent unrecorded failure.
+                    note_guard_fail_closed();
+                    return false;
                 }
             }
         }
@@ -465,6 +525,7 @@ impl PortalState {
             entry.lock_level = entry.lock_level.saturating_add(1);
             entry.failures.clear();
         }
+        true
     }
 
     fn record_login_success(&self, ip: IpAddr, username: &str) {
@@ -483,7 +544,9 @@ impl PortalState {
         let mut guard = guard.lock().unwrap();
         let now = Instant::now();
         if !guard.contains_key(&key) && guard.len() >= GUARD_MAP_CAP {
+            let before = guard.len();
             guard.retain(|_, v| v.iter().any(|t| now.duration_since(*t) < window));
+            note_guard_evicted(before - guard.len());
             // Evict non-refusing entries in one batch (count
             // below max, oldest activity first, down to
             // cap-1000 so churn is amortised); never evict an
@@ -505,9 +568,12 @@ impl PortalState {
                     if guard.len() < GUARD_MAP_CAP - 999 {
                         break;
                     }
-                    guard.remove(&k);
+                    if guard.remove(&k).is_some() {
+                        note_guard_evicted(1);
+                    }
                 }
                 if guard.len() >= GUARD_MAP_CAP {
+                    note_guard_fail_closed();
                     return false;
                 }
             }
@@ -4586,5 +4652,61 @@ mod guard_cap_tests {
             !PortalState::admit(&guard, "victim".to_string(), 20, Duration::from_secs(3600)),
             "victim guard must not be reset by churn eviction"
         );
+    }
+
+    /// E1 integrator: a full-locked map refuses to record a
+    /// new key's failure, counts it fail-closed, and treats
+    /// the new key as locked (never silently unrecorded).
+    #[test]
+    fn full_locked_map_fails_closed_and_counts() {
+        let guard: Mutex<HashMap<String, GuardEntry>> = Mutex::new(HashMap::new());
+        {
+            let mut map = guard.lock().unwrap();
+            for i in 0..GUARD_MAP_CAP {
+                map.insert(
+                    format!("locked{i}"),
+                    GuardEntry {
+                        failures: Vec::new(),
+                        locked_until: Some(Instant::now() + Duration::from_secs(3600)),
+                        lock_level: 1,
+                    },
+                );
+            }
+        }
+        let (_, fail_closed_before) = guard_map_counters();
+        let recorded = PortalState::record_guard_failure(
+            &guard,
+            "new-key".to_string(),
+            LoginPolicy::default(),
+        );
+        assert!(!recorded, "full-locked failure record must refuse");
+        assert_eq!(guard.lock().unwrap().len(), GUARD_MAP_CAP);
+        assert!(!guard.lock().unwrap().contains_key("new-key"));
+        let (_, fail_closed_after) = guard_map_counters();
+        assert!(
+            fail_closed_after > fail_closed_before,
+            "fail-closed refusal must be counted"
+        );
+        assert!(
+            PortalState::guard_locked(&guard, &"new-key".to_string()),
+            "new key must be treated as locked while map is full-locked"
+        );
+        assert!(PortalState::guard_locked(&guard, &"locked0".to_string()));
+    }
+
+    /// E1 integrator: eviction under churn is counted.
+    #[test]
+    fn eviction_under_churn_is_counted() {
+        let guard: Mutex<HashMap<String, Vec<Instant>>> = Mutex::new(HashMap::new());
+        let (evicted_before, _) = guard_map_counters();
+        for i in 0..(GUARD_MAP_CAP + 5_000) {
+            PortalState::admit(&guard, format!("c{i}"), 20, Duration::from_secs(3600));
+        }
+        let (evicted_after, _) = guard_map_counters();
+        assert!(
+            evicted_after >= evicted_before + 1_000,
+            "batch eviction must be counted: {evicted_before} -> {evicted_after}"
+        );
+        assert!(guard.lock().unwrap().len() <= GUARD_MAP_CAP);
     }
 }

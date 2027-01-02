@@ -876,11 +876,20 @@ impl DashboardState {
 
     fn login_locked(&self, ip: IpAddr) -> bool {
         let guard = self.login_guard.lock().unwrap();
-        guard
-            .get(&ip)
-            .and_then(|e| e.locked_until)
-            .map(|until| until > Instant::now())
-            .unwrap_or(false)
+        let now = Instant::now();
+        match guard.get(&ip) {
+            Some(entry) => entry.locked_until.map(|until| until > now).unwrap_or(false),
+            // Full-locked fail-closed (lab.29 lane E
+            // integrator), same named behaviour as the portal
+            // guard: a new key is treated as locked while
+            // every slot is locked.
+            None => {
+                guard.len() >= crate::portal::GUARD_MAP_CAP
+                    && guard
+                        .values()
+                        .all(|e| e.locked_until.map(|u| u > now).unwrap_or(false))
+            }
+        }
     }
 
     /// Record a failed login; returns true when this failure started
@@ -890,12 +899,14 @@ impl DashboardState {
         let mut guard = self.login_guard.lock().unwrap();
         if !guard.contains_key(&ip) && guard.len() >= crate::portal::GUARD_MAP_CAP {
             let now = Instant::now();
+            let before = guard.len();
             guard.retain(|_, e| {
                 e.locked_until.map(|u| u > now).unwrap_or(false)
                     || e.failures
                         .iter()
                         .any(|t| now.duration_since(*t) < policy.window)
             });
+            crate::portal::note_guard_evicted(before - guard.len());
             if guard.len() >= crate::portal::GUARD_MAP_CAP {
                 let mut candidates: Vec<(Option<Instant>, IpAddr)> = guard
                     .iter()
@@ -907,9 +918,16 @@ impl DashboardState {
                     if guard.len() < crate::portal::GUARD_MAP_CAP - 999 {
                         break;
                     }
-                    guard.remove(&k);
+                    if guard.remove(&k).is_some() {
+                        crate::portal::note_guard_evicted(1);
+                    }
                 }
                 if guard.len() >= crate::portal::GUARD_MAP_CAP {
+                    // Full-locked: counted fail-closed; the
+                    // new key is treated as locked by
+                    // `login_locked`, never silently allowed
+                    // with an unrecorded failure.
+                    crate::portal::note_guard_fail_closed();
                     return false;
                 }
             }

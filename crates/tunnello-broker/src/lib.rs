@@ -1378,6 +1378,9 @@ pub(crate) struct BrokerState {
     /// (lab.29 lane F): quota_refused/auth_lockout no longer
     /// write synchronously while a handshake permit is held.
     refusal_audit: Arc<RefusalAuditCoalescer>,
+    /// Second termination signal: cut the current drain
+    /// phase immediately (counted/logged by the caller).
+    force_drain: AtomicBool,
     /// Set when shutdown begins: no new slug claims after this point.
     shutting_down: AtomicBool,
     /// Broker shutdown signal, cloned per connection so a connection
@@ -1552,17 +1555,22 @@ where
 /// coalesce, so a flood of one refusal kind is one row.
 pub(crate) const REFUSAL_AUDIT_QUEUE_CAP: usize = 1_024;
 
-/// Shutdown drain budgets (lab.29 lane F): listener tasks are
-/// aborted and awaited within LISTENER_DRAIN_DEADLINE total,
-/// then connection + relay tasks get CONN_DRAIN_GRACE to
-/// finish cleanup before the rest are cut (aborted) and
-/// counted. Shutdown therefore returns within roughly the
-/// sum, even with a hung store, instead of awaiting a stuck
-/// connection task forever. Cut tasks may lose their final
-/// cleanup persist; the freeze table is still persisted by
-/// shutdown itself afterwards.
-pub(crate) const LISTENER_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
+/// Shutdown drain budgets (lab.29 lane F), per phase, sum
+/// <= 5 s: listener tasks aborted and awaited within
+/// LISTENER_DRAIN_DEADLINE, connection + relay tasks get
+/// CONN_DRAIN_GRACE to finish cleanup before the rest are
+/// cut (aborted) and counted, then the refusal-audit queue
+/// gets AUDIT_FLUSH_DEADLINE before its remainder is counted
+/// as dropped. The final slug-freeze persist after these
+/// phases is a separate named step (small file write), not
+/// hidden inside the sum. A second termination signal sets
+/// the force flag and cuts the current phase immediately
+/// (counted, logged); final cleanup still runs exactly once.
+/// Cut tasks may lose their final cleanup persist; the
+/// freeze table is still persisted by shutdown itself.
+pub(crate) const LISTENER_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
 pub(crate) const CONN_DRAIN_GRACE: Duration = Duration::from_secs(3);
+pub(crate) const AUDIT_FLUSH_DEADLINE: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(crate) struct CoalescedAudit {
@@ -1575,30 +1583,61 @@ pub(crate) struct CoalescedAudit {
 }
 
 /// Bounded coalescing queue for refusal-path audit events
-/// (lab.29 lane F). Accounting invariant, exact per unit:
+/// (lab.29 lane F). Accounting invariant, exact per unit at
+/// quiescence (queue empty, nothing in flight):
 /// emitted = written + coalesced + dropped, where written
-/// counts events carried by rows the worker persisted.
-type RefusalAuditKey = (String, Option<String>, String);
-
+/// counts persisted rows (the first event of each row),
+/// coalesced counts extra events merged into a row, and
+/// dropped counts events never persisted. A failed or
+/// shutdown-abandoned row transfers its coalesced extras to
+/// dropped, so the invariant survives failures too. While
+/// rows are queued/in flight the missing term is exactly
+/// those row carriers.
 pub(crate) struct RefusalAuditCoalescer {
-    queue: Mutex<HashMap<RefusalAuditKey, CoalescedAudit>>,
+    inner: Mutex<RefusalAuditInner>,
     worker_running: AtomicBool,
+    state: Mutex<Option<std::sync::Weak<BrokerState>>>,
     pub emitted: AtomicU64,
     pub coalesced: AtomicU64,
     pub dropped: AtomicU64,
     pub written: AtomicU64,
 }
 
+struct RefusalAuditInner {
+    queue: HashMap<(String, Option<String>, String), CoalescedAudit>,
+    inflight_rows: usize,
+    inflight_events: u64,
+    closed: bool,
+}
+
 impl RefusalAuditCoalescer {
     pub(crate) fn new() -> Self {
         Self {
-            queue: Mutex::new(HashMap::new()),
+            inner: Mutex::new(RefusalAuditInner {
+                queue: HashMap::new(),
+                inflight_rows: 0,
+                inflight_events: 0,
+                closed: false,
+            }),
             worker_running: AtomicBool::new(false),
+            state: Mutex::new(None),
             emitted: AtomicU64::new(0),
             coalesced: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             written: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn set_state(&self, state: std::sync::Weak<BrokerState>) {
+        *self.state.lock().unwrap() = Some(state);
+    }
+
+    pub(crate) fn state(&self) -> Option<Arc<BrokerState>> {
+        self.state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade())
     }
 
     /// Non-blocking emit. Returns true when a worker must be
@@ -1612,16 +1651,20 @@ impl RefusalAuditCoalescer {
             detail.to_string(),
         );
         {
-            let mut queue = self.queue.lock().unwrap();
-            if let Some(entry) = queue.get_mut(&key) {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                return false;
+            }
+            if let Some(entry) = inner.queue.get_mut(&key) {
                 entry.count += 1;
                 entry.last_unix = now;
                 self.coalesced.fetch_add(1, Ordering::SeqCst);
-            } else if queue.len() >= REFUSAL_AUDIT_QUEUE_CAP {
+            } else if inner.queue.len() >= REFUSAL_AUDIT_QUEUE_CAP {
                 self.dropped.fetch_add(1, Ordering::SeqCst);
                 return false;
             } else {
-                queue.insert(
+                inner.queue.insert(
                     key.clone(),
                     CoalescedAudit {
                         event: key.0.clone(),
@@ -1638,12 +1681,78 @@ impl RefusalAuditCoalescer {
     }
 
     pub(crate) fn take_all(&self) -> Vec<CoalescedAudit> {
-        let mut queue = self.queue.lock().unwrap();
-        queue.drain().map(|(_, v)| v).collect()
+        let mut inner = self.inner.lock().unwrap();
+        let entries: Vec<CoalescedAudit> = inner.queue.drain().map(|(_, v)| v).collect();
+        inner.inflight_rows += entries.len();
+        inner.inflight_events += entries.iter().map(|e| e.count).sum::<u64>();
+        entries
     }
 
     pub(crate) fn queued_len(&self) -> usize {
-        self.queue.lock().unwrap().len()
+        self.inner.lock().unwrap().queue.len()
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        !self.worker_running.load(Ordering::SeqCst)
+            && inner.queue.is_empty()
+            && inner.inflight_rows == 0
+    }
+
+    /// Worker persisted one row of `count` events. Returns
+    /// false when shutdown already counted the row dropped
+    /// (the write may still have landed; accounting stays
+    /// exact and the row is never double-counted).
+    pub(crate) fn mark_written(&self, count: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.inflight_rows = inner.inflight_rows.saturating_sub(1);
+        inner.inflight_events = inner.inflight_events.saturating_sub(count);
+        if inner.closed {
+            return false;
+        }
+        self.written.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// Worker failed to persist one row of `count` events:
+    /// its coalesced extras transfer to dropped.
+    pub(crate) fn mark_failed(&self, count: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.inflight_rows = inner.inflight_rows.saturating_sub(1);
+        inner.inflight_events = inner.inflight_events.saturating_sub(count);
+        if inner.closed {
+            return false;
+        }
+        self.coalesced.fetch_sub(count - 1, Ordering::SeqCst);
+        self.dropped.fetch_add(count, Ordering::SeqCst);
+        true
+    }
+
+    /// Shutdown close: every queued/in-flight event that was
+    /// not confirmed written is counted dropped (coalesced
+    /// extras transfer). Returns events newly counted
+    /// dropped. Idempotent; later emits drop counted.
+    pub(crate) fn close_count_dropped(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return 0;
+        }
+        inner.closed = true;
+        let mut added = 0u64;
+        let mut extras = 0u64;
+        for entry in inner.queue.drain().map(|(_, v)| v) {
+            added += entry.count;
+            extras += entry.count - 1;
+        }
+        added += inner.inflight_events;
+        extras += inner
+            .inflight_events
+            .saturating_sub(inner.inflight_rows as u64);
+        inner.inflight_rows = 0;
+        inner.inflight_events = 0;
+        self.coalesced.fetch_sub(extras, Ordering::SeqCst);
+        self.dropped.fetch_add(added, Ordering::SeqCst);
+        added
     }
 
     /// Worker exit handshake: clear running, then report
@@ -1656,13 +1765,19 @@ impl RefusalAuditCoalescer {
             false
         }
     }
+
+    pub(crate) fn worker_abandoned(&self) {
+        self.worker_running.store(false, Ordering::SeqCst);
+    }
 }
 
-/// Await tasks until `deadline`; abort and count the rest.
-/// Returns how many were cut.
+/// Await tasks until `deadline` or the force flag (second
+/// termination signal); abort and count the rest. Returns
+/// how many were cut.
 pub(crate) async fn drain_tasks_bounded(
     mut tasks: Vec<JoinHandle<()>>,
     deadline: Duration,
+    force: &AtomicBool,
 ) -> usize {
     let start = std::time::Instant::now();
     loop {
@@ -1670,7 +1785,7 @@ pub(crate) async fn drain_tasks_bounded(
         if tasks.is_empty() {
             return 0;
         }
-        if start.elapsed() >= deadline {
+        if start.elapsed() >= deadline || force.load(Ordering::SeqCst) {
             let cut = tasks.len();
             for task in tasks {
                 task.abort();
@@ -1732,70 +1847,68 @@ impl BrokerState {
     /// thread, so a hung store never holds a handshake permit
     /// or delays the refusal response. Coalesced rows carry
     /// `count=N first=.. last=..` in the detail.
-    pub(crate) fn audit_refusal(
-        self: &Arc<Self>,
-        event: &str,
-        token_id: Option<&str>,
-        detail: &str,
-    ) {
-        let before_coalesced = self.refusal_audit.coalesced.load(Ordering::SeqCst);
+    pub(crate) fn audit_refusal(&self, event: &str, token_id: Option<&str>, detail: &str) {
         let before_dropped = self.refusal_audit.dropped.load(Ordering::SeqCst);
         let start_worker = self.refusal_audit.emit(event, token_id, detail);
-        if self.refusal_audit.coalesced.load(Ordering::SeqCst) > before_coalesced {
-            self.metrics.inc_refusal_audit_coalesced();
+        let dropped_now = self.refusal_audit.dropped.load(Ordering::SeqCst) - before_dropped;
+        if dropped_now > 0 {
+            self.metrics.inc_refusal_audit_dropped_by(dropped_now);
         }
-        if self.refusal_audit.dropped.load(Ordering::SeqCst) > before_dropped {
-            self.metrics.inc_refusal_audit_dropped();
+        if !start_worker {
+            return;
         }
-        if start_worker {
-            let state = self.clone();
-            tokio::spawn(async move {
-                loop {
-                    let entries = state.refusal_audit.take_all();
-                    if entries.is_empty() {
-                        if state.refusal_audit.worker_idle() {
-                            continue;
-                        }
-                        break;
+        let Some(state) = self.refusal_audit.state() else {
+            self.refusal_audit.worker_abandoned();
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            // No runtime here (sync caller): rows stay queued
+            // for the next emit inside the runtime, or are
+            // counted dropped at shutdown close.
+            self.refusal_audit.worker_abandoned();
+            return;
+        }
+        tokio::spawn(async move {
+            loop {
+                let entries = state.refusal_audit.take_all();
+                if entries.is_empty() {
+                    if state.refusal_audit.worker_idle() {
+                        continue;
                     }
-                    for entry in entries {
-                        let detail = if entry.count > 1 {
-                            format!(
-                                "{} count={} first={} last={}",
-                                entry.detail, entry.count, entry.first_unix, entry.last_unix
-                            )
-                        } else {
-                            entry.detail.clone()
-                        };
-                        let count = entry.count;
-                        let gate = state.admission_semaphore.clone();
-                        let blocking = state.clone();
-                        let joined = async {
-                            let _permit = gate.acquire_owned().await.ok()?;
-                            tokio::task::spawn_blocking(move || {
-                                blocking.audit(&entry.event, entry.token_id.as_deref(), &detail);
-                            })
-                            .await
-                            .ok()
+                    break;
+                }
+                for entry in entries {
+                    let detail = if entry.count > 1 {
+                        format!(
+                            "{} count={} first={} last={}",
+                            entry.detail, entry.count, entry.first_unix, entry.last_unix
+                        )
+                    } else {
+                        entry.detail.clone()
+                    };
+                    let count = entry.count;
+                    let gate = state.admission_semaphore.clone();
+                    let blocking = state.clone();
+                    let joined = async {
+                        let _permit = gate.acquire_owned().await.ok()?;
+                        tokio::task::spawn_blocking(move || {
+                            blocking.audit(&entry.event, entry.token_id.as_deref(), &detail);
+                        })
+                        .await
+                        .ok()
+                    }
+                    .await;
+                    if joined.is_some() {
+                        if state.refusal_audit.mark_written(count) && count > 1 {
+                            state.metrics.inc_refusal_audit_coalesced_by(count - 1);
                         }
-                        .await;
-                        if joined.is_some() {
-                            state
-                                .refusal_audit
-                                .written
-                                .fetch_add(count, Ordering::SeqCst);
-                        } else {
-                            state
-                                .refusal_audit
-                                .dropped
-                                .fetch_add(count, Ordering::SeqCst);
-                            state.metrics.inc_refusal_audit_dropped();
-                            state.metrics.inc_store_task_failure();
-                        }
+                    } else if state.refusal_audit.mark_failed(count) {
+                        state.metrics.inc_refusal_audit_dropped_by(count);
+                        state.metrics.inc_store_task_failure();
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     /// Track a public visitor relay task for shutdown drain.
@@ -1834,7 +1947,10 @@ impl BrokerState {
                 "tunnello-broker: WARNING anomaly {} reached {total} events in this process",
                 kind.as_str()
             );
-            self.audit(
+            // Detached gated/coalesce (lab.29 lane F): the
+            // threshold row never blocks the caller on a
+            // hung store or holds a permit while writing.
+            self.audit_refusal(
                 "anomaly",
                 None,
                 &format!("kind={} total={total}", kind.as_str()),
@@ -2675,6 +2791,15 @@ impl BrokerState {
         self.metrics.set_handshake_pool(pool.capacity, pool.in_use);
         self.metrics
             .set_admission_gate(pool.admission_gate_capacity, pool.admission_gate_in_use);
+        // Guard-map + mock-mail outbox process counters
+        // (lab.29 lane E integrator) live in their modules;
+        // sync the totals in at scrape time.
+        let (guard_evicted, guard_fail_closed) = crate::portal::guard_map_counters();
+        self.metrics
+            .set_guard_map_counters(guard_evicted, guard_fail_closed);
+        let (_, _, mail_dropped, mail_rotation) = crate::mail::outbox_totals();
+        self.metrics
+            .set_mail_outbox_counters(mail_rotation, mail_dropped);
         let public_available = self.public_semaphore.available_permits();
         self.metrics.set_public_pool(
             self.public_pool_capacity as u64,
@@ -3223,6 +3348,14 @@ impl BrokerHandle {
     /// different token for a just-released slug (SEC-10). Returning early
     /// raced that cleanup: the freeze file already existed (created empty
     /// at claim time) while the freeze entry itself was not yet on disk.
+    /// Second termination signal during drain: cut the
+    /// current phase now. Final cleanup in `shutdown` still
+    /// runs exactly once (its swap guard); cut tasks are
+    /// counted/logged by the drain phases.
+    pub fn force_shutdown(&self) {
+        self.state.force_drain.store(true, Ordering::SeqCst);
+    }
+
     pub async fn shutdown(&self) {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return;
@@ -3247,7 +3380,8 @@ impl BrokerHandle {
         for task in &tasks {
             task.abort();
         }
-        let cut = drain_tasks_bounded(tasks, LISTENER_DRAIN_DEADLINE).await;
+        let cut =
+            drain_tasks_bounded(tasks, LISTENER_DRAIN_DEADLINE, &self.state.force_drain).await;
         if cut > 0 {
             self.state.metrics.inc_shutdown_drain_cut(cut as u64);
             eprintln!(
@@ -3270,11 +3404,31 @@ impl BrokerHandle {
             let mut guard = self.state.relay_tasks.lock().unwrap();
             drain_tasks.extend(std::mem::take(&mut *guard));
         }
-        let cut = drain_tasks_bounded(drain_tasks, CONN_DRAIN_GRACE).await;
+        let cut = drain_tasks_bounded(drain_tasks, CONN_DRAIN_GRACE, &self.state.force_drain).await;
         if cut > 0 {
             self.state.metrics.inc_shutdown_drain_cut(cut as u64);
             eprintln!(
                 "tunnello-broker: WARNING shutdown cut {cut} connection/relay task(s) after drain grace"
+            );
+        }
+        // Refusal-audit flush phase: bounded wait for the
+        // gated worker, then the remainder is counted
+        // dropped so emitted = written + coalesced + dropped
+        // holds at exit. Force (second signal) skips the wait.
+        let audit_start = std::time::Instant::now();
+        while !self.state.refusal_audit.is_idle()
+            && audit_start.elapsed() < AUDIT_FLUSH_DEADLINE
+            && !self.state.force_drain.load(Ordering::SeqCst)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let audit_dropped = self.state.refusal_audit.close_count_dropped();
+        if audit_dropped > 0 {
+            self.state
+                .metrics
+                .inc_refusal_audit_dropped_by(audit_dropped);
+            eprintln!(
+                "tunnello-broker: WARNING shutdown counted {audit_dropped} refusal-audit event(s) dropped at drain deadline"
             );
         }
         let _ = self.state.health.mark_stopped();
@@ -3813,6 +3967,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         conn_tasks: Mutex::new(Vec::new()),
         relay_tasks: Mutex::new(Vec::new()),
         refusal_audit: Arc::new(RefusalAuditCoalescer::new()),
+        force_drain: AtomicBool::new(false),
         shutting_down: AtomicBool::new(false),
         shutdown_rx: shutdown_rx.clone(),
         session_semaphore: Arc::new(Semaphore::new(config.max_sessions)),
@@ -3913,6 +4068,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         )),
         anomaly: AnomalyCounters::new(),
     });
+    state.refusal_audit.set_state(Arc::downgrade(&state));
     // Verified custom domains route from the first request; a store
     // that cannot be read refuses startup instead of silently
     // dropping (or inventing) domain routing.
@@ -4365,7 +4521,7 @@ async fn handle_ws_conn<S>(
                 "too many authentication failures",
             ));
         }
-        let fail = |state: &Arc<BrokerState>| {
+        let fail = |state: &BrokerState| {
             if state.record_auth_failure(peer_ip, &hash_prefix) {
                 state.audit_refusal("auth_lockout", None, "reason=brute_force_guard");
             }
@@ -5550,6 +5706,13 @@ async fn tcp_accept_loop(
 /// (lab.29 lane E).
 pub(crate) const MAX_HTTP_ERROR_WRITES: usize = 256;
 
+/// Deadline for one refusal error-write (lab.29 lane E
+/// integrator, naming the lab.27 bound): a refused visitor
+/// that never reads is cut at this deadline and counted
+/// (`tunnello_http_error_write_timeout_total` on the spawned
+/// gate path), never holding its write task indefinitely.
+pub(crate) const HTTP_ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Spawn one refusal error-write under the lane E gate; when
 /// the gate is full the stream is dropped (closed) at once
 /// and counted, never queued.
@@ -5568,9 +5731,14 @@ fn spawn_http_error(
             return;
         }
     };
+    let metrics = state.metrics.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        let _ = write_http_error(&mut stream, status, reason, body).await;
+        if let Err(e) = write_http_error(&mut stream, status, reason, body).await {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                metrics.inc_http_error_write_timeout();
+            }
+        }
     });
 }
 
@@ -5590,7 +5758,7 @@ where
     // Bounded (lab.27): a refused visitor that never reads must
     // not hold its error-write task forever; the refusal paths
     // spawn these without a pool permit.
-    match timeout(Duration::from_secs(5), async {
+    match timeout(HTTP_ERROR_WRITE_TIMEOUT, async {
         stream.write_all(response.as_bytes()).await?;
         stream.shutdown().await
     })
@@ -6617,10 +6785,15 @@ mod refusal_audit_shutdown_tests {
         let entries = c.take_all();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].count, 100);
-        // written would be 100: emitted = written + coalesced
-        // counted per event beyond the first row carrier is
-        // tracked by count; here 1 row carries all 100.
-        assert_eq!(entries.iter().map(|e| e.count).sum::<u64>(), 100);
+        assert!(c.mark_written(entries[0].count));
+        // Exact per unit: 100 emitted = 1 written row +
+        // 99 coalesced + 0 dropped.
+        assert_eq!(
+            c.emitted.load(Ordering::SeqCst),
+            c.written.load(Ordering::SeqCst)
+                + c.coalesced.load(Ordering::SeqCst)
+                + c.dropped.load(Ordering::SeqCst)
+        );
     }
 
     /// F-R5: distinct-key flood drops counted, queue bounded.
@@ -6651,15 +6824,57 @@ mod refusal_audit_shutdown_tests {
             let stuck = tokio::spawn(async {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             });
+            let force = AtomicBool::new(false);
             let t0 = std::time::Instant::now();
-            let cut = drain_tasks_bounded(vec![fast, stuck], Duration::from_millis(300)).await;
+            let cut =
+                drain_tasks_bounded(vec![fast, stuck], Duration::from_millis(300), &force).await;
             assert_eq!(cut, 1);
             assert!(t0.elapsed() < Duration::from_secs(2));
             let done = tokio::spawn(async {});
             assert_eq!(
-                drain_tasks_bounded(vec![done], Duration::from_secs(2)).await,
+                drain_tasks_bounded(vec![done], Duration::from_secs(2), &force).await,
                 0
             );
+            // Second-signal force cuts immediately, counted.
+            let stuck = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            force.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            assert_eq!(
+                drain_tasks_bounded(vec![stuck], Duration::from_secs(60), &force).await,
+                1
+            );
+            assert!(t0.elapsed() < Duration::from_secs(2));
         });
+    }
+
+    /// F-R6: shutdown close counts queued + in-flight as
+    /// dropped; invariant exact; late emits drop counted.
+    #[test]
+    fn refusal_audit_close_counts_dropped_exact() {
+        let c = RefusalAuditCoalescer::new();
+        for _ in 0..10 {
+            c.emit("quota_refused", Some("tok1"), "reason=monthly");
+        }
+        for _ in 0..3 {
+            c.emit("auth_lockout", None, "reason=brute_force_guard");
+        }
+        let inflight = c.take_all();
+        assert_eq!(inflight.len(), 2);
+        c.emit("anomaly", None, "kind=public_rate_limited total=100");
+        assert_eq!(c.close_count_dropped(), 14);
+        assert_eq!(c.close_count_dropped(), 0);
+        c.emit("quota_refused", Some("tok1"), "reason=monthly");
+        assert_eq!(c.emitted.load(Ordering::SeqCst), 15);
+        assert_eq!(
+            c.emitted.load(Ordering::SeqCst),
+            c.written.load(Ordering::SeqCst)
+                + c.coalesced.load(Ordering::SeqCst)
+                + c.dropped.load(Ordering::SeqCst)
+        );
+        // A late worker completion never double-counts.
+        assert!(!c.mark_written(10));
+        assert_eq!(c.written.load(Ordering::SeqCst), 0);
     }
 }
