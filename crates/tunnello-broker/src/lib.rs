@@ -801,6 +801,11 @@ struct SlugOwner {
 pub struct SlugRegistry {
     owners: HashMap<String, SlugOwner>,
     frozen: HashMap<String, FrozenSlug>,
+    /// Lab.31 lane F: set by the shutdown sweep under the
+    /// same registry lock that freezes live claims, so a
+    /// blocking admission queued behind a hung store can
+    /// never land a claim after the sweep.
+    claims_closed: bool,
     freeze: Duration,
     extra_blocked: Vec<String>,
     allowed_slugs: Vec<String>,
@@ -829,6 +834,7 @@ impl SlugRegistry {
         Self {
             owners: HashMap::new(),
             frozen: HashMap::new(),
+            claims_closed: false,
             freeze,
             extra_blocked: Vec::new(),
             allowed_slugs: Vec::new(),
@@ -902,6 +908,11 @@ impl SlugRegistry {
         token_hash: &str,
         now_unix: i64,
     ) -> Result<(), BrokerError> {
+        if self.claims_closed {
+            return Err(BrokerError::SlugUnavailable(
+                "broker is shutting down".to_string(),
+            ));
+        }
         validate_fixed_slug_policy(slug, &self.extra_blocked, &self.allowed_slugs)?;
         self.prune_frozen(now_unix);
         if self.owners.contains_key(slug) {
@@ -944,6 +955,11 @@ impl SlugRegistry {
         now_unix: i64,
         mut gen: impl FnMut() -> String,
     ) -> Result<String, BrokerError> {
+        if self.claims_closed {
+            return Err(BrokerError::SlugUnavailable(
+                "broker is shutting down".to_string(),
+            ));
+        }
         self.prune_frozen(now_unix);
         for _ in 0..32 {
             let candidate = gen();
@@ -1012,6 +1028,11 @@ impl SlugRegistry {
     /// A late cleanup release for a swept slug is a no-op
     /// (owner already gone), so this cannot double-freeze.
     pub fn release_all_to_freeze(&mut self) -> usize {
+        // Close claims first, atomically with the sweep:
+        // an admission still queued on a hung store fails
+        // its claim instead of landing a live slug/lease
+        // after shutdown returns (lab.31 lane F).
+        self.claims_closed = true;
         let owners: Vec<(String, u64)> = self
             .owners
             .iter()
@@ -1633,6 +1654,13 @@ struct RefusalAuditInner {
     queue: HashMap<(String, Option<String>, String), CoalescedAudit>,
     inflight_rows: usize,
     inflight_events: u64,
+    /// Events in the one entry already inside its blocking
+    /// DB write (lab.31 lane F). Shutdown close excludes it
+    /// from the dropped count: it may still land after
+    /// shutdown returns, and counting it dropped as well
+    /// double-counts exactly that entry against the DB.
+    /// Its completion resolves it as written or dropped.
+    writing_events: Option<u64>,
     closed: bool,
 }
 
@@ -1643,6 +1671,7 @@ impl RefusalAuditCoalescer {
                 queue: HashMap::new(),
                 inflight_rows: 0,
                 inflight_events: 0,
+                writing_events: None,
                 closed: false,
             }),
             worker_running: AtomicBool::new(false),
@@ -1724,6 +1753,21 @@ impl RefusalAuditCoalescer {
         self.inner.lock().unwrap().closed
     }
 
+    /// Atomically begin the blocking write of one taken
+    /// entry (lab.31 lane F). False when shutdown already
+    /// closed and counted the entry dropped: the worker
+    /// must not write it. True marks the entry writing, so
+    /// a later close excludes it from the dropped count and
+    /// its completion accounting stays exact either way.
+    pub(crate) fn begin_write(&self, count: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return false;
+        }
+        inner.writing_events = Some(count);
+        true
+    }
+
     pub(crate) fn queued_len(&self) -> usize {
         self.inner.lock().unwrap().queue.len()
     }
@@ -1743,7 +1787,11 @@ impl RefusalAuditCoalescer {
         let mut inner = self.inner.lock().unwrap();
         inner.inflight_rows = inner.inflight_rows.saturating_sub(1);
         inner.inflight_events = inner.inflight_events.saturating_sub(count);
-        if inner.closed {
+        if inner.writing_events == Some(count) {
+            // The entry close excluded from dropped: landing
+            // it resolves as written even after close.
+            inner.writing_events = None;
+        } else if inner.closed {
             return false;
         }
         self.written.fetch_add(1, Ordering::SeqCst);
@@ -1756,7 +1804,11 @@ impl RefusalAuditCoalescer {
         let mut inner = self.inner.lock().unwrap();
         inner.inflight_rows = inner.inflight_rows.saturating_sub(1);
         inner.inflight_events = inner.inflight_events.saturating_sub(count);
-        if inner.closed {
+        if inner.writing_events == Some(count) {
+            // Excluded from the close drop count, so a failed
+            // late write transfers to dropped here instead.
+            inner.writing_events = None;
+        } else if inner.closed {
             return false;
         }
         self.coalesced.fetch_sub(count - 1, Ordering::SeqCst);
@@ -1780,12 +1832,18 @@ impl RefusalAuditCoalescer {
             added += entry.count;
             extras += entry.count - 1;
         }
-        added += inner.inflight_events;
+        // The one entry already inside its blocking write
+        // is not counted dropped: it may land after
+        // shutdown returns, and its completion resolves it
+        // as written/dropped exactly once (lab.31 lane F).
+        let writing = inner.writing_events.unwrap_or(0);
+        added += inner.inflight_events - writing;
         extras += inner
             .inflight_events
-            .saturating_sub(inner.inflight_rows as u64);
-        inner.inflight_rows = 0;
-        inner.inflight_events = 0;
+            .saturating_sub(inner.inflight_rows as u64)
+            - writing.saturating_sub(1);
+        inner.inflight_rows = usize::from(inner.writing_events.is_some());
+        inner.inflight_events = writing;
         self.coalesced.fetch_sub(extras, Ordering::SeqCst);
         self.dropped.fetch_add(added, Ordering::SeqCst);
         added
@@ -1873,8 +1931,13 @@ impl BrokerState {
             .record_success(ip, hash_prefix);
     }
 
-    pub(crate) fn audit(&self, event: &str, token_id: Option<&str>, detail: &str) {
-        self.audit_actor(event, token_id, detail, None);
+    /// True when the audit row was persisted. Callers that
+    /// account rows against the DB (refusal-audit worker)
+    /// must use it: a swallowed store error counted as
+    /// written would break emitted = rows + coalesced +
+    /// dropped (lab.31 lane F).
+    pub(crate) fn audit(&self, event: &str, token_id: Option<&str>, detail: &str) -> bool {
+        self.audit_actor(event, token_id, detail, None)
     }
 
     /// Refusal-path audit (lab.29 lane F): non-blocking emit
@@ -1931,21 +1994,33 @@ impl BrokerState {
                     let count = entry.count;
                     let gate = state.admission_semaphore.clone();
                     let blocking = state.clone();
+                    // Some(true) row landed, Some(false) write
+                    // failed (counted dropped, never silent),
+                    // None skipped: shutdown already counted
+                    // the entry dropped at close.
                     let joined = async {
                         let _permit = gate.acquire_owned().await.ok()?;
                         tokio::task::spawn_blocking(move || {
-                            if !blocking.refusal_audit.is_closed() {
-                                blocking.audit(&entry.event, entry.token_id.as_deref(), &detail);
+                            if blocking.refusal_audit.begin_write(count) {
+                                Some(blocking.audit(
+                                    &entry.event,
+                                    entry.token_id.as_deref(),
+                                    &detail,
+                                ))
+                            } else {
+                                None
                             }
                         })
                         .await
                         .ok()
                     }
                     .await;
-                    if joined.is_some() {
+                    if matches!(joined, Some(Some(true))) {
                         if state.refusal_audit.mark_written(count) && count > 1 {
                             state.metrics.inc_refusal_audit_coalesced_by(count - 1);
                         }
+                    } else if matches!(joined, Some(None)) {
+                        // Counted dropped at close; never write.
                     } else if state.refusal_audit.mark_failed(count) {
                         state.metrics.inc_refusal_audit_dropped_by(count);
                         state.metrics.inc_store_task_failure();
@@ -1969,12 +2044,16 @@ impl BrokerState {
         token_id: Option<&str>,
         detail: &str,
         actor: Option<&Actor>,
-    ) {
+    ) -> bool {
         if let Some(store) = &self.store {
             let who = actor.map(|a| (a.username.as_str(), a.role.as_str()));
             if let Err(e) = store.audit_as(event, token_id, detail, who) {
                 eprintln!("tunnello-broker: WARNING cannot write audit entry {event}: {e}");
+                return false;
             }
+            true
+        } else {
+            false
         }
     }
 
@@ -6964,6 +7043,67 @@ mod refusal_audit_shutdown_tests {
         // A late worker completion never double-counts.
         assert!(!c.mark_written(10));
         assert_eq!(c.written.load(Ordering::SeqCst), 0);
+    }
+
+    /// Lab.31 lane F: the entry already inside its blocking
+    /// write at close is excluded from the dropped count and
+    /// resolves exactly once on completion, so emitted =
+    /// written + coalesced + dropped holds against the DB
+    /// even when the row lands after shutdown returns. A
+    /// failed late write transfers to dropped instead.
+    #[test]
+    fn refusal_audit_writing_entry_not_double_counted_at_close() {
+        let c = RefusalAuditCoalescer::new();
+        for _ in 0..40 {
+            c.emit("quota_refused", Some("tok1"), "reason=monthly");
+        }
+        let taken = c.take_all();
+        assert_eq!(taken.len(), 1);
+        assert!(c.begin_write(taken[0].count));
+        for _ in 0..5 {
+            c.emit("auth_lockout", None, "reason=brute_force_guard");
+        }
+        // Only the queued 5 drop at close; the writing 40 do not.
+        assert_eq!(c.close_count_dropped(), 5);
+        assert!(!c.begin_write(5), "no new write may begin after close");
+        assert!(c.mark_written(40), "late landing resolves as written");
+        assert_eq!(c.written.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            c.emitted.load(Ordering::SeqCst),
+            c.written.load(Ordering::SeqCst)
+                + c.coalesced.load(Ordering::SeqCst)
+                + c.dropped.load(Ordering::SeqCst)
+        );
+
+        let c = RefusalAuditCoalescer::new();
+        for _ in 0..7 {
+            c.emit("quota_refused", Some("tok1"), "reason=monthly");
+        }
+        let taken = c.take_all();
+        assert!(c.begin_write(taken[0].count));
+        assert_eq!(c.close_count_dropped(), 0);
+        assert!(c.mark_failed(7), "failed late write transfers to dropped");
+        assert_eq!(c.dropped.load(Ordering::SeqCst), 7);
+        assert_eq!(c.coalesced.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            c.emitted.load(Ordering::SeqCst),
+            c.written.load(Ordering::SeqCst)
+                + c.coalesced.load(Ordering::SeqCst)
+                + c.dropped.load(Ordering::SeqCst)
+        );
+    }
+
+    /// Lab.31 lane F: the shutdown sweep closes claims
+    /// atomically; no fixed/random claim lands after it.
+    #[test]
+    fn slug_claims_closed_after_shutdown_sweep() {
+        let mut registry = SlugRegistry::new();
+        registry.claim_fixed("lab31-live", 1, "hash-a").unwrap();
+        assert_eq!(registry.release_all_to_freeze(), 1);
+        assert!(registry.claim_fixed("lab31-late", 2, "hash-b").is_err());
+        assert!(registry.claim_random(2, "hash-b").is_err());
+        assert!(!registry.contains("lab31-late"));
+        assert_eq!(registry.len(), 0);
     }
 
     /// Lab.30 lane F: after shutdown close counts taken

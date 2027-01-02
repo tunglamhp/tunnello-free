@@ -16,8 +16,9 @@ use tokio_tungstenite::tungstenite::http::Request;
 use tokio_tungstenite::tungstenite::Message;
 
 use tunnello_broker::{
-    create_token_record, load_slug_freeze_file, slug_freeze_path_for_store, start_broker,
-    BrokerConfig, BrokerHandle, NewToken, TokenRecord, TokenStore, TunnelKind,
+    create_token_record, load_slug_freeze_file, now_unix_secs, slug_freeze_path_for_store,
+    start_broker, utc_period, BrokerConfig, BrokerHandle, Limits, NewToken, TokenRecord,
+    TokenStore, TunnelKind,
 };
 use tunnello_proto::{ErrorPayload, Frame, Hello, HelloAck, Opcode, Token, TunnelRequest};
 
@@ -355,5 +356,233 @@ async fn store_hang_whole_drain_cut_task_freeze_still_persisted() {
     drop(write);
     drop(read);
     broker.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Monthly-capped token: every hello is a quota refusal that
+/// emits one `quota_refused` refusal-audit event.
+fn capped_token(slug: &str) -> NewToken {
+    NewToken {
+        slug: Some(slug.to_string()),
+        scopes: vec![TunnelKind::Http],
+        limits: Limits {
+            monthly_bytes: Some(100),
+            ..Limits::default()
+        },
+        max_sessions: Some(1),
+        ..NewToken::default()
+    }
+}
+
+fn audit_rows(db: &Path, event: &str) -> Vec<String> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT detail FROM audit_log WHERE event = ?1 ORDER BY id")
+        .unwrap();
+    let rows = stmt
+        .query_map([event], |row| row.get::<_, String>(0))
+        .unwrap();
+    rows.map(|r| r.unwrap()).collect()
+}
+
+fn lease_count(db: &Path, slug: &str) -> i64 {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM ha_slug_leases WHERE slug = ?1",
+        [slug],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// Lab.31 lane F residual, dynamic: flood of quota refusals
+/// while an external write lock hangs the audit worker inside
+/// its blocking write, then shutdown. Reconciliation at
+/// quiescence must be exact against the DB itself:
+/// emitted == DB rows + coalesced + dropped. The one entry
+/// already inside its blocking write at close may land after
+/// shutdown returns, but it must not be counted dropped as
+/// well (that double-counts it: rows+coalesced+dropped would
+/// exceed emitted by exactly that entry).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flood_refusal_shutdown_db_rows_reconcile_exact() {
+    let dir = temp_dir("flood");
+    let db = dir.join("tokens.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (rec, token) = store.create_token(capped_token("lab31-flood")).unwrap();
+    store
+        .record_usage(&rec.id, &utc_period(now_unix_secs()), 100, 0)
+        .unwrap();
+    drop(store);
+
+    let broker = start(&db, &[]).await;
+    let addr = broker.ws_addr();
+
+    let locker = rusqlite::Connection::open(&db).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    // Flood: 40 refusals, same coalesce key. The worker takes
+    // the first entry and blocks inside its DB write on the
+    // external lock; the rest coalesce into one queued entry.
+    let emitted: u64 = 40;
+    for i in 0..emitted {
+        let (outcome, write, read) = hello_once(addr, &token).await.expect("connect flood");
+        match outcome {
+            HelloOutcome::Error(code) => {
+                assert_eq!(code, "quota_exceeded", "flood {i}")
+            }
+            _ => panic!("flood {i}: capped token must be refused"),
+        }
+        drop(write);
+        drop(read);
+    }
+    // Let the worker settle inside its blocking write.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = Instant::now();
+    broker.shutdown().await;
+    let elapsed = started.elapsed();
+    eprintln!("flood-refusal shutdown elapsed: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "shutdown must stay inside the 5s phase budget, took {elapsed:?}"
+    );
+    let snap_at_return = broker.metrics_snapshot();
+    eprintln!(
+        "at shutdown return: coalesced={} dropped={}",
+        snap_at_return.refusal_audit_coalesced_total, snap_at_return.refusal_audit_dropped_total
+    );
+
+    // Release the lock well inside the audit write busy
+    // timeout: the in-flight entry lands now, after shutdown
+    // already counted the remainder dropped.
+    locker.execute_batch("ROLLBACK").unwrap();
+    drop(locker);
+
+    // Quiescence: poll until the late row lands (or 3s pass).
+    for _ in 0..300 {
+        if !audit_rows(&db, "quota_refused").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Settle: no further row may appear (queued entry was
+    // counted dropped and must never land).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let rows = audit_rows(&db, "quota_refused");
+    let snap = broker.metrics_snapshot();
+    eprintln!(
+        "quiescence: emitted={emitted} db_rows={} details={rows:?} coalesced={} dropped={}",
+        rows.len(),
+        snap.refusal_audit_coalesced_total,
+        snap.refusal_audit_dropped_total
+    );
+    assert_eq!(
+        emitted,
+        rows.len() as u64 + snap.refusal_audit_coalesced_total + snap.refusal_audit_dropped_total,
+        "emitted must equal DB rows + coalesced + dropped exactly"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lab.31 lane F residual, dynamic: an admission whose
+/// blocking claim is queued behind a hung audit write (store
+/// mutex) when shutdown sweeps. The claim must never land
+/// after the sweep: no live lease, no freeze entry for a slug
+/// that was never served, quota released, and after restart a
+/// different token can claim the slug cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_claim_after_sweep_never_lands() {
+    let dir = temp_dir("adm");
+    let db = dir.join("tokens.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (cap_rec, cap_token) = store.create_token(capped_token("lab31-cap")).unwrap();
+    store
+        .record_usage(&cap_rec.id, &utc_period(now_unix_secs()), 100, 0)
+        .unwrap();
+    let (adm_rec, adm_token) = store.create_token(new_token("lab31-adm")).unwrap();
+    let (other_rec, other) =
+        create_token_record(Some("lab31-adm".to_string()), vec![TunnelKind::Http]).unwrap();
+    drop(store);
+
+    let broker = start(&db, std::slice::from_ref(&other_rec)).await;
+    let addr = broker.ws_addr();
+
+    let locker = rusqlite::Connection::open(&db).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    // One refusal: the audit worker blocks inside its write,
+    // holding the store connection mutex.
+    let (outcome, write, read) = hello_once(addr, &cap_token).await.expect("connect cap");
+    assert!(matches!(outcome, HelloOutcome::Error(ref c) if c == "quota_exceeded"));
+    drop(write);
+    drop(read);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Admission for lab31-adm queues behind the hung store.
+    let adm_hello = tokio::spawn(async move { hello_once(addr, &adm_token).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = Instant::now();
+    broker.shutdown().await;
+    let elapsed = started.elapsed();
+    eprintln!("admission-after-sweep shutdown elapsed: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "shutdown must stay inside the 5s phase budget, took {elapsed:?}"
+    );
+    // The handshaking client was refused fail-closed.
+    let (outcome, write, read) = timeout(Duration::from_secs(10), adm_hello)
+        .await
+        .expect("adm hello resolves")
+        .expect("adm hello task")
+        .expect("connect adm");
+    match outcome {
+        HelloOutcome::Error(code) => {
+            assert_eq!(code, "internal", "shutdown refusal is transient/internal")
+        }
+        _ => panic!("admission during shutdown must not ack"),
+    }
+    drop(write);
+    drop(read);
+
+    locker.execute_batch("ROLLBACK").unwrap();
+    drop(locker);
+
+    // Poll for a late lease landing after the sweep.
+    let mut max_leases = 0i64;
+    for _ in 0..200 {
+        max_leases = max_leases.max(lease_count(&db, "lab31-adm"));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eprintln!("max late leases observed after sweep: {max_leases}");
+    assert_eq!(
+        max_leases, 0,
+        "no slug lease may land after the shutdown sweep"
+    );
+    let frozen = load_slug_freeze_file(&slug_freeze_path_for_store(&db)).unwrap();
+    assert!(
+        frozen.iter().all(|f| f.slug != "lab31-adm"),
+        "a slug never served must not be frozen by a late claim: {frozen:?}"
+    );
+    if let Some(quota) = broker.quota_snapshot(&adm_rec.id) {
+        assert_eq!(quota.active_sessions, 0, "quota slot released");
+    }
+
+    // Restart: a different token claims the never-served slug
+    // cleanly (no ghost claim, no freeze, no lease residue).
+    let broker = start(&db, std::slice::from_ref(&other_rec)).await;
+    let addr = broker.ws_addr();
+    let (outcome, write, read) = hello_once(addr, &other).await.expect("connect other");
+    match outcome {
+        HelloOutcome::Ack(ack) => assert_eq!(ack.slug, "lab31-adm"),
+        HelloOutcome::Error(code) => {
+            panic!("other token must claim never-served slug after restart, got {code}")
+        }
+        HelloOutcome::Closed => panic!("other connection closed"),
+    }
+    broker.shutdown().await;
+    drop(write);
+    drop(read);
     let _ = std::fs::remove_dir_all(&dir);
 }
