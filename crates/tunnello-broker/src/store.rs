@@ -3772,6 +3772,19 @@ impl TokenStore {
         }))
     }
 
+    /// True when this token's own domain row is revoked
+    /// (lab.35 D): the completion error names the revocation
+    /// and the re-register/verify recovery instead of the
+    /// generic race/retry errors, which would send the owner
+    /// to a fresh `begin` that a revoked row always refuses.
+    /// Another token's row is not revocation evidence and
+    /// stays generic, so a wrong token learns nothing.
+    fn revoked_domain(&self, token_id: &str, domain: &str) -> Result<bool, BrokerError> {
+        Ok(self
+            .get_domain(domain)?
+            .is_some_and(|row| row.token_id == token_id && row.is_revoked()))
+    }
+
     /// Complete a mock ACME challenge. DNS-01 is checked through the
     /// resolver; HTTP-01 through the injected fetcher (absent fetcher
     /// fails honestly). Success stamps `issued_mock` — never a real
@@ -3785,7 +3798,9 @@ impl TokenStore {
     /// `issued_mock` errors by name (lab.31 D: never returned as
     /// success, never silently re-issued); an `issued_mock`
     /// with `cert_not_after IS NULL` (corrupt row) likewise
-    /// errors by name (lab.32 D), and a failed challenge
+    /// errors by name (lab.32 D), the owner's own revoked row
+    /// errors by name with the re-register recovery (lab.35 D),
+    /// and a failed challenge
     /// or another token's row still errors generically, so a
     /// fresh `begin` is required there.
     pub fn complete_acme_mock(
@@ -3830,6 +3845,13 @@ impl TokenStore {
             if self.missing_validity_issued_mock(token_id, &domain)? {
                 return Err(BrokerError::Store(
                     "custom domain: issued_mock certificate validity missing; begin a new ACME challenge"
+                        .into(),
+                ));
+            }
+            if self.revoked_domain(token_id, &domain)? {
+                return Err(BrokerError::Store(
+                    "custom domain: domain revoked; re-register and verify the domain \
+                     before beginning a new ACME challenge"
                         .into(),
                 ));
             }
@@ -3882,6 +3904,13 @@ impl TokenStore {
             if self.missing_validity_issued_mock(token_id, &domain)? {
                 return Err(BrokerError::Store(
                     "custom domain: issued_mock certificate validity missing; begin a new ACME challenge"
+                        .into(),
+                ));
+            }
+            if self.revoked_domain(token_id, &domain)? {
+                return Err(BrokerError::Store(
+                    "custom domain: domain revoked; re-register and verify the domain \
+                     before beginning a new ACME challenge"
                         .into(),
                 ));
             }

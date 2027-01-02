@@ -1617,6 +1617,196 @@ fn acme_complete_race_loser_issued_mock_expired_needs_fresh_begin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// lab.35 D residual: the `changed == 0` race branch with a
+/// REVOKED domain (concurrent completion wins, then the owner
+/// revokes before the loser UPDATEs) must fail closed with a
+/// named revoked error and the re-register/verify recovery —
+/// never the generic "challenge changed" error, never success,
+/// no re-issue, no extra ACME audit. The loser is parked inside
+/// challenge checking while the winner completes and the domain
+/// is revoked, so the loser provably takes the `changed == 0`
+/// branch rather than the no-pending branch (which is then also
+/// checked by name on a plain retry). Mock only: no Pebble, no
+/// real CA.
+#[test]
+fn acme_complete_race_loser_revoked_domain_needs_reregister() {
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-acme-race-revoked-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (a, _) = store
+        .create_token(NewToken {
+            slug: Some("shop-a".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .unwrap();
+    let (b, _) = store
+        .create_token(NewToken {
+            slug: Some("shop-b".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .unwrap();
+    let resolver = StaticResolver::new();
+    let row = store
+        .register_domain(&a.id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    store
+        .verify_domain(&a.id, "shop.example.com", BASE, &resolver)
+        .unwrap();
+    let audit_count = |store: &TokenStore, event: &str| {
+        store
+            .list_audit(100)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event == event)
+            .count()
+    };
+
+    let challenge = store
+        .begin_acme_mock(&a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    resolver.set_txt(&challenge.txt_name, vec![challenge.txt_value.clone()]);
+
+    // Loser: reads the pending challenge, then parks inside the
+    // DNS check before its UPDATE.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocking = BlockingTxtResolver {
+        txt_value: challenge.txt_value.clone(),
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+    };
+    let loser_store = store.clone();
+    let loser_token = a.id.clone();
+    let loser = std::thread::spawn(move || {
+        loser_store.complete_acme_mock(&loser_token, "shop.example.com", &blocking, None)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("loser must reach the DNS check with the challenge still pending");
+
+    // Winner completes the same challenge while the loser is
+    // parked, then the owner revokes the domain.
+    let issued = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(issued.cert_status, CertStatus::IssuedMock);
+    assert!(store.revoke_domain(&a.id, "shop.example.com").unwrap());
+
+    // Release the loser: its UPDATE matches no pending,
+    // non-revoked row (changed == 0) and it must observe the
+    // revocation by name.
+    release_tx.send(()).unwrap();
+    let err = loser
+        .join()
+        .unwrap()
+        .expect_err("race loser over a revoked row must not succeed");
+    assert!(
+        err.to_string().contains("revoked"),
+        "changed == 0 branch must name the revocation: {err}"
+    );
+    assert!(
+        err.to_string().contains("re-register"),
+        "error must name the re-register recovery: {err}"
+    );
+    assert!(
+        !err.to_string().contains("challenge changed")
+            && !err.to_string().contains("no pending")
+            && !err.to_string().contains("expired")
+            && !err.to_string().contains("validity"),
+        "named revoked error must replace both generic errors: {err}"
+    );
+    let row = store.get_domain("shop.example.com").unwrap().unwrap();
+    assert!(row.is_revoked(), "loser must not un-revoke");
+    assert_eq!(row.cert_status, CertStatus::None);
+    assert_eq!(row.cert_not_after, None, "loser must not re-issue");
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 1);
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 1);
+    assert_eq!(audit_count(&store, "domain_revoke"), 1);
+
+    // Plain retry (no-pending branch) names the revocation too,
+    // and a fresh begin on the revoked row still refuses.
+    let err = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .expect_err("retry over a revoked row must not succeed");
+    assert!(
+        err.to_string().contains("revoked") && !err.to_string().contains("no pending"),
+        "no-pending branch must name the revocation: {err}"
+    );
+    assert!(
+        store
+            .begin_acme_mock(&a.id, "shop.example.com", AcmeChallengeType::Dns01)
+            .is_err(),
+        "begin on a revoked row must refuse"
+    );
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 1);
+
+    // Another token still learns nothing about the revoked row.
+    let err = store
+        .complete_acme_mock(&b.id, "shop.example.com", &resolver, None)
+        .expect_err("another token cannot complete A's domain");
+    assert!(
+        !err.to_string().contains("revoked")
+            && !err.to_string().contains("expired")
+            && !err.to_string().contains("validity"),
+        "wrong token must not learn revocation state: {err}"
+    );
+
+    // Recovery exactly as named: same token re-registers,
+    // re-verifies with the fresh challenge, then begin +
+    // complete re-issues exactly once; retry is idempotent.
+    let row = store
+        .register_domain(&a.id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    assert_eq!(row.status, DomainStatus::Pending);
+    resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    store
+        .verify_domain(&a.id, "shop.example.com", BASE, &resolver)
+        .unwrap();
+    let second_challenge = store
+        .begin_acme_mock(&a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    assert_ne!(second_challenge.token, challenge.token);
+    resolver.set_txt(
+        &second_challenge.txt_name,
+        vec![second_challenge.txt_value.clone()],
+    );
+    let reissued = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(reissued.cert_status, CertStatus::IssuedMock);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(
+        reissued.cert_not_after.is_some_and(|t| t > now),
+        "re-issued cert is unexpired: {:?}",
+        reissued.cert_not_after
+    );
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 2);
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 2);
+    let retry = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .expect("retry after fresh issued_mock is idempotent");
+    assert_eq!(retry.cert_not_after, reissued.cert_not_after);
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acme_http01_without_fetcher_fails_honestly() {
     let fx = start().await;
