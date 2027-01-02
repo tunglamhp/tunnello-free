@@ -23,23 +23,30 @@ router, không cần IP tĩnh phía client.
 > merge PR #41 vào main `b60c1cd`, CI 4/4 gồm ARM64 qemu,
 > prerelease unsigned `v0.1.0-lab.28` 7 asset).**
 > Kiểm chứng nội bộ:
-> 664 test workspace (máy thật lamqt-ev vòng lab.29, TMPDIR trên
-> VeraCrypt: 663/664 — fail duy nhất là test quota đồng thời
+> 670 test workspace (máy thật lamqt-ev vòng lab.29, TMPDIR trên
+> VeraCrypt: 669/670 — fail duy nhất là test quota đồng thời
 > `concurrent_usage_writes_from_two_stores_lose_nothing` lỗi
 > SQLite busy dưới fsync VeraCrypt; chạy riêng test đó với
-> TMPDIR tmpfs: 1/1 và lặp 5/5 xanh, ghi thẳng không sửa test;
+> TMPDIR tmpfs: 1/1 xanh, ghi thẳng không sửa test;
 > lab.28 là 655 test), từ lab.29 domain verify/ACME-complete
 > qua cổng 4 tác vụ đồng thời + deadline await 10 giây (vượt
 > cổng/quá hạn nhận 503 phân biệt guard 20/giờ/khách 429),
 > guard map portal/dashboard trần cứng 10.000 mục không evict
-> mục đang khoá/đang từ chối, mail outbox mock trần 100 file +
-> 16 MiB evict cũ nhất + cổng ghi 4, spawn ghi lỗi HTTP công
-> khai trần 256 (đầy thì đóng kết nối + đếm), shutdown drain
-> có deadline (listener 2 giây, conn/relay grace 3 giây rồi
-> cắt có đếm, relay task được track), audit từ chối
-> quota_refused/auth_lockout ghi detached qua cổng coalesce
-> trần 1.024 khoá (phát = ghi + coalesce + drop đếm được,
-> permit thả trước emit; note_anomaly vẫn đồng bộ), từ
+> mục đang khoá/đang từ chối (evict + fail-closed đều đếm;
+> map đầy-toàn-khoá thì khoá mới bị coi như đang khoá tới khi
+> có slot trống, không lặng lẽ không ghi failure), mail
+> outbox mock trần 100 file + 16 MiB evict cũ nhất dưới khoá
+> quét-xoá-ghi chống race vượt trần + cổng ghi 4, đối soát
+> phát = còn trên đĩa + drop + rotation, quét lỗi fail-closed
+> đếm drop, spawn ghi lỗi HTTP công khai trần 256 (đầy thì
+> đóng kết nối + đếm; ghi quá 5 giây bị cắt + đếm timeout),
+> shutdown drain có deadline từng pha tổng ≤5 giây (listener
+> 1 giây, conn/relay grace 3 giây rồi cắt có đếm, flush audit
+> 0,5 giây, runtime 0,5 giây; SIGINT/SIGTERM lần hai ép cắt
+> pha hiện tại có đếm, relay task được track), audit từ chối
+> quota_refused/auth_lockout/note_anomaly ghi detached qua
+> cổng coalesce trần 1.024 khoá (phát = ghi + coalesce +
+> drop đếm được, permit thả trước emit), từ
 > lab.28 serve poll nạp lại token/domain
 > mỗi 500 ms chạy trên blocking thread dưới cổng single-flight +
 > deadline 10 giây (quá hạn/panic giữ tập cũ, nhịp sau bỏ qua
@@ -70,7 +77,7 @@ router, không cần IP tĩnh phía client.
 > được: một 401 hoặc quota stale đếm được + làm mới nền như
 > lab.25 — SQLite BUSY/in-memory/không mở được reader); metric pool + cổng store
 > capacity/in_use/rejected/admission-timeouts/deferred/
-> stale/store-task-failures (trần series 385) + doctor
+> stale/store-task-failures (trần series 390) + doctor
 > `handshake_pool` Fail khi bão hoà, Warn khi ≥80% hoặc đã
 > có rejection/timeout/deferred/stale, quota stale nêu tên),
 > sửa flake reload chứng chỉ
@@ -280,9 +287,9 @@ mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
 stripped lab.29 (đóng gói bằng `scripts/package.sh` trên
 lamqt-ev vòng lab.29, checker `--bin-dir` khớp từng byte với
-số này): broker 5.678.032 B (trần 6 MiB; lab.28 lamqt-ev
-5.601.360 B), client 2.281.512 B (trần 3 MiB; bằng lab.28
-lamqt-ev), acme 2.857.736 B (bằng lab.28 lamqt-ev). Build cần
+số này): broker 5.701.712 B (trần 6 MiB; lab.28 lamqt-ev
+5.601.360 B), client 2.285.608 B (trần 3 MiB), acme
+2.861.832 B. Build cần
 Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS

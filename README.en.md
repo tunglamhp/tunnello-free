@@ -22,28 +22,38 @@ is configured). No inbound router ports, no static IP client-side.
 > release; branch `lab29` not yet merged and no prerelease yet
 > (lab.28 merged via PR #41 into main `b60c1cd`, CI 4/4 incl.
 > ARM64 qemu, unsigned prerelease `v0.1.0-lab.28` with 7
-> assets).** Internal verification: 664 workspace tests
-> (lab.29 round on a real host, TMPDIR on VeraCrypt: 663/664
+> assets).** Internal verification: 670 workspace tests
+> (lab.29 round on a real host, TMPDIR on VeraCrypt: 669/670
 > — the only failure was the concurrent quota test
 > `concurrent_usage_writes_from_two_stores_lose_nothing`
 > hitting SQLite busy under VeraCrypt fsync; that test alone
-> with a tmpfs TMPDIR passed 1/1 and 5/5 repeats, recorded
-> plainly with no test change; lab.28 was 655 tests), since
+> with a tmpfs TMPDIR passed 1/1, recorded plainly with no
+> test change; lab.28 was 655 tests), since
 > lab.29 domain verify/ACME-complete runs behind a gate of 4
 > concurrent tasks with a 10-second await deadline (excess or
 > timeout gets 503, distinct from the 20/hour/customer guard
 > 429), portal/dashboard guard maps have a hard cap of
-> 10,000 entries that never evicts a locked/refusing entry,
-> the mock mail outbox is capped at 100 files and 16 MiB with
-> oldest-first eviction plus a write gate of 4, spawned
-> public error-writes are capped at 256 (full gate closes the
-> connection and counts it), shutdown drain has deadlines
-> (listeners 2 s, connection/relay grace 3 s then counted
-> cuts, relay tasks tracked), and quota_refused/auth_lockout
-> refusal audit writes detached through a bounded coalesce
-> queue of 1,024 keys (emitted = written + coalesced +
-> dropped, permit released before the emit; note_anomaly
-> still synchronous), since lab.28 the serve poll reloads
+> 10,000 entries that never evicts a locked/refusing entry
+> (evictions and fail-closed refusals are counted; a
+> full-locked map treats a new key as locked until a slot
+> frees, never silently unrecorded), the mock mail outbox
+> is capped at 100 files and 16 MiB with oldest-first
+> eviction under a scan-rotate-write lock so concurrent
+> writers cannot race past the caps, plus a write gate of
+> 4, accounting emitted = retained on disk + dropped +
+> rotation, scan failures fail closed and count as dropped,
+> spawned public error-writes are capped at 256 (full gate
+> closes the connection and counts it; a write past the
+> 5-second deadline is cut and counted as a timeout),
+> shutdown drain has per-phase deadlines totalling at most
+> 5 s (listeners 1 s, connection/relay grace 3 s then
+> counted cuts, audit flush 0.5 s, runtime 0.5 s; a second
+> SIGINT/SIGTERM forces the current phase cut, counted,
+> relay tasks tracked), and quota_refused/auth_lockout/
+> note_anomaly refusal audit writes detached through a
+> bounded coalesce queue of 1,024 keys (emitted = written +
+> coalesced + dropped, permit released before the emit),
+> since lab.28 the serve poll reloads
 > tokens/domains every 500 ms
 > on a blocking thread under a single-flight gate with a
 > 10-second deadline (timeout/panic keeps the previous set,
@@ -78,7 +88,7 @@ is configured). No inbound router ports, no static IP client-side.
 > SQLite BUSY/in-memory store/no reader: one 401 or counted
 > stale quota + background refresh, as in lab.25); pool and gate capacity/in_use/rejected/
 > admission-timeout/deferred/stale/store-task-failure
-> metrics (series cap 385) plus a `handshake_pool` doctor
+> metrics (series cap 390) plus a `handshake_pool` doctor
 > check, Fail when saturated, Warn at ≥80% or after any
 > rejection/timeout/deferred/stale, stale quota named),
 > a certificate-reload
@@ -318,9 +328,9 @@ little at this scale, default ON stays. Historical Wave 6 numbers
 reconnect 0.58 s. Stripped lab.29 binaries (packaged with
 `scripts/package.sh` on a real host in the lab.29 round,
 checker `--bin-dir` matches these numbers byte for byte):
-broker 5,678,032 B (6 MiB budget; lab.28 on a real host
-5,601,360 B), client 2,281,512 B (3 MiB budget; same as
-lab.28 on a real host), acme 2,857,736 B (same as lab.28 on
+broker 5,701,712 B (6 MiB budget; lab.28 on a real host
+5,601,360 B), client 2,285,608 B (3 MiB budget), acme
+2,861,832 B (same as lab.28 on
 a real host). Building needs Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

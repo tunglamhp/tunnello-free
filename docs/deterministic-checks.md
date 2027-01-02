@@ -33,10 +33,14 @@ heartbeat gated/async, prune gated, audit từ chối detached,
 domain verify gated timeout), self-test 448/448; integrator
 lab.29 thu hẹp tiếp pattern tồn tại domain verify
 gated/deadline/503 và audit từ chối detached/coalesce cho
-quota_refused/auth_lockout khi lane D/F landing cơ chế, giữ
-cấm tuyệt đối và note_anomaly detached/coalesce, self-test
-448/448 (33 dạng trồng bị bắt + 27 trung thực qua ở khối
-residual lab.28/29). Mục đích:
+quota_refused/auth_lockout/note_anomaly khi lane D/F landing
+cơ chế, giữ cấm tuyệt đối; thêm guard chống trượt
+checkpoint: cấm claim checkpoint/packet đúng hạn không nêu
+giờ dữ liệu + residual còn mở, cấm claim lane D/E/F đóng
+trọn khi residual còn mở, timestamp bằng chứng sau hạn mà
+vẫn claim đúng hạn là FAIL (so giờ trong cùng mệnh đề);
+wording bounded nêu giờ dữ liệu + residual qua, self-test
+457/457. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".

@@ -28,7 +28,7 @@ crate `tunnello-obs` và cách broker/dashboard đã gắn nó: `/metrics`,
 Định dạng text exposition của Prometheus (0.0.4), render bằng
 `Metrics::render_prometheus()`. Mọi giá trị label lấy từ enum đóng
 trong code — không có API nhận label tự do — nên số series bị chặn cứng
-ở `MAX_SERIES = 385` bất kể số tenant/phiên. Label duy nhất không phải
+ở `MAX_SERIES = 390` bất kể số tenant/phiên. Label duy nhất không phải
 enum là `version` trên `tunnello_build_info`, lấy từ hằng số biên dịch
 và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. Label
 `slot` của gauge generation theo slot (lab.17 lane B) cũng là enum đóng:
@@ -36,7 +36,7 @@ và bị thay bằng `unknown` nếu không đúng dạng phiên bản ngắn. L
 `https-custom-<chỉ số>` theo thứ tự cấu hình của operator (không bao
 giờ là tên miền khách), chỉ số bị chặn cứng 256 ngay trong module
 metrics — setter từ chối chỉ số từ 256 trở lên và không tạo series —
-nên trần 385 = 126 series cố định (gồm nhãn protocol `udp` lab.18, 4 series pool bắt tay lab.24, 5 series cổng store lab.25, 1 series cổng handler dashboard/portal lab.27 và 5 series pool relay công khai lab.27, 2 series cổng domain task lab.29, 1 series cổng error-write lab.29 và 3 series refusal-audit/shutdown lab.29) + tối đa 259 series slot (3 cố định + 256
+nên trần 390 = 131 series cố định (gồm nhãn protocol `udp` lab.18, 4 series pool bắt tay lab.24, 5 series cổng store lab.25, 1 series cổng handler dashboard/portal lab.27 và 5 series pool relay công khai lab.27, 2 series cổng domain task lab.29, 2 series cổng error-write lab.29, 2 series guard-map evict/fail-closed lab.29, 2 series mail outbox rotation/drop lab.29 và 3 series refusal-audit/shutdown lab.29) + tối đa 259 series slot (3 cố định + 256
 tên miền riêng, khớp trần cấu hình cert tên miền riêng của broker); chỉ
 slot đã cấu hình mới render.
 
@@ -71,6 +71,11 @@ slot đã cấu hình mới render.
 | `tunnello_domain_task_gate_rejected_total` | counter | — | Domain verify/ACME-complete bị cổng 4 tác vụ từ chối 503 (lab.29) |
 | `tunnello_domain_task_timeout_total` | counter | — | Domain verify/ACME-complete quá deadline await 10 giây (lab.29) |
 | `tunnello_http_error_write_rejected_total` | counter | — | Ghi lỗi HTTP công khai bị cổng 256 từ chối, kết nối đóng ngay (lab.29) |
+| `tunnello_http_error_write_timeout_total` | counter | — | Ghi lỗi HTTP công khai quá deadline 5 giây bị cắt (lab.29) |
+| `tunnello_guard_map_evicted_total` | counter | — | Mục guard map bị evict dưới trần cứng 10.000 (hết hạn trước, rồi không-khoá/không-từ-chối cũ nhất; lab.29) |
+| `tunnello_guard_map_fail_closed_total` | counter | — | Admission/ghi failure bị từ chối fail-closed vì mọi slot guard map đều khoá/từ chối; khoá mới bị coi như đang khoá (lab.29) |
+| `tunnello_mail_outbox_rotation_total` | counter | — | File mail outbox mock bị rotation xoá dưới trần 100 file/16 MiB (lab.29) |
+| `tunnello_mail_outbox_dropped_total` | counter | — | Ghi mail outbox mock bị từ chối: thư quá trần, trần không đạt, quét lỗi fail-closed hoặc ghi lỗi (lab.29) |
 | `tunnello_refusal_audit_coalesced_total` | counter | — | Audit từ chối coalesce vào hàng đã xếp (lab.29) |
 | `tunnello_refusal_audit_dropped_total` | counter | — | Audit từ chối drop khi hàng coalesce đầy khoá (lab.29) |
 | `tunnello_shutdown_drain_cut_total` | counter | — | Task conn/relay/listener bị cắt ở deadline shutdown drain (lab.29) |
