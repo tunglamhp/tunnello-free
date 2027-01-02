@@ -39,8 +39,11 @@ checkpoint: cấm claim checkpoint/packet đúng hạn không nêu
 giờ dữ liệu + residual còn mở, cấm claim lane D/E/F đóng
 trọn khi residual còn mở, timestamp bằng chứng sau hạn mà
 vẫn claim đúng hạn là FAIL (so giờ trong cùng mệnh đề);
-wording bounded nêu giờ dữ liệu + residual qua, self-test
-471/471. Mục đích:
+wording bounded nêu giờ dữ liệu + residual còn mở qua
+(qualifier đòi residual/exception còn mở; "residual đã đóng
+hết" không rửa được claim — QC độc lập lab.29 trồng ca này
+lọt ở bản 471, đã siết cùng chuẩn pattern lane D/E/F),
+self-test 489/489. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
