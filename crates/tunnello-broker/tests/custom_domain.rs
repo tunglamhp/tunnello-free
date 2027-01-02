@@ -1116,6 +1116,147 @@ fn acme_complete_retry_after_issued_mock_expired_needs_fresh_begin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// lab.32 D residual: a corrupt `issued_mock` row whose
+/// `cert_not_after` is NULL must fail closed with a named
+/// missing-validity error (never returned as success, never
+/// silently re-issued, no extra audit), another token learns
+/// nothing, and a fresh begin + complete re-issues exactly once.
+/// Mock only: no Pebble, no real CA.
+#[test]
+fn acme_complete_retry_issued_mock_missing_validity_needs_fresh_begin() {
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-acme-missing-validity-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (a, _) = store
+        .create_token(NewToken {
+            slug: Some("shop-a".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .unwrap();
+    let (b, _) = store
+        .create_token(NewToken {
+            slug: Some("shop-b".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .unwrap();
+    let resolver = StaticResolver::new();
+    let row = store
+        .register_domain(&a.id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    store
+        .verify_domain(&a.id, "shop.example.com", BASE, &resolver)
+        .unwrap();
+    let audit_count = |store: &TokenStore, event: &str| {
+        store
+            .list_audit(100)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event == event)
+            .count()
+    };
+
+    let first_challenge = store
+        .begin_acme_mock(&a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    resolver.set_txt(
+        &first_challenge.txt_name,
+        vec![first_challenge.txt_value.clone()],
+    );
+    let issued = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(issued.cert_status, CertStatus::IssuedMock);
+    assert!(issued.cert_not_after.is_some());
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 1);
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 1);
+
+    // Corrupt the row: issued_mock with no validity stamp.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE custom_domains SET cert_not_after = NULL WHERE domain = ?1",
+                rusqlite::params!["shop.example.com"],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    // Retry without a fresh begin: named missing-validity error,
+    // corrupt row not returned, no silent re-issue, no new audit.
+    let err = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .expect_err("issued_mock without validity must not be returned as success");
+    assert!(
+        err.to_string().contains("validity missing"),
+        "error must name the missing validity: {err}"
+    );
+    assert!(
+        err.to_string().contains("begin"),
+        "error must tell the caller to begin again: {err}"
+    );
+    let row = store.get_domain("shop.example.com").unwrap().unwrap();
+    assert_eq!(row.cert_status, CertStatus::IssuedMock);
+    assert_eq!(row.cert_not_after, None, "no silent re-issue on retry");
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 1);
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 1);
+
+    // Another token gets no validity detail about A's domain.
+    let err = store
+        .complete_acme_mock(&b.id, "shop.example.com", &resolver, None)
+        .expect_err("another token cannot complete A's domain");
+    assert!(
+        !err.to_string().contains("validity")
+            && !err.to_string().contains("missing")
+            && !err.to_string().contains("expired"),
+        "wrong token must not learn validity state: {err}"
+    );
+
+    // Fresh begin (new challenge) + complete re-issues once.
+    let second_challenge = store
+        .begin_acme_mock(&a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    assert_ne!(second_challenge.token, first_challenge.token);
+    resolver.set_txt(
+        &second_challenge.txt_name,
+        vec![second_challenge.txt_value.clone()],
+    );
+    let reissued = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(reissued.cert_status, CertStatus::IssuedMock);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(
+        reissued.cert_not_after.is_some_and(|t| t > now),
+        "re-issued cert is unexpired: {:?}",
+        reissued.cert_not_after
+    );
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 2);
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 2);
+
+    // Retry of the fresh issuance is idempotent again.
+    let retry = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .expect("retry after fresh issued_mock is idempotent");
+    assert_eq!(retry.cert_not_after, reissued.cert_not_after);
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acme_http01_without_fetcher_fails_honestly() {
     let fx = start().await;
