@@ -1389,6 +1389,12 @@ pub(crate) struct BrokerState {
     /// actually finishes, so a hung store cannot accumulate
     /// unbounded blocking tasks behind released handshakes.
     admission_semaphore: Arc<Semaphore>,
+    /// Bounds spawned public refusal error-writes (lab.29
+    /// lane E): at most MAX_HTTP_ERROR_WRITES write tasks at
+    /// once (each already has a 5 s write deadline); excess
+    /// connections are closed at once and counted instead of
+    /// spawning unbounded tasks under a refusal flood.
+    error_write_semaphore: Arc<Semaphore>,
     /// Configured blocking-store gate capacity (clamped), for
     /// metrics/doctor occupancy: in-use = capacity - available.
     admission_gate_capacity: usize,
@@ -3513,6 +3519,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
                 .max_concurrent_admissions
                 .clamp(1, MAX_CONCURRENT_ADMISSIONS),
         )),
+        error_write_semaphore: Arc::new(Semaphore::new(MAX_HTTP_ERROR_WRITES)),
         admission_gate_capacity: config
             .max_concurrent_admissions
             .clamp(1, MAX_CONCURRENT_ADMISSIONS),
@@ -5052,12 +5059,7 @@ async fn http_accept_loop(
             .is_allowed()
         {
             state.note_anomaly(AK::PublicRateLimited);
-            tokio::spawn(async move {
-                let mut stream = stream;
-                let _ =
-                    write_http_error(&mut stream, 429, "Too Many Requests", "too many requests")
-                        .await;
-            });
+            spawn_http_error(&state, stream, 429, "Too Many Requests", "too many requests");
             continue;
         }
         let permit = match state.try_acquire_public(peer.ip()) {
@@ -5067,10 +5069,7 @@ async fn http_accept_loop(
                     PublicRefusal::PerIp => (429, "Too Many Requests", "too many requests"),
                     PublicRefusal::Pool => (503, "Service Unavailable", "broker busy"),
                 };
-                tokio::spawn(async move {
-                    let mut stream = stream;
-                    let _ = write_http_error(&mut stream, status, reason, body).await;
-                });
+                spawn_http_error(&state, stream, status, reason, body);
                 continue;
             }
         };
@@ -5217,6 +5216,34 @@ async fn tcp_accept_loop(
         });
     }
     // Listener dropped here: the public TCP port closes with the session.
+}
+
+/// Concurrent spawned public refusal error-writes cap
+/// (lab.29 lane E).
+pub(crate) const MAX_HTTP_ERROR_WRITES: usize = 256;
+
+/// Spawn one refusal error-write under the lane E gate; when
+/// the gate is full the stream is dropped (closed) at once
+/// and counted, never queued.
+fn spawn_http_error(
+    state: &Arc<BrokerState>,
+    mut stream: tokio::net::TcpStream,
+    status: u16,
+    reason: &'static str,
+    body: &'static str,
+) {
+    let permit = match state.error_write_semaphore.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            state.metrics.inc_http_error_write_rejected();
+            drop(stream);
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _ = write_http_error(&mut stream, status, reason, body).await;
+    });
 }
 
 async fn write_http_error<S>(

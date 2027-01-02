@@ -888,9 +888,31 @@ impl DashboardState {
     fn record_login_failure(&self, ip: IpAddr) -> bool {
         let policy = self.login_policy;
         let mut guard = self.login_guard.lock().unwrap();
-        if guard.len() > 10_000 {
+        if !guard.contains_key(&ip) && guard.len() >= crate::portal::GUARD_MAP_CAP {
             let now = Instant::now();
-            guard.retain(|_, e| e.locked_until.map(|u| u > now).unwrap_or(false));
+            guard.retain(|_, e| {
+                e.locked_until.map(|u| u > now).unwrap_or(false)
+                    || e.failures
+                        .iter()
+                        .any(|t| now.duration_since(*t) < policy.window)
+            });
+            if guard.len() >= crate::portal::GUARD_MAP_CAP {
+                let mut candidates: Vec<(Option<Instant>, IpAddr)> = guard
+                    .iter()
+                    .filter(|(_, e)| e.locked_until.map(|u| u <= now).unwrap_or(true))
+                    .map(|(k, e)| (e.failures.first().copied(), *k))
+                    .collect();
+                candidates.sort_by_key(|(t, _)| *t);
+                for (_, k) in candidates {
+                    if guard.len() < crate::portal::GUARD_MAP_CAP - 999 {
+                        break;
+                    }
+                    guard.remove(&k);
+                }
+                if guard.len() >= crate::portal::GUARD_MAP_CAP {
+                    return false;
+                }
+            }
         }
         let entry = guard.entry(ip).or_default();
         let now = Instant::now();

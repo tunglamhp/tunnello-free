@@ -50,10 +50,11 @@ pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
 /// lab.25) + admin handler gate 1 (rejected counter; lab.27
 /// lane A) + public relay pool 5 (capacity/in-use gauges,
 /// pool/per-IP refusal and idle-timeout counters; lab.27
-/// lane B) = 379. Only slots the broker actually
+/// lane B) + http error-write gate 1 (refused counter;
+/// lab.29 lane E) = 380. Only slots the broker actually
 /// configured ever render; the bound is the worst case at the
 /// custom-certificate configuration cap.
-pub const MAX_SERIES: usize = 120 + MAX_CERT_SLOT_SERIES;
+pub const MAX_SERIES: usize = 121 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -419,6 +420,7 @@ pub struct Metrics {
     /// exceeded its execution deadline, or it panicked.
     /// Aggregate only.
     admin_gate_rejected_total: AtomicU64,
+    http_error_write_rejected_total: AtomicU64,
     /// Public relay pool (lab.27 lane B): capacity/in-use gauges
     /// for the shared HTTP/HTTPS/TCP visitor permit pool, plus
     /// since-start counters for visitors refused because the pool
@@ -467,6 +469,7 @@ impl Metrics {
             quota_stale_total: AtomicU64::new(0),
             store_task_failures_total: AtomicU64::new(0),
             admin_gate_rejected_total: AtomicU64::new(0),
+            http_error_write_rejected_total: AtomicU64::new(0),
             public_pool_capacity: AtomicI64::new(0),
             public_pool_in_use: AtomicI64::new(0),
             public_pool_rejected_total: AtomicU64::new(0),
@@ -669,6 +672,18 @@ impl Metrics {
 
     pub fn admin_gate_rejected_total(&self) -> u64 {
         self.admin_gate_rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// One public refusal error-write dropped without writing
+    /// because the lab.29 lane E error-write gate was full
+    /// (connection closed at once instead). Aggregate only.
+    pub fn inc_http_error_write_rejected(&self) {
+        self.http_error_write_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn http_error_write_rejected_total(&self) -> u64 {
+        self.http_error_write_rejected_total.load(Ordering::Relaxed)
     }
 
     /// Public relay pool occupancy at scrape time (lab.27).
@@ -905,6 +920,12 @@ impl Metrics {
             "tunnello_admin_gate_rejected_total {}\n",
             self.admin_gate_rejected_total.load(Ordering::Relaxed)
         ));
+        out.push_str("# HELP tunnello_http_error_write_rejected_total Public refusal error-writes dropped because the bounded error-write gate was full.\n");
+        out.push_str("# TYPE tunnello_http_error_write_rejected_total counter\n");
+        out.push_str(&format!(
+            "tunnello_http_error_write_rejected_total {}\n",
+            self.http_error_write_rejected_total.load(Ordering::Relaxed)
+        ));
         out.push_str("# HELP tunnello_public_pool_capacity Concurrent public visitor connections admitted by the relay pool.\n");
         out.push_str("# TYPE tunnello_public_pool_capacity gauge\n");
         out.push_str(&format!(
@@ -1113,6 +1134,9 @@ impl Metrics {
             quota_stale_total: self.quota_stale_total.load(Ordering::Relaxed),
             store_task_failures_total: self.store_task_failures_total.load(Ordering::Relaxed),
             admin_gate_rejected_total: self.admin_gate_rejected_total.load(Ordering::Relaxed),
+            http_error_write_rejected_total: self
+                .http_error_write_rejected_total
+                .load(Ordering::Relaxed),
             public_pool_capacity: self.public_pool_capacity.load(Ordering::Relaxed),
             public_pool_in_use: self.public_pool_in_use.load(Ordering::Relaxed),
             public_pool_rejected_total: self.public_pool_rejected_total.load(Ordering::Relaxed),
@@ -1188,6 +1212,8 @@ pub struct MetricsSnapshot {
     /// Dashboard/portal handler-gate refusals (lab.27).
     /// Aggregate only, no tenant identity.
     pub admin_gate_rejected_total: u64,
+    /// Error-write gate refusals (lab.29 lane E). Aggregate only.
+    pub http_error_write_rejected_total: u64,
     /// Public relay pool occupancy + refusal/idle counters
     /// (lab.27). Aggregate only; no source IP is ever recorded.
     pub public_pool_capacity: i64,
