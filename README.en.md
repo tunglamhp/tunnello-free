@@ -19,10 +19,9 @@ stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
 > **Status: lab/preview `v0.1.0-lab.29`, not an official
-> release; branch `lab29` not yet merged and no prerelease yet
-> (lab.28 merged via PR #41 into main `b60c1cd`, CI 4/4 incl.
-> ARM64 qemu, unsigned prerelease `v0.1.0-lab.28` with 7
-> assets).** Internal verification: 670 workspace tests
+> release; merged via PR #43 into main `999e4cb`, CI 4/4 incl.
+> ARM64 qemu, unsigned prerelease `v0.1.0-lab.29` with 7
+> assets.** Internal verification: 670 workspace tests
 > (lab.29 round on a real host, TMPDIR on VeraCrypt: 669/670
 > — the only failure was the concurrent quota test
 > `concurrent_usage_writes_from_two_stores_lose_nothing`
