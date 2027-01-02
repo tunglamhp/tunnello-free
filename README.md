@@ -41,9 +41,9 @@ router, không cần IP tĩnh phía client.
 > và slug claim
 > đóng tại sweep nên admission xếp hàng sau store treo không
 > landing claim/lease sau sweep, checker claim
-> tồn tại đòi đúng mẫu số self-test thật 503/503 (mẫu số giả
-> 1/1, dạng biên số 503/5030 và synonym tồn tại chống
-> trượt ngoài danh sách cũ bị chặn), từ lab.29
+> tồn tại đòi đúng mẫu số self-test thật 515/515 (mẫu số giả
+> 1/1, dạng biên số 515/5150 và synonym tồn tại chống
+> trượt ngoài danh sách lab.32 bị chặn), từ lab.29
 > domain verify/ACME-complete qua cổng 4 tác vụ đồng thời + deadline await 10 giây (vượt
 > cổng/quá hạn nhận 503 phân biệt guard 20/giờ/khách 429),
 > guard map portal/dashboard trần cứng 10.000 mục không evict
@@ -271,7 +271,9 @@ router, không cần IP tĩnh phía client.
   đối không bao giờ/luôn giữ cấm), (lab.29) guard chống trượt
   checkpoint + (lab.30/31) mẫu số self-test giả và dạng biên
   số của nó bị chặn, (lab.32) synonym tồn tại chống trượt
-  bị chặn khi thiếu mẫu số thật, self-test 503/503, và
+  bị chặn khi thiếu mẫu số thật, self-test 503/503,
+  (lab.33 lane C) synonym ngoài danh sách lab.32 bị chặn
+  khi thiếu mẫu số thật, self-test 515/515, và
   (lab.14, khi có
   `--bin-dir`) size README khớp từng byte binary đóng gói bị máy
   chặn;

@@ -54,7 +54,15 @@ siết synonym tồn tại chống trượt đo đỏ 8/8 lọt ở lab.31 (bộ
 kiểm tra/công cụ/cơ chế/hàng rào chống trượt, anti-slip guard
 is ready, slip-prevention checker, deadline-slip guard is
 live, dạng không dấu) vào cùng qualifier mẫu số thật, dạng
-bounded nêu đúng mẫu số vẫn qua, self-test 503/503. Mục đích:
+bounded nêu đúng mẫu số vẫn qua, self-test 503/503; lab.33
+lane C siết synonym ngoài danh sách lab.32 đo đỏ 10/10 lọt
+ở lab.32 (hệ thống/lá chắn/quy trình chống trượt đã xong,
+đã triển khai/đang chạy, anti-slip watchdog is ready,
+checkpoint-slip watchdog is deployed, anti-slip guard is
+operational, slip-prevention sentinel is running, dạng
+không dấu, đều citing self-test 1/1) vào cùng qualifier mẫu
+số thật, dạng bounded nêu đúng mẫu số vẫn qua, self-test
+515/515. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".

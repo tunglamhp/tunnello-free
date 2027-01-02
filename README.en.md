@@ -43,9 +43,9 @@ is configured). No inbound router ports, no static IP client-side.
 > and slug claims close at the sweep so an
 > admission queued behind a hung store never lands a
 > claim/lease after the sweep, the checker existence
-> claim must cite the true self-test denominator 503/503
-> (a fabricated 1/1, the digit-boundary form 503/5030 and
-> anti-slip existence synonyms outside the old list are
+> claim must cite the true self-test denominator 515/515
+> (a fabricated 1/1, the digit-boundary form 515/5150 and
+> anti-slip existence synonyms outside the lab.32 list are
 > blocked), since lab.29 domain
 > verify/ACME-complete runs behind a gate of 4
 > concurrent tasks with a 10-second await deadline (excess or
@@ -310,7 +310,9 @@ is configured). No inbound router ports, no static IP client-side.
   checkpoint-slip guard + (lab.30/31) fabricated self-test
   denominators and their digit-boundary forms blocked,
   (lab.32) anti-slip existence synonyms blocked without the
-  true denominator, self-test 503/503, and
+  true denominator, self-test 503/503, (lab.33 lane C)
+  synonyms outside the lab.32 list blocked without the true
+  denominator, self-test 515/515, and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the

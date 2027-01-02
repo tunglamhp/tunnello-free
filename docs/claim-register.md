@@ -531,6 +531,20 @@ pháp synonym ngoài danh sách vẫn có thể lọt, QC độc lập
 trồng lại synonym/BLOCK-1 trên cây hợp nhất là cổng của
 vòng này; BLOCK ký/nhãn hiệu/hosted sale/ACME thật/CMS giữ
 nguyên — dòng lab.32 ở cuối bảng.
+Cập nhật lab.33 lane C (2027-01-02, branch `lab33-c` từ main
+`3efe455`, chưa hợp nhất/phát hành): siết synonym tồn tại
+checker chống trượt ngoài danh sách lab.32 đo đỏ 10/10 lọt
+ở lab.32 (hệ thống/lá chắn/quy trình chống trượt đã xong,
+checker chống trượt đã triển khai, bộ kiểm tra chống trượt
+đang chạy, anti-slip watchdog is ready, checkpoint-slip
+watchdog is deployed, anti-slip guard is operational,
+slip-prevention sentinel is running, dạng không dấu, đều
+citing self-test 1/1) vào cùng qualifier mẫu số thật, dạng
+bounded synonym nêu đúng mẫu số thật vẫn qua (2 ca),
+self-test 515/515 (503 + 10 ca chặn + 2 ca qua). Residual:
+checker vẫn danh sách đóng cú pháp, synonym ngoài danh sách
+vẫn có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME
+thật/CMS giữ nguyên.
 Cập nhật lab.32 lane C (2027-01-02, branch `lab32-c` từ main
 `f2230cd`, chưa hợp nhất/phát hành): siết synonym tồn tại
 checker chống trượt đo đỏ 8/8 lọt ở lab.31 (bộ kiểm tra/công
