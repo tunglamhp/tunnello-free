@@ -1631,14 +1631,19 @@ pub(crate) struct CoalescedAudit {
 
 /// Bounded coalescing queue for refusal-path audit events
 /// (lab.29 lane F). Accounting invariant, exact per unit at
-/// quiescence (queue empty, nothing in flight):
+/// quiescence and at shutdown return:
 /// emitted = written + coalesced + dropped, where written
 /// counts persisted rows (the first event of each row),
 /// coalesced counts extra events merged into a row, and
 /// dropped counts events never persisted. A failed or
 /// shutdown-abandoned row transfers its coalesced extras to
-/// dropped, so the invariant survives failures too. While
-/// rows are queued/in flight the missing term is exactly
+/// dropped, so the invariant survives failures too. The at
+/// most one row still inside its blocking write at shutdown
+/// close is counted dropped provisionally (lab.32 lane F):
+/// if the process exits it is truly lost and already inside
+/// the dropped term; if it lands late, completion transfers
+/// it to written + coalesced exactly once. While rows are
+/// queued/in flight before close the missing term is exactly
 /// those row carriers.
 pub(crate) struct RefusalAuditCoalescer {
     inner: Mutex<RefusalAuditInner>,
@@ -1655,13 +1660,29 @@ struct RefusalAuditInner {
     inflight_rows: usize,
     inflight_events: u64,
     /// Events in the one entry already inside its blocking
-    /// DB write (lab.31 lane F). Shutdown close excludes it
-    /// from the dropped count: it may still land after
-    /// shutdown returns, and counting it dropped as well
-    /// double-counts exactly that entry against the DB.
-    /// Its completion resolves it as written or dropped.
+    /// DB write (lab.31 lane F). At shutdown close it is
+    /// counted dropped provisionally (lab.32 lane F) so the
+    /// accounting is exact at shutdown return even if the
+    /// process then exits and the row is lost; a late
+    /// landing transfers it out of dropped exactly once.
     writing_events: Option<u64>,
+    writing_counted_dropped: bool,
     closed: bool,
+}
+
+/// How a worker completion resolved against shutdown close
+/// (lab.32 lane F), so the caller adjusts metrics once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AuditResolution {
+    /// Completed before close; account normally.
+    Normal,
+    /// The pending write counted dropped at close resolved:
+    /// a landing transfers dropped -> written + coalesced,
+    /// a failure stays dropped (already counted).
+    LateAfterClose,
+    /// Already counted dropped at close and never written;
+    /// account nothing.
+    AlreadyCounted,
 }
 
 impl RefusalAuditCoalescer {
@@ -1672,6 +1693,7 @@ impl RefusalAuditCoalescer {
                 inflight_rows: 0,
                 inflight_events: 0,
                 writing_events: None,
+                writing_counted_dropped: false,
                 closed: false,
             }),
             worker_running: AtomicBool::new(false),
@@ -1757,8 +1779,8 @@ impl RefusalAuditCoalescer {
     /// entry (lab.31 lane F). False when shutdown already
     /// closed and counted the entry dropped: the worker
     /// must not write it. True marks the entry writing, so
-    /// a later close excludes it from the dropped count and
-    /// its completion accounting stays exact either way.
+    /// a later close counts it dropped provisionally and
+    /// its completion transfers it exactly once (lab.32).
     pub(crate) fn begin_write(&self, count: u64) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
@@ -1779,41 +1801,52 @@ impl RefusalAuditCoalescer {
             && inner.inflight_rows == 0
     }
 
-    /// Worker persisted one row of `count` events. Returns
-    /// false when shutdown already counted the row dropped
-    /// (the write may still have landed; accounting stays
-    /// exact and the row is never double-counted).
-    pub(crate) fn mark_written(&self, count: u64) -> bool {
+    /// Worker persisted one row of `count` events.
+    pub(crate) fn mark_written(&self, count: u64) -> AuditResolution {
         let mut inner = self.inner.lock().unwrap();
         inner.inflight_rows = inner.inflight_rows.saturating_sub(1);
         inner.inflight_events = inner.inflight_events.saturating_sub(count);
-        if inner.writing_events == Some(count) {
-            // The entry close excluded from dropped: landing
-            // it resolves as written even after close.
+        let resolution = if inner.writing_events == Some(count) {
             inner.writing_events = None;
+            if inner.writing_counted_dropped {
+                inner.writing_counted_dropped = false;
+                // Provisional drop at close transfers to
+                // written + coalesced extras, exactly once.
+                self.dropped.fetch_sub(count, Ordering::SeqCst);
+                self.coalesced.fetch_add(count - 1, Ordering::SeqCst);
+                AuditResolution::LateAfterClose
+            } else {
+                AuditResolution::Normal
+            }
         } else if inner.closed {
-            return false;
-        }
+            return AuditResolution::AlreadyCounted;
+        } else {
+            AuditResolution::Normal
+        };
         self.written.fetch_add(1, Ordering::SeqCst);
-        true
+        resolution
     }
 
     /// Worker failed to persist one row of `count` events:
-    /// its coalesced extras transfer to dropped.
-    pub(crate) fn mark_failed(&self, count: u64) -> bool {
+    /// its coalesced extras transfer to dropped. A pending
+    /// write already counted dropped at close stays dropped;
+    /// nothing transfers twice.
+    pub(crate) fn mark_failed(&self, count: u64) -> AuditResolution {
         let mut inner = self.inner.lock().unwrap();
         inner.inflight_rows = inner.inflight_rows.saturating_sub(1);
         inner.inflight_events = inner.inflight_events.saturating_sub(count);
         if inner.writing_events == Some(count) {
-            // Excluded from the close drop count, so a failed
-            // late write transfers to dropped here instead.
             inner.writing_events = None;
+            if inner.writing_counted_dropped {
+                inner.writing_counted_dropped = false;
+                return AuditResolution::LateAfterClose;
+            }
         } else if inner.closed {
-            return false;
+            return AuditResolution::AlreadyCounted;
         }
         self.coalesced.fetch_sub(count - 1, Ordering::SeqCst);
         self.dropped.fetch_add(count, Ordering::SeqCst);
-        true
+        AuditResolution::Normal
     }
 
     /// Shutdown close: every queued/in-flight event that was
@@ -1833,15 +1866,19 @@ impl RefusalAuditCoalescer {
             extras += entry.count - 1;
         }
         // The one entry already inside its blocking write
-        // is not counted dropped: it may land after
-        // shutdown returns, and its completion resolves it
-        // as written/dropped exactly once (lab.31 lane F).
+        // is counted dropped provisionally (lab.32 lane F):
+        // exact at shutdown return if the process exits and
+        // loses it; a late landing transfers it to
+        // written + coalesced exactly once, a late failure
+        // leaves it dropped. Never double-counted.
         let writing = inner.writing_events.unwrap_or(0);
-        added += inner.inflight_events - writing;
+        if inner.writing_events.is_some() {
+            inner.writing_counted_dropped = true;
+        }
+        added += inner.inflight_events;
         extras += inner
             .inflight_events
-            .saturating_sub(inner.inflight_rows as u64)
-            - writing.saturating_sub(1);
+            .saturating_sub(inner.inflight_rows as u64);
         inner.inflight_rows = usize::from(inner.writing_events.is_some());
         inner.inflight_events = writing;
         self.coalesced.fetch_sub(extras, Ordering::SeqCst);
@@ -2016,14 +2053,37 @@ impl BrokerState {
                     }
                     .await;
                     if matches!(joined, Some(Some(true))) {
-                        if state.refusal_audit.mark_written(count) && count > 1 {
-                            state.metrics.inc_refusal_audit_coalesced_by(count - 1);
+                        match state.refusal_audit.mark_written(count) {
+                            AuditResolution::Normal => {
+                                if count > 1 {
+                                    state.metrics.inc_refusal_audit_coalesced_by(count - 1);
+                                }
+                            }
+                            AuditResolution::LateAfterClose => {
+                                // Transfer the provisional drop
+                                // counted at shutdown close.
+                                state.metrics.dec_refusal_audit_dropped_by(count);
+                                if count > 1 {
+                                    state.metrics.inc_refusal_audit_coalesced_by(count - 1);
+                                }
+                            }
+                            AuditResolution::AlreadyCounted => {}
                         }
                     } else if matches!(joined, Some(None)) {
                         // Counted dropped at close; never write.
-                    } else if state.refusal_audit.mark_failed(count) {
-                        state.metrics.inc_refusal_audit_dropped_by(count);
-                        state.metrics.inc_store_task_failure();
+                    } else {
+                        match state.refusal_audit.mark_failed(count) {
+                            AuditResolution::Normal => {
+                                state.metrics.inc_refusal_audit_dropped_by(count);
+                                state.metrics.inc_store_task_failure();
+                            }
+                            AuditResolution::LateAfterClose => {
+                                // Dropped already counted at
+                                // close; record the failure once.
+                                state.metrics.inc_store_task_failure();
+                            }
+                            AuditResolution::AlreadyCounted => {}
+                        }
                     }
                 }
             }
@@ -6952,7 +7012,7 @@ mod refusal_audit_shutdown_tests {
         let entries = c.take_all();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].count, 100);
-        assert!(c.mark_written(entries[0].count));
+        assert_eq!(c.mark_written(entries[0].count), AuditResolution::Normal);
         // Exact per unit: 100 emitted = 1 written row +
         // 99 coalesced + 0 dropped.
         assert_eq!(
@@ -7041,16 +7101,17 @@ mod refusal_audit_shutdown_tests {
                 + c.dropped.load(Ordering::SeqCst)
         );
         // A late worker completion never double-counts.
-        assert!(!c.mark_written(10));
+        assert_eq!(c.mark_written(10), AuditResolution::AlreadyCounted);
         assert_eq!(c.written.load(Ordering::SeqCst), 0);
     }
 
-    /// Lab.31 lane F: the entry already inside its blocking
-    /// write at close is excluded from the dropped count and
-    /// resolves exactly once on completion, so emitted =
-    /// written + coalesced + dropped holds against the DB
-    /// even when the row lands after shutdown returns. A
-    /// failed late write transfers to dropped instead.
+    /// Lab.32 lane F: the entry already inside its blocking
+    /// write at close is counted dropped provisionally, so
+    /// emitted = written + coalesced + dropped holds at
+    /// shutdown return (process exit loses the row inside
+    /// the dropped term). A late landing transfers it to
+    /// written + coalesced exactly once; a late failure
+    /// leaves it dropped, counted once.
     #[test]
     fn refusal_audit_writing_entry_not_double_counted_at_close() {
         let c = RefusalAuditCoalescer::new();
@@ -7063,11 +7124,26 @@ mod refusal_audit_shutdown_tests {
         for _ in 0..5 {
             c.emit("auth_lockout", None, "reason=brute_force_guard");
         }
-        // Only the queued 5 drop at close; the writing 40 do not.
-        assert_eq!(c.close_count_dropped(), 5);
+        // Queued 5 + pending writing 40 all drop at close:
+        // exact at shutdown return, pending included.
+        assert_eq!(c.close_count_dropped(), 45);
+        assert_eq!(c.dropped.load(Ordering::SeqCst), 45);
+        assert_eq!(c.coalesced.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            c.emitted.load(Ordering::SeqCst),
+            c.written.load(Ordering::SeqCst)
+                + c.coalesced.load(Ordering::SeqCst)
+                + c.dropped.load(Ordering::SeqCst)
+        );
         assert!(!c.begin_write(5), "no new write may begin after close");
-        assert!(c.mark_written(40), "late landing resolves as written");
+        assert_eq!(
+            c.mark_written(40),
+            AuditResolution::LateAfterClose,
+            "late landing transfers out of dropped"
+        );
         assert_eq!(c.written.load(Ordering::SeqCst), 1);
+        assert_eq!(c.dropped.load(Ordering::SeqCst), 5);
+        assert_eq!(c.coalesced.load(Ordering::SeqCst), 39);
         assert_eq!(
             c.emitted.load(Ordering::SeqCst),
             c.written.load(Ordering::SeqCst)
@@ -7081,8 +7157,13 @@ mod refusal_audit_shutdown_tests {
         }
         let taken = c.take_all();
         assert!(c.begin_write(taken[0].count));
-        assert_eq!(c.close_count_dropped(), 0);
-        assert!(c.mark_failed(7), "failed late write transfers to dropped");
+        assert_eq!(c.close_count_dropped(), 7);
+        assert_eq!(c.dropped.load(Ordering::SeqCst), 7);
+        assert_eq!(
+            c.mark_failed(7),
+            AuditResolution::LateAfterClose,
+            "failed late write stays dropped, counted once"
+        );
         assert_eq!(c.dropped.load(Ordering::SeqCst), 7);
         assert_eq!(c.coalesced.load(Ordering::SeqCst), 0);
         assert_eq!(
