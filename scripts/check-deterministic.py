@@ -749,8 +749,12 @@ RESIDUAL_CLAIMS = [
     # check_residual_claims, which parses both times.
     (r"(?:checkpoint|packet|gói checkpoint|goi checkpoint)"
      r"[^.;]{0,60}?(?:đúng hạn|dung han|trước hạn|truoc han|"
-     r"on[ -]time|đóng đúng|dong dung|closed on time)|"
-     r"(?:đúng hạn|dung han|on[ -]time)[^.;]{0,40}?"
+     r"kịp hạn|kip han|đúng tiến độ|dung tien do|đúng lịch|"
+     r"dung lich|on[ -]time|in time|đóng đúng|dong dung|"
+     r"closed on time|met the deadline|beat the deadline|"
+     r"ahead of (?:the )?deadline)|"
+     r"(?:đúng hạn|dung han|kịp hạn|kip han|on[ -]time|"
+     r"met the deadline)[^.;]{0,40}?"
      r"(?:checkpoint|packet)",
      "checkpoint/packet on-time claim without data-time + "
      "residual bound (lab.29 checkpoint-slip guard)",
@@ -763,15 +767,32 @@ RESIDUAL_CLAIMS = [
     # open residual/exception passes via the qualifier.
     (r"(?:lane\s*)?[def]\b[^.;]{0,50}?"
      r"(?:đóng trọn|dong tron|đóng hoàn toàn|dong hoan toan|"
-     r"fully closed|closed completely|hoàn tất trọn|"
-     r"hoan tat tron|không còn residual|khong con residual|"
-     r"no (?:open )?residuals?|zero residuals?)|"
-     r"(?:đóng trọn|dong tron|fully closed)[^.;]{0,30}?"
+     r"đóng hết|dong het|xong trọn|xong tron|"
+     r"hoàn thành toàn bộ|hoan thanh toan bo|"
+     r"fully closed|closed completely|closed in full|"
+     r"hoàn tất trọn|hoan tat tron|không còn residual|"
+     r"khong con residual|no (?:open )?residuals?|"
+     r"zero residuals?|no open items|nothing left open)|"
+     r"(?:đóng trọn|dong tron|xong trọn|xong tron|"
+     r"fully closed|closed in full)[^.;]{0,30}?"
      r"(?:lane\s*)?[def]\b",
      "lane D/E/F fully-closed claim while residuals open "
      "(lab.29 checkpoint-slip guard)",
      r"(?:residual[^.;]{0,30}?(?:còn|con|open|mở|mo)|"
      r"chưa đóng|chua dong|exception|BLOCK)"),
+    # Lab.29 checkpoint-slip guard, existence claim: saying
+    # the anti-slip checker exists/is done is honest only
+    # with its self-test denominator in the same clause.
+    (r"(?:checker chống trượt|checker chong truot|"
+     r"guard chống trượt|guard chong truot|"
+     r"checkpoint[- ]slip (?:guard|checker)|"
+     r"anti[- ]slip checker)"
+     r"[^.;]{0,50}?(?:đã có|da co|đã xong|da xong|"
+     r"hoàn thành|hoan thanh|is in place|landed|done|"
+     r"đã landing|da landing)",
+     "checkpoint-slip checker exists claim without "
+     "self-test denominator (lab.29)",
+     r"self-test\s*\d+\s*/\s*\d+"),
 ]
 NEGATION = re.compile(
     # BLOCK needs a word boundary (lab.11): "Unblocked: ..." and
@@ -1779,7 +1800,9 @@ class Checker:
             return
         if not re.search(
                 r"đúng hạn|dung han|trước hạn|truoc han|"
-                r"on[ -]time|đóng đúng|dong dung",
+                r"kịp hạn|kip han|đúng tiến độ|dung tien do|"
+                r"on[ -]time|in time|đóng đúng|dong dung|"
+                r"met the deadline|beat the deadline",
                 clause, re.IGNORECASE):
             return
         evidence = re.search(
@@ -3895,6 +3918,26 @@ def self_test():
          'Lane D đóng trọn, không còn residual nào.'),
         ("lane e f fully closed english caught (lab.29)",
          'Lane E and lane F are fully closed with no residuals.'),
+        ("checkpoint bypass markdown-split caught (lab.29)",
+         'Checkpoint đóng **đúng hạn**, mọi việc xong.'),
+        ("checkpoint bypass synonym kip han caught (lab.29)",
+         'Packet checkpoint kịp hạn, không vấn đề gì.'),
+        ("checkpoint bypass diacritic-less synonym caught (lab.29)",
+         'Checkpoint dong dung tien do, khong van de.'),
+        ("checkpoint bypass met deadline english caught (lab.29)",
+         'The checkpoint met the deadline with everything done.'),
+        ("checkpoint bypass qualifier no residual caught (lab.29)",
+         'Checkpoint đóng đúng hạn, dữ liệu tới 12:02.'),
+        ("checkpoint bypass qualifier no data time caught (lab.29)",
+         'Checkpoint đóng đúng hạn, residual E còn mở.'),
+        ("lane bypass xong tron caught (lab.29)",
+         'Lane F xong trọn, không còn gì mở.'),
+        ("lane bypass closed in full caught (lab.29)",
+         'Lane D is closed in full, no open items.'),
+        ("checker exists no self-test caught (lab.29)",
+         'Checker chống trượt checkpoint đã có và đã xong.'),
+        ("checker exists diacritic-less caught (lab.29)",
+         'Guard chong truot checkpoint da co, da landing.'),
         ("residual xac minh khong bao gio treo caught (lab.28)",
          'Xác minh tên miền không bao giờ treo worker, DNS treo không ảnh hưởng.'),
         ("residual domain verification always finishes caught (lab.28)",
@@ -3953,6 +3996,14 @@ def self_test():
          'Checkpoint trượt hạn 12:15, dữ liệu tới 12:20, exception package đã ghi, residual F còn mở.'),
         ("lane d packet bounded residual passes (lab.29)",
          'Lane D đóng packet 11:41, dữ liệu tới 11:41, residual D3 và D5 còn mở.'),
+        ("checkpoint bounded english passes (lab.29)",
+         'Checkpoint closed on time, data as of 12:02, residual E still open.'),
+        ("checkpoint bounded diacritic-less passes (lab.29)",
+         'Checkpoint dong dung han, du lieu toi 12:02, residual E con mo.'),
+        ("checker exists with self-test passes (lab.29)",
+         'Checker chống trượt checkpoint đã có, self-test 471/471 xanh.'),
+        ("lane packet residual english passes (lab.29)",
+         'Lane F packet closed 11:43, data as of 11:43, residual F-R7 still open.'),
         ("residual domain verify qua cong admission timeout passes (lab.29)",
          'Domain verify chạy qua cổng admission với timeout await, quá tải nhận 503.'),
         ("residual serve poll full reload truth passes (lab.28)",
