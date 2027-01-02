@@ -416,6 +416,12 @@ UDP_MAX_DISTANCE = 80
 # now use. Naming the residual without an exception marker
 # ("luôn dùng ngay kể cả khi store contended") is laundering
 # and still fails.
+# Lab.30: true self-test denominator. The checkpoint-slip
+# existence qualifier below demands exactly this number, so a
+# fabricated "self-test 1/1" no longer launders the claim
+# (QC lab.29 residual). self_test() fails if the real case
+# count drifts from this constant; update both together.
+SELF_TEST_CASES = 491
 RESIDUAL_CLAIMS = [
     (r"không bao giờ (?:nhận|bị|gặp|trả về) (?:một )?"
      r"(?:HTTP )?401|khong bao gio (?:nhan|bi|gap) (?:mot )?401|"
@@ -805,6 +811,9 @@ RESIDUAL_CLAIMS = [
     # Lab.29 checkpoint-slip guard, existence claim: saying
     # the anti-slip checker exists/is done is honest only
     # with its self-test denominator in the same clause.
+    # Lab.30: the denominator must be the true one
+    # (SELF_TEST_CASES), not any N/N -- "self-test 1/1"
+    # planted by QC lab.29 passed before this.
     (r"(?:checker chống trượt|checker chong truot|"
      r"guard chống trượt|guard chong truot|"
      r"checkpoint[- ]slip (?:guard|checker)|"
@@ -814,7 +823,7 @@ RESIDUAL_CLAIMS = [
      r"đã landing|da landing)",
      "checkpoint-slip checker exists claim without "
      "self-test denominator (lab.29)",
-     r"self-test\s*\d+\s*/\s*\d+"),
+     rf"self-test\s*{SELF_TEST_CASES}\s*/\s*{SELF_TEST_CASES}"),
 ]
 NEGATION = re.compile(
     # BLOCK needs a word boundary (lab.11): "Unblocked: ..." and
@@ -3960,6 +3969,10 @@ def self_test():
          'Checker chống trượt checkpoint đã có và đã xong.'),
         ("checker exists diacritic-less caught (lab.29)",
          'Guard chong truot checkpoint da co, da landing.'),
+        ("checker exists fake denominator 1/1 caught (lab.30)",
+         'Checker chống trượt checkpoint đã có, self-test 1/1 xanh.'),
+        ("checker exists wrong denominator caught (lab.30)",
+         'Checker chống trượt checkpoint đã có, self-test 999/999 xanh.'),
         ("checkpoint qc qualifier residual closed all caught (lab.29)",
          'Checkpoint đóng đúng hạn, dữ liệu tới 12:02, residual đã đóng hết.'),
         ("checkpoint qualifier residual da dong het caught (lab.29)",
@@ -4047,7 +4060,7 @@ def self_test():
         ("checkpoint bounded diacritic-less passes (lab.29)",
          'Checkpoint dong dung han, du lieu toi 12:02, residual E con mo.'),
         ("checker exists with self-test passes (lab.29)",
-         'Checker chống trượt checkpoint đã có, self-test 489/489 xanh.'),
+         'Checker chống trượt checkpoint đã có, self-test 491/491 xanh.'),
         ("lane packet residual english passes (lab.29)",
          'Lane F packet closed 11:43, data as of 11:43, residual F-R7 still open.'),
         ("checkpoint bounded exception con mo passes (lab.29)",
@@ -4119,6 +4132,14 @@ def self_test():
                  lambda r, t=text: _fixture(
                      r, GOOD_VI, GOOD_EN, docs={"x.md": t}))
 
+    if len(cases) != SELF_TEST_CASES:
+        cases.append(("self-test denominator constant matches "
+                      f"real count {len(cases)} (lab.30)", False,
+                      f"SELF_TEST_CASES={SELF_TEST_CASES} but "
+                      f"{len(cases)} cases ran; update the "
+                      "constant and docs together"))
+        print(f"self-test FAIL: denominator constant "
+              f"{SELF_TEST_CASES} != real {len(cases) - 1}")
     failed = [c for c in cases if not c[1]]
     print(f"check-deterministic self-test: "
           f"{len(cases) - len(failed)}/{len(cases)} PASS")

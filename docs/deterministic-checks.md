@@ -43,7 +43,11 @@ wording bounded nêu giờ dữ liệu + residual còn mở qua
 (qualifier đòi residual/exception còn mở; "residual đã đóng
 hết" không rửa được claim — QC độc lập lab.29 trồng ca này
 lọt ở bản 471, đã siết cùng chuẩn pattern lane D/E/F),
-self-test 489/489. Mục đích:
+self-test 489/489; lab.30 siết claim tồn tại checker chống
+trượt phải nêu đúng mẫu số self-test thật (hằng số
+`SELF_TEST_CASES`, self-test tự đối chiếu số ca thật, mẫu số
+giả 1/1 và 999/999 trồng bị chặn — residual QC độc lập
+lab.29), self-test 491/491. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
@@ -121,7 +125,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.29 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.30 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
