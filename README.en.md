@@ -18,12 +18,12 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.33`, not an official
-> release; lane C `5202a85` + lane D/F `094351e` merged onto
-> main `3efe455`, CI 4/4 incl. ARM64
-> qemu, unsigned prerelease `v0.1.0-lab.33` with 7 assets.**
-> Internal verification: 684 workspace tests (683 in lab.32
-> + 1 lane D/F race test; lab.33 round on a real host), since lab.31 the
+> **Status: lab/preview `v0.1.0-lab.34`, not an official
+> release; lane F `b3e712b` + lane D `3ed365d` merged onto
+> main `d8bb6d9`, CI 4/4 incl. ARM64
+> qemu, unsigned prerelease `v0.1.0-lab.34` with 7 assets.**
+> Internal verification: 686 workspace tests (684 in lab.33
+> + 2 lane F/D residual tests; lab.34 round on a real host), since lab.31 the
 > production 10-second domain-task deadline is measured over
 > real HTTP (503 + Retry-After 5, `/healthz` 200 while the
 > resolver hangs, timeout counter increments by 1, recovery
@@ -36,7 +36,12 @@ is configured). No inbound router ports, no static IP client-side.
 > lab.33 the concurrent-completion race where the winner
 > leaves a NULL row (`changed == 0`) has its own deterministic
 > dynamic test, proven by a mutation removing that branch's
-> check going red with the branch's generic error), a
+> check going red with the branch's generic error; since
+> lab.34 the expired variant on the same `changed == 0`
+> branch also has its own deterministic dynamic test, proven
+> by a mutation removing that branch's expired check going
+> red with the branch's generic error, no production code
+> change), a
 > refusal-audit entry mid-write at shutdown is accounted
 > exactly at quiescence and since lab.32 also exactly at
 > shutdown return (the pending row counts as provisional
@@ -46,7 +51,16 @@ is configured). No inbound router ports, no static IP client-side.
 > return or be lost on immediate exit, but is now accounted)
 > and slug claims close at the sweep so an
 > admission queued behind a hung store never lands a
-> claim/lease after the sweep, the checker existence
+> claim/lease after the sweep; since lab.34 an admission that
+> claimed before the sweep but stalls in the post-claim
+> frozen-check also never lands its lease after the sweep
+> (claim-still-live check before the lease, and if the sweep
+> runs between the check and the landing the admission rolls
+> its own lease back immediately; measured red on the
+> baseline with 1 lease landing after shutdown return, 0
+> after the fix; exiting the process at the exact landing
+> instant stays bounded by TTL/heartbeat-stale), the checker
+> existence
 > claim must cite the true self-test denominator 515/515
 > (a fabricated 1/1, the digit-boundary form 515/5150 and
 > anti-slip existence synonyms outside the lab.32 list are
@@ -329,7 +343,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.33 package itself is still unsigned
+  rejected; the lab.34 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -352,10 +366,10 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.33 binaries (packaged with
-`scripts/package.sh` on a real host in the lab.33 round,
+reconnect 0.58 s. Stripped lab.34 binaries (packaged with
+`scripts/package.sh` on a real host in the lab.34 round,
 checker `--bin-dir` matches these numbers byte for byte):
-broker 5,707,856 B (6 MiB budget; lab.32 on a real host
+broker 5,713,616 B (6 MiB budget; lab.33 on a real host
 5,707,856 B), client 2,281,512 B (3 MiB budget), acme
 2,857,736 B. Building needs Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
