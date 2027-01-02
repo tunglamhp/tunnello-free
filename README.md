@@ -18,13 +18,13 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.34`, chưa phát hành chính
-> thức; hợp nhất lane F `b3e712b` + lane D `3ed365d` lên
-> main `d8bb6d9`, CI 4/4 gồm ARM64 qemu,
-> prerelease unsigned `v0.1.0-lab.34` 7 asset.**
+> **Trạng thái: lab/preview `v0.1.0-lab.35`, chưa phát hành chính
+> thức; hợp nhất lane F `3371b6a` + lane D `cef3d08` + lane C
+> `3c6c759` lên main `d993d52`, CI 4/4 gồm ARM64 qemu,
+> prerelease unsigned `v0.1.0-lab.35` 7 asset.**
 > Kiểm chứng nội bộ:
-> 686 test workspace (684 lab.33 + 2 test residual lane F/D; máy thật
-> lamqt-ev vòng lab.34), từ lab.31 deadline sản xuất 10 giây
+> 688 test workspace (686 lab.34 + 2 test residual lane F/D; máy thật
+> lamqt-ev vòng lab.35), từ lab.31 deadline sản xuất 10 giây
 > của domain task đã đo qua HTTP thật (503 + Retry-After 5,
 > `/healthz` 200 khi resolver treo, counter timeout tăng 1,
 > hồi phục sau khi nhả), ACME-complete mock retry sau
@@ -38,7 +38,11 @@ router, không cần IP tĩnh phía client.
 > lab.34 biến thể expired ở cùng nhánh `changed == 0` cũng có
 > test động xác định riêng, đột biến gỡ kiểm tra expired ở
 > đúng nhánh đo đỏ lỗi chung của nhánh, không đổi code
-> production),
+> production; từ lab.35 biến thể revoked ở cùng nhánh cũng
+> nhận lỗi nêu tên phải re-register/verify lại trước khi
+> begin mới ở cả hai nhánh lỗi, token khác vẫn lỗi chung
+> không lộ trạng thái revoked, test động xác định riêng đột
+> biến gỡ kiểm tra ở đúng nhánh đo đỏ lỗi chung của nhánh),
 > audit từ chối đang ghi lúc shutdown được kế toán đúng ở
 > quiescence và từ lab.32 đúng cả tại lúc shutdown return
 > (hàng pending đếm dropped provisional, landing muộn chuyển
@@ -53,10 +57,20 @@ router, không cần IP tĩnh phía client.
 > sweep chạy giữa kiểm và landing thì admission tự rollback
 > lease ngay; đo đỏ baseline lease landing sau shutdown
 > return 1 lần, sau vá 0; thoát tiến trình đúng khoảnh khắc
-> landing vẫn bound bởi TTL/heartbeat-stale), checker claim
-> tồn tại đòi đúng mẫu số self-test thật 515/515 (mẫu số giả
-> 1/1, dạng biên số 515/5150 và synonym tồn tại chống
-> trượt ngoài danh sách lab.32 bị chặn), từ lab.29
+> landing vẫn bound bởi TTL/heartbeat-stale; từ lab.35
+> cleanup bị cắt khi đang xếp hàng chờ admission gate không
+> còn mất vĩnh viễn khi store hồi phục trong cửa sổ rescue
+> 500 ms của shutdown — pha rescue landing lease/quota
+> flush/`session_close` đúng một lần qua claim exactly-once,
+> đo đỏ baseline leases=1/events=[session_open]/quota_active=1
+> tại shutdown return, sau vá 0/[session_open, session_close]/0,
+> đột biến gỡ rescue đo đỏ lại đúng số baseline; cleanup bị
+> cắt trước khi qua chờ `session_open` hoặc rescue quá
+> 500 ms khi store còn treo vẫn có thể mất khi thoát ngay),
+> checker claim
+> tồn tại đòi đúng mẫu số self-test thật 527/527 (mẫu số giả
+> 1/1, dạng biên số 527/5270 và synonym/qualifier tuyệt đối
+> hoá residual/F/D ngoài danh sách lab.34 bị chặn), từ lab.29
 > domain verify/ACME-complete qua cổng 4 tác vụ đồng thời + deadline await 10 giây (vượt
 > cổng/quá hạn nhận 503 phân biệt guard 20/giờ/khách 429),
 > guard map portal/dashboard trần cứng 10.000 mục không evict
@@ -286,7 +300,10 @@ router, không cần IP tĩnh phía client.
   số của nó bị chặn, (lab.32) synonym tồn tại chống trượt
   bị chặn khi thiếu mẫu số thật, self-test 503/503,
   (lab.33 lane C) synonym ngoài danh sách lab.32 bị chặn
-  khi thiếu mẫu số thật, self-test 515/515, và
+  khi thiếu mẫu số thật, self-test 515/515,
+  (lab.35 lane C) synonym/qualifier tuyệt đối hoá
+  residual/F/D ngoài danh sách lab.34 bị chặn, bounded nêu
+  đúng mẫu số thật vẫn qua, self-test 527/527, và
   (lab.14, khi có
   `--bin-dir`) size README khớp từng byte binary đóng gói bị máy
   chặn;
@@ -297,7 +314,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.34 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.35 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -318,10 +335,10 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.34 (đóng gói bằng `scripts/package.sh` trên
-lamqt-ev vòng lab.34, checker `--bin-dir` khớp từng byte với
-số này): broker 5.713.616 B (trần 6 MiB; lab.33 lamqt-ev
-5.707.856 B), client 2.281.512 B (trần 3 MiB), acme
+stripped lab.35 (đóng gói bằng `scripts/package.sh` trên
+lamqt-ev vòng lab.35, checker `--bin-dir` khớp từng byte với
+số này): broker 5.720.656 B (trần 6 MiB; lab.34 lamqt-ev
+5.713.616 B), client 2.281.512 B (trần 3 MiB), acme
 2.857.736 B. Build cần
 Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,

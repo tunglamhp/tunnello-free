@@ -141,6 +141,24 @@ async fn start(db: &Path, extra: &[TokenRecord]) -> BrokerHandle {
     .expect("broker starts")
 }
 
+async fn start_gate1(db: &Path, extra: &[TokenRecord]) -> BrokerHandle {
+    let store = TokenStore::open(db).unwrap();
+    let mut tokens = store.list_tokens(false).unwrap();
+    tokens.extend(extra.iter().cloned());
+    start_broker(BrokerConfig {
+        tokens,
+        store: Some(store),
+        slug_freeze_file: Some(slug_freeze_path_for_store(db)),
+        base_domain: "localhost".to_string(),
+        max_concurrent_handshakes: 8,
+        max_concurrent_admissions: 1,
+        handshake_timeout: Duration::from_secs(10),
+        ..BrokerConfig::default()
+    })
+    .await
+    .expect("broker starts")
+}
+
 /// (session_open, session_close) audit events in row order.
 fn audit_session_events(db: &Path) -> Vec<String> {
     let conn = rusqlite::Connection::open(db).unwrap();
@@ -784,5 +802,113 @@ async fn admission_claimed_before_sweep_lease_never_lands_after() {
         frozen.iter().any(|f| f.slug == swept_slug),
         "swept slug stays frozen after late admission resolves: {frozen:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lab.35 lane F residual, dynamic: a session cleanup queued
+/// behind the single admission-gate permit (held by the
+/// refusal-audit worker inside a hung store write) is cut at
+/// the conn-drain deadline. The cleanup future is aborted
+/// while awaiting the gate, so its blocking half (lease
+/// release, quota flush, `session_close` audit) must not be
+/// lost forever: when the store recovers inside the shutdown
+/// rescue window, shutdown itself lands it exactly once
+/// before returning. Baseline: lease row remains, no
+/// `session_close`, quota slot stays active at return and at
+/// quiescence (only lease TTL bounds the residue).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_cut_behind_gate_lands_exactly_once_on_store_recovery() {
+    let dir = temp_dir("cleanup35");
+    let db = dir.join("tokens.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (owner_rec, owner) = store.create_token(new_token("lab35-cleanup")).unwrap();
+    let (cap_rec, cap_token) = store.create_token(capped_token("lab35-cap")).unwrap();
+    store
+        .record_usage(&cap_rec.id, &utc_period(now_unix_secs()), 100, 0)
+        .unwrap();
+    drop(store);
+
+    let broker = std::sync::Arc::new(start_gate1(&db, &[]).await);
+    let addr = broker.ws_addr();
+    let (outcome, write, read) = hello_once(addr, &owner).await.expect("connect owner");
+    assert!(matches!(outcome, HelloOutcome::Ack(_)), "owner acks");
+    // Let session_open land before locking the store.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(audit_session_events(&db), vec!["session_open".to_string()]);
+    assert_eq!(lease_count(&db, "lab35-cleanup"), 1, "lease landed");
+
+    let locker = rusqlite::Connection::open(&db).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    // One refusal: the audit worker takes the only gate permit
+    // and blocks inside its DB write on the external lock.
+    let (outcome, cwrite, cread) = hello_once(addr, &cap_token).await.expect("connect cap");
+    assert!(matches!(outcome, HelloOutcome::Error(ref c) if c == "quota_exceeded"));
+    drop(cwrite);
+    drop(cread);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Shutdown: owner cleanup queues behind the gate permit,
+    // conn task is cut at the 3s grace deadline.
+    let started = Instant::now();
+    let shutdown_broker = broker.clone();
+    let shutdown = tokio::spawn(async move { shutdown_broker.shutdown().await });
+    let mut cut_seen = false;
+    for _ in 0..1000 {
+        if broker.metrics_snapshot().shutdown_drain_cut_total >= 1 {
+            cut_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(cut_seen, "conn task must be cut at the drain deadline");
+    // Let the abort actually drop the cleanup future, then let
+    // the store recover inside the rescue window.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    locker.execute_batch("ROLLBACK").unwrap();
+    drop(locker);
+    timeout(Duration::from_secs(10), shutdown)
+        .await
+        .expect("shutdown resolves")
+        .expect("shutdown task");
+    let elapsed = started.elapsed();
+    eprintln!("cleanup-cut shutdown elapsed: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "shutdown must stay inside phase budget + bounded rescue/persist, took {elapsed:?}"
+    );
+    drop(write);
+    drop(read);
+
+    let leases = lease_count(&db, "lab35-cleanup");
+    let events = audit_session_events(&db);
+    let active = broker
+        .quota_snapshot(&owner_rec.id)
+        .map(|q| q.active_sessions)
+        .unwrap_or(0);
+    eprintln!("at shutdown return: leases={leases} events={events:?} quota_active={active}");
+    assert_eq!(
+        leases, 0,
+        "cut cleanup lease release must land before shutdown return"
+    );
+    assert_eq!(
+        events,
+        vec!["session_open".to_string(), "session_close".to_string()],
+        "cut cleanup session_close must land exactly once before shutdown return"
+    );
+    assert_eq!(active, 0, "cut cleanup quota slot must be released");
+    let frozen = load_slug_freeze_file(&slug_freeze_path_for_store(&db)).unwrap();
+    assert!(
+        frozen.iter().any(|f| f.slug == "lab35-cleanup"),
+        "slug stays frozen: {frozen:?}"
+    );
+    // Exactly once at quiescence: no duplicate close lands late.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        audit_session_events(&db),
+        vec!["session_open".to_string(), "session_close".to_string()],
+        "no duplicate session_close at quiescence"
+    );
+    assert_eq!(lease_count(&db, "lab35-cleanup"), 0, "no lease residue");
     let _ = std::fs::remove_dir_all(&dir);
 }

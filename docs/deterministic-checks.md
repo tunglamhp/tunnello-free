@@ -63,7 +63,16 @@ operational, slip-prevention sentinel is running, dạng
 không dấu, đều citing self-test 1/1) vào cùng qualifier mẫu
 số thật, dạng bounded nêu đúng mẫu số vẫn qua, self-test
 515/515; lab.34 không đổi checker, self-test giữ nguyên
-515/515. Mục đích:
+515/515; lab.35 lane C siết synonym/qualifier tuyệt đối hoá
+residual/F/D ngoài danh sách lab.34 đo đỏ 10/10 lọt ở
+lab.34 (màng lọc/vệ binh chống trượt, đã vào vận hành,
+anti-slip shield, milestone-slip tripwire is armed, dạng
+không dấu/markdown-split, lane F khép lại toàn bộ + residual
+sạch bóng, lane D wrapped up completely + residuals
+cleared, qualifier residual còn mở đã đóng hết) vào cùng
+qualifier mẫu số thật + qualifier residual còn mở riêng
+biệt, dạng bounded nêu đúng mẫu số/residual còn mở vẫn qua,
+self-test 527/527. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
@@ -141,7 +150,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.34 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.35 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
