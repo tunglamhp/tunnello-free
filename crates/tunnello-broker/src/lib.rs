@@ -1004,6 +1004,26 @@ impl SlugRegistry {
         self.release_at(slug, session_owner, now_unix_secs());
     }
 
+    /// Release every live claim into the freeze table (lab.30
+    /// lane F shutdown sweep): a connection task cut at the
+    /// drain deadline may never run its own cleanup release,
+    /// so shutdown itself moves remaining owners to freeze
+    /// before the final persist. Returns how many were swept.
+    /// A late cleanup release for a swept slug is a no-op
+    /// (owner already gone), so this cannot double-freeze.
+    pub fn release_all_to_freeze(&mut self) -> usize {
+        let owners: Vec<(String, u64)> = self
+            .owners
+            .iter()
+            .map(|(slug, owner)| (slug.clone(), owner.session_owner))
+            .collect();
+        let swept = owners.len();
+        for (slug, session_owner) in owners {
+            self.release(&slug, session_owner);
+        }
+        swept
+    }
+
     pub fn release_at(&mut self, slug: &str, session_owner: u64, now_unix: i64) {
         let is_owner = self
             .owners
@@ -1571,6 +1591,12 @@ pub(crate) const REFUSAL_AUDIT_QUEUE_CAP: usize = 1_024;
 pub(crate) const LISTENER_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
 pub(crate) const CONN_DRAIN_GRACE: Duration = Duration::from_secs(3);
 pub(crate) const AUDIT_FLUSH_DEADLINE: Duration = Duration::from_millis(500);
+/// Lab.30 lane F: the final freeze persist is bounded too.
+/// The freeze file is written first (small, local); the store
+/// merge behind it can block on a hung store for a whole busy
+/// timeout, so shutdown awaits the persist only this long and
+/// logs/counts a timeout instead of stretching the drain.
+pub(crate) const FINAL_PERSIST_DEADLINE: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(crate) struct CoalescedAudit {
@@ -1686,6 +1712,16 @@ impl RefusalAuditCoalescer {
         inner.inflight_rows += entries.len();
         inner.inflight_events += entries.iter().map(|e| e.count).sum::<u64>();
         entries
+    }
+
+    /// True once shutdown closed the queue and counted the
+    /// remainder dropped. The worker checks this before
+    /// writing each taken entry (lab.30 lane F): entries not
+    /// yet started must not land after being counted dropped.
+    /// At most the one entry already inside its blocking
+    /// write can still land late; it is never double-counted.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap().closed
     }
 
     pub(crate) fn queued_len(&self) -> usize {
@@ -1878,6 +1914,12 @@ impl BrokerState {
                     break;
                 }
                 for entry in entries {
+                    if state.refusal_audit.is_closed() {
+                        // Shutdown already counted this entry
+                        // dropped; writing it now would land a
+                        // row the accounting calls dropped.
+                        break;
+                    }
                     let detail = if entry.count > 1 {
                         format!(
                             "{} count={} first={} last={}",
@@ -1892,7 +1934,9 @@ impl BrokerState {
                     let joined = async {
                         let _permit = gate.acquire_owned().await.ok()?;
                         tokio::task::spawn_blocking(move || {
-                            blocking.audit(&entry.event, entry.token_id.as_deref(), &detail);
+                            if !blocking.refusal_audit.is_closed() {
+                                blocking.audit(&entry.event, entry.token_id.as_deref(), &detail);
+                            }
                         })
                         .await
                         .ok()
@@ -2358,17 +2402,24 @@ impl BrokerState {
         if self.slug_freeze_file.is_none() && self.store.is_none() {
             return;
         }
-        let _guard = self.slug_freeze_persist_lock.lock().unwrap();
-        let entries = self
-            .registry
-            .lock()
-            .unwrap()
-            .frozen_entries(now_unix_secs());
-        if let Some(path) = &self.slug_freeze_file {
-            if let Err(e) = save_slug_freeze_file(path, &entries) {
-                eprintln!("tunnello-broker: WARNING cannot persist slug freeze file: {e}");
+        let entries = {
+            let _guard = self.slug_freeze_persist_lock.lock().unwrap();
+            let entries = self
+                .registry
+                .lock()
+                .unwrap()
+                .frozen_entries(now_unix_secs());
+            if let Some(path) = &self.slug_freeze_file {
+                if let Err(e) = save_slug_freeze_file(path, &entries) {
+                    eprintln!("tunnello-broker: WARNING cannot persist slug freeze file: {e}");
+                }
             }
-        }
+            entries
+        };
+        // Store merge outside the persist lock (lab.30 lane F):
+        // merge is order-insensitive (max freeze wins), and a
+        // hung store must not block a later persist's freeze
+        // file write behind a whole busy timeout.
         if let Some(store) = &self.store {
             if let Err(e) = store.merge_frozen_slugs(&entries) {
                 eprintln!("tunnello-broker: WARNING cannot persist slug freezes to store: {e}");
@@ -3411,6 +3462,28 @@ impl BrokerHandle {
                 "tunnello-broker: WARNING shutdown cut {cut} connection/relay task(s) after drain grace"
             );
         }
+        // Cut-task sweep (lab.30 lane F): connection tasks cut
+        // at the grace deadline may never run cleanup, so any
+        // slug still claimed in the registry is moved to the
+        // freeze table here and persisted by the final persist
+        // below. Sessions still mapped are closed and unmapped.
+        // A detached blocking cleanup that lands later finds
+        // its slug already frozen (release is then a no-op).
+        {
+            let remaining: Vec<Arc<SessionHandle>> = {
+                let mut sessions = self.state.sessions.lock().unwrap();
+                sessions.drain().map(|(_, session)| session).collect()
+            };
+            for session in &remaining {
+                session.request_close();
+            }
+            let swept = self.state.registry.lock().unwrap().release_all_to_freeze();
+            if swept > 0 {
+                eprintln!(
+                    "tunnello-broker: WARNING shutdown swept {swept} slug claim(s) into freeze after drain cut"
+                );
+            }
+        }
         // Refusal-audit flush phase: bounded wait for the
         // gated worker, then the remainder is counted
         // dropped so emitted = written + coalesced + dropped
@@ -3436,8 +3509,23 @@ impl BrokerHandle {
         self.state.metrics.set_ready(false);
         // Final persist: the freeze file now reflects the registry even
         // if a session's own cleanup persist was the one that failed
-        // transiently. After this returns, a restart reads the freeze.
-        self.state.persist_slug_freeze();
+        // transiently. Bounded (lab.30 lane F): the file write lands
+        // first; a hung store merge behind it must not stretch the
+        // drain past the phase budget. A timeout is logged/counted,
+        // never silent, and the detached persist may still land.
+        {
+            let state = self.state.clone();
+            let persist = tokio::task::spawn_blocking(move || state.persist_slug_freeze());
+            if tokio::time::timeout(FINAL_PERSIST_DEADLINE, persist)
+                .await
+                .is_err()
+            {
+                self.state.metrics.inc_store_task_failure();
+                eprintln!(
+                    "tunnello-broker: WARNING final slug-freeze persist exceeded drain deadline; freeze file write was attempted first"
+                );
+            }
+        }
     }
 }
 
@@ -6875,6 +6963,24 @@ mod refusal_audit_shutdown_tests {
         );
         // A late worker completion never double-counts.
         assert!(!c.mark_written(10));
+        assert_eq!(c.written.load(Ordering::SeqCst), 0);
+    }
+
+    /// Lab.30 lane F: after shutdown close counts taken
+    /// entries dropped, the worker gate is closed so entries
+    /// not yet started are never written late.
+    #[test]
+    fn refusal_audit_closed_gate_blocks_late_writes() {
+        let c = RefusalAuditCoalescer::new();
+        for i in 0..3 {
+            c.emit("auth_lockout", None, &format!("reason=r{i}"));
+        }
+        let taken = c.take_all();
+        assert_eq!(taken.len(), 3);
+        assert!(!c.is_closed());
+        assert_eq!(c.close_count_dropped(), 3);
+        assert!(c.is_closed(), "worker must skip remaining taken entries");
+        assert_eq!(c.dropped.load(Ordering::SeqCst), 3);
         assert_eq!(c.written.load(Ordering::SeqCst), 0);
     }
 }

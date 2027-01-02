@@ -18,17 +18,29 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.29`, not an official
-> release; merged via PR #43 into main `999e4cb`, CI 4/4 incl.
-> ARM64 qemu, unsigned prerelease `v0.1.0-lab.29` with 7
-> assets.** Internal verification: 670 workspace tests
-> (lab.29 round on a real host, TMPDIR on VeraCrypt: 669/670
-> — the only failure was the concurrent quota test
-> `concurrent_usage_writes_from_two_stores_lose_nothing`
-> hitting SQLite busy under VeraCrypt fsync; that test alone
-> with a tmpfs TMPDIR passed 1/1, recorded plainly with no
-> test change; lab.28 was 655 tests), since
-> lab.29 domain verify/ACME-complete runs behind a gate of 4
+> **Status: lab/preview `v0.1.0-lab.30`, not an official
+> release; lane D `3dd5120` + lane F `2d3f402` merged onto
+> main `d5991dc`, CI 4/4 incl. ARM64 qemu, unsigned
+> prerelease `v0.1.0-lab.30` with 7 assets.** Internal
+> verification: 676 workspace tests (lab.30 round on a real
+> host: TMPDIR on VeraCrypt 675/676 — the only failure was the concurrent quota test hitting SQLite busy under VeraCrypt fsync; that test alone with a tmpfs TMPDIR passed 1/1, no test change; lab.29 was 670 tests), since lab.30 an
+> ACME-complete mock retry after issued_mock is idempotent
+> (same cert, no second audit; an expired one must begin
+> again), the domain-verify guard answers the 21st attempt
+> with 429 + Retry-After 3600 and a full domain gate with
+> 503 + Retry-After 5 while `/healthz` stays 200 (measured
+> over real HTTP with a hung resolver; the production
+> 10-second deadline over HTTP is not yet measured
+> separately), shutdown sweeps cut-task slugs into the
+> freeze with a 500 ms bounded final persist (store hung
+> for the whole drain measured 3.52 s, 10.01 s before the
+> fix; restart x20 and store recovery mid-drain pass; quota
+> flush/session_close audit of a cut cleanup can still be
+> lost, and at most 1 audit entry already mid-write can
+> land after being counted dropped), the checker existence
+> claim must cite the true self-test denominator 491/491
+> (a fabricated 1/1 is blocked), since lab.29 domain
+> verify/ACME-complete runs behind a gate of 4
 > concurrent tasks with a 10-second await deadline (excess or
 > timeout gets 503, distinct from the 20/hour/customer guard
 > 429), portal/dashboard guard maps have a hard cap of
@@ -287,8 +299,9 @@ is configured). No inbound router ports, no static IP client-side.
   download markers, (lab.27) dashboard/portal + relay
   idle/per-IP residual layers (the integrator narrowed the
   cap/deadline existence patterns when the mechanisms landed;
-  absolute never/always shapes stay forbidden), self-test
-  448/448, and
+  absolute never/always shapes stay forbidden), (lab.29)
+  checkpoint-slip guard + (lab.30) fabricated self-test
+  denominators blocked, self-test 491/491, and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
@@ -301,7 +314,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.29 package itself is still unsigned
+  rejected; the lab.30 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -324,13 +337,12 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.29 binaries (packaged with
-`scripts/package.sh` on a real host in the lab.29 round,
+reconnect 0.58 s. Stripped lab.30 binaries (packaged with
+`scripts/package.sh` on a real host in the lab.30 round,
 checker `--bin-dir` matches these numbers byte for byte):
-broker 5,701,712 B (6 MiB budget; lab.28 on a real host
-5,601,360 B), client 2,285,608 B (3 MiB budget), acme
-2,861,832 B (same as lab.28 on
-a real host). Building needs Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
+broker 5,705,552 B (6 MiB budget; lab.29 on a real host
+5,701,712 B), client 2,281,512 B (3 MiB budget), acme
+2,857,736 B. Building needs Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate
 (max 2 concurrent verify/hash, +4 queued, then 429) caps the

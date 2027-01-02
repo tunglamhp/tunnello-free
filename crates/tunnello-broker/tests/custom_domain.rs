@@ -900,6 +900,82 @@ async fn acme_dns01_mock_and_failure_paths() {
     fx.broker.shutdown().await;
 }
 
+/// Lab.30 D4: completing a mock ACME challenge is idempotent
+/// under retry. The caller that hit the domain-task deadline
+/// (503) while the blocking completion landed late retries and
+/// must observe the same issued_mock result, not a "no pending
+/// challenge" error; two concurrent completions of one
+/// challenge both observe success with exactly one issuance
+/// audit row. Mock only: no Pebble, no real CA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acme_complete_retry_and_concurrent_double_complete_are_idempotent() {
+    let fx = start().await;
+    verified_domain(&fx, &fx.token_a.id, "shop.example.com");
+    let challenge = fx
+        .broker
+        .begin_acme_mock(&fx.token_a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    fx.resolver
+        .set_txt(&challenge.txt_name, vec![challenge.txt_value.clone()]);
+    let first = fx
+        .broker
+        .complete_acme_mock(&fx.token_a.id, "shop.example.com")
+        .unwrap();
+    assert_eq!(first.cert_status, CertStatus::IssuedMock);
+    // Retry without a new begin (the deadline-503 retry shape).
+    let retry = fx
+        .broker
+        .complete_acme_mock(&fx.token_a.id, "shop.example.com")
+        .expect("retry after issued_mock must be idempotent success");
+    assert_eq!(retry.cert_status, CertStatus::IssuedMock);
+    assert_eq!(retry.cert_not_after, first.cert_not_after);
+    let issued_audits = fx
+        .store
+        .list_audit(100)
+        .unwrap()
+        .iter()
+        .filter(|e| e.event == "domain_acme_issued_mock")
+        .count();
+    assert_eq!(issued_audits, 1, "retry must not re-issue or re-audit");
+
+    // Concurrent double-complete of one challenge.
+    verified_domain(&fx, &fx.token_a.id, "race.example.com");
+    let challenge = fx
+        .broker
+        .begin_acme_mock(&fx.token_a.id, "race.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    fx.resolver
+        .set_txt(&challenge.txt_name, vec![challenge.txt_value.clone()]);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut joins = Vec::new();
+    for _ in 0..2 {
+        let store = fx.store.clone();
+        let resolver = fx.resolver.clone();
+        let token_id = fx.token_a.id.clone();
+        let barrier = barrier.clone();
+        joins.push(std::thread::spawn(move || {
+            barrier.wait();
+            store.complete_acme_mock(&token_id, "race.example.com", resolver.as_ref(), None)
+        }));
+    }
+    for join in joins {
+        let row = join
+            .join()
+            .unwrap()
+            .expect("both concurrent completions observe success");
+        assert_eq!(row.cert_status, CertStatus::IssuedMock);
+    }
+    let issued_audits = fx
+        .store
+        .list_audit(100)
+        .unwrap()
+        .iter()
+        .filter(|e| e.event == "domain_acme_issued_mock")
+        .count();
+    assert_eq!(issued_audits, 2, "exactly one issuance audit per challenge");
+    fx.broker.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acme_http01_without_fetcher_fails_honestly() {
     let fx = start().await;

@@ -21,6 +21,8 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,7 +30,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use tunnello_broker::{
-    hash_admin_password, start_broker, BrokerConfig, BrokerHandle, DashboardConfig, TokenStore,
+    hash_admin_password, start_broker, BrokerConfig, BrokerHandle, DashboardConfig, DnsError,
+    DnsResolver, NewToken, TokenStore, TunnelKind, VerificationMethod,
 };
 
 const ADMIN_PASSWORD: &str = "DEMO-admin-password-lab27";
@@ -52,6 +55,13 @@ struct HttpResponse {
 }
 
 impl HttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .and_then(|v| v.first())
+            .map(|s| s.as_str())
+    }
+
     fn cookie(&self, name: &str) -> Option<String> {
         self.headers.get("set-cookie")?.iter().find_map(|c| {
             let first = c.split(';').next()?;
@@ -365,4 +375,184 @@ async fn portal_flood_under_store_hang_keeps_healthz_and_fails_closed() {
 
     broker.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Resolver that hangs inside the domain task until released
+/// (lab.30 D5/D6): every lookup parks on a condvar with a hard
+/// self-release so a failing test cannot hang the suite.
+struct HangingResolver {
+    entered: AtomicUsize,
+    released: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl HangingResolver {
+    fn wait(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (guard, _) = self.cvar.wait_timeout(released, left).unwrap();
+            released = guard;
+        }
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.cvar.notify_all();
+    }
+}
+
+impl DnsResolver for HangingResolver {
+    fn txt(&self, _name: &str) -> Result<Vec<String>, DnsError> {
+        self.wait();
+        Ok(Vec::new())
+    }
+
+    fn cname(&self, _name: &str) -> Result<Vec<String>, DnsError> {
+        self.wait();
+        Ok(Vec::new())
+    }
+}
+
+fn metric_value(body: &str, name: &str) -> u64 {
+    body.lines()
+        .find_map(|line| line.strip_prefix(name).and_then(|v| v.trim().parse().ok()))
+        .unwrap_or_else(|| panic!("metric {name} present on /metrics"))
+}
+
+/// Lab.30 D5/D6: with all 4 domain-task gate slots parked in a
+/// hanging resolver, `/healthz` stays prompt, the 5th verify is
+/// refused fast with 503 + Retry-After 5 (not queued, not the
+/// portal guard 429), the gate-rejected counter records exactly
+/// that refusal, and after the resolver recovers a new verify
+/// completes while the counter keeps its value (no silent
+/// reset on recovery).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthz_and_counters_survive_saturated_domain_gate_then_recover() {
+    let store = TokenStore::open_in_memory().expect("store");
+    let (token, _raw) = store
+        .create_token(NewToken {
+            slug: Some("shop-a".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .expect("token");
+    store
+        .register_domain(
+            &token.id,
+            "shop.example.com",
+            VerificationMethod::Txt,
+            "tunnels.example.net",
+        )
+        .expect("register domain");
+    let resolver = Arc::new(HangingResolver {
+        entered: AtomicUsize::new(0),
+        released: Mutex::new(false),
+        cvar: Condvar::new(),
+    });
+    let mut dashboard = DashboardConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        hash_admin_password(ADMIN_PASSWORD).unwrap(),
+    );
+    dashboard.demo_label = true;
+    let broker: BrokerHandle = start_broker(BrokerConfig {
+        tokens: vec![token.clone()],
+        store: Some(store),
+        dashboard: Some(dashboard),
+        base_domain: "tunnels.example.net".to_string(),
+        dns_resolver: Some(resolver.clone()),
+        ..BrokerConfig::default()
+    })
+    .await
+    .expect("broker starts");
+    let admin = broker.admin_addr().expect("admin listener");
+    let (cookie, csrf) = admin_login(admin).await;
+    let form = form_encode(&[
+        ("csrf", &csrf),
+        ("token_id", &token.id),
+        ("domain", "shop.example.com"),
+    ]);
+
+    // Saturate the domain gate: 4 verifies park in the resolver.
+    let mut hanging = Vec::new();
+    for _ in 0..4 {
+        let cookie = cookie.clone();
+        let form = form.clone();
+        hanging.push(tokio::spawn(async move {
+            http(admin, "POST", "/domains/verify", Some(&cookie), Some(&form))
+                .await
+                .status
+        }));
+    }
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while resolver.entered.load(Ordering::SeqCst) < 4 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "4 domain tasks entered resolver"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // D5: healthz does not queue behind the saturated gate.
+    let started = Instant::now();
+    let health = http(admin, "GET", "/healthz", None, None).await;
+    let health_elapsed = started.elapsed();
+
+    // 5th verify: fast 503 + Retry-After 5, never queued.
+    let started = Instant::now();
+    let fifth = http(admin, "POST", "/domains/verify", Some(&cookie), Some(&form)).await;
+    let fifth_elapsed = started.elapsed();
+
+    let metrics = http(admin, "GET", "/metrics", None, None).await;
+    let rejected_while_hung =
+        metric_value(&metrics.body, "tunnello_domain_task_gate_rejected_total ");
+    let timeouts_while_hung = metric_value(&metrics.body, "tunnello_domain_task_timeout_total ");
+
+    // Recover: release the resolver, drain, verify again.
+    resolver.release();
+    let mut hanging_statuses = Vec::new();
+    for task in hanging {
+        hanging_statuses.push(task.await.expect("hanging verify task"));
+    }
+    let recovery = http(admin, "POST", "/domains/verify", Some(&cookie), Some(&form)).await;
+    let metrics = http(admin, "GET", "/metrics", None, None).await;
+    let rejected_after = metric_value(&metrics.body, "tunnello_domain_task_gate_rejected_total ");
+    let timeouts_after = metric_value(&metrics.body, "tunnello_domain_task_timeout_total ");
+    let health_after = http(admin, "GET", "/healthz", None, None).await;
+
+    assert_eq!(health.status, 200, "healthz while domain gate saturated");
+    assert!(
+        health_elapsed < Duration::from_secs(2),
+        "healthz must stay prompt behind a saturated domain gate; took {health_elapsed:?}"
+    );
+    assert_eq!(fifth.status, 503, "5th verify refused by gate, not queued");
+    assert_eq!(fifth.header("retry-after"), Some("5"));
+    assert!(
+        fifth_elapsed < Duration::from_secs(2),
+        "gate refusal must be fast; took {fifth_elapsed:?}"
+    );
+    assert_eq!(rejected_while_hung, 1, "exactly the 5th refusal counted");
+    assert_eq!(timeouts_while_hung, 0, "no deadline hit while parked <10s");
+    assert_eq!(
+        hanging_statuses,
+        vec![400, 400, 400, 400],
+        "parked verifies complete as DNS mismatch after release"
+    );
+    assert_eq!(
+        recovery.status, 400,
+        "verify completes again after recovery"
+    );
+    // D6: counters survive recovery unchanged (no silent reset).
+    assert_eq!(
+        rejected_after, 1,
+        "gate-rejected counter not reset by recovery"
+    );
+    assert_eq!(timeouts_after, 0, "timeout counter unchanged by recovery");
+    assert_eq!(health_after.status, 200, "healthz after recovery");
+    broker.shutdown().await;
 }

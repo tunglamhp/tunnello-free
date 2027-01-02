@@ -3713,10 +3713,37 @@ impl TokenStore {
         Ok(challenge)
     }
 
+    /// The domain row when it already holds an unexpired
+    /// `issued_mock` for exactly this token (lab.30 D4 retry
+    /// observation); `None` for pending/failed/expired/revoked
+    /// rows and for another token's domain.
+    fn issued_mock_row(
+        &self,
+        token_id: &str,
+        domain: &str,
+    ) -> Result<Option<CustomDomain>, BrokerError> {
+        let now = now_unix_secs();
+        Ok(self.get_domain(domain)?.filter(|row| {
+            row.token_id == token_id
+                && !row.is_revoked()
+                && row.status == DomainStatus::Verified
+                && row.cert_status == CertStatus::IssuedMock
+                && matches!(row.cert_not_after, Some(not_after) if not_after > now)
+        }))
+    }
+
     /// Complete a mock ACME challenge. DNS-01 is checked through the
     /// resolver; HTTP-01 through the injected fetcher (absent fetcher
     /// fails honestly). Success stamps `issued_mock` — never a real
     /// certificate.
+    ///
+    /// Idempotent under retry (lab.30 D4): a caller that saw the
+    /// domain-task deadline (503) while the blocking completion
+    /// landed late, or a concurrent second completion of the same
+    /// challenge, observes the same unexpired `issued_mock` row as
+    /// success — no re-issue, no second audit row. An expired
+    /// `issued_mock`, a failed challenge, or another token's row
+    /// still errors, so a fresh `begin` is required there.
     pub fn complete_acme_mock(
         &self,
         token_id: &str,
@@ -3747,6 +3774,9 @@ impl TokenStore {
             .map_err(store_err)?
         };
         let Some((type_raw, token, key_authorization, txt_value, expires_at)) = challenge else {
+            if let Some(row) = self.issued_mock_row(token_id, &domain)? {
+                return Ok(row);
+            }
             return Err(BrokerError::Store(
                 "custom domain: no pending ACME challenge for this domain and token".into(),
             ));
@@ -3782,6 +3812,11 @@ impl TokenStore {
             .map_err(store_err)?
         };
         if changed == 0 {
+            // A concurrent completion of the same challenge won:
+            // observe its issued_mock instead of erroring (D4).
+            if let Some(row) = self.issued_mock_row(token_id, &domain)? {
+                return Ok(row);
+            }
             return Err(BrokerError::Store(
                 "custom domain: challenge changed during completion".into(),
             ));
