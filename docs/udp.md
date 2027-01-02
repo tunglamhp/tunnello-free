@@ -5,7 +5,7 @@
 
 > **Trạng thái nói thẳng (lab.34):** Tunnello hỗ trợ
 > UDP forwarding tới đúng một đích local cố định từ lab.18, bản
-> lab/preview hiện tại `v0.1.0-lab.35` giữ
+> lab/preview hiện tại `v0.1.0-lab.36` giữ
 > cấu hình trần rate-limit/ngân sách trả lời cho operator trong
 > trần cứng fail-closed (chưa phát hành chính thức, gói chưa ký số).
 > Bằng chứng hợp nhất ở claim-register: test workspace trên máy
@@ -197,7 +197,7 @@ thể ở mục 3–5 kèm bằng chứng claim-register.
 nội dung datagram không nằm trong audit. Không tuyên bố no-log.
 
 **Khi nào dùng được?** Từ lab.18 (bản lab/preview hiện tại
-`v0.1.0-lab.35`) với
+`v0.1.0-lab.36`) với
 token scope `udp` + `--udp-target` phía client + `--udp-bind-ip`
 phía broker như đầu trang. Đây vẫn là bản lab chưa ký số, chưa
 đo Internet thật — đừng đưa production quan trọng qua đây.

@@ -4,7 +4,7 @@
 [Bảo mật nói thẳng](security-plain.md)
 
 > **Đọc trước, 30 giây:** Tunnello hiện là bản **lab/preview
-> `v0.1.0-lab.35`, chưa phát hành chính thức, gói chưa ký số
+> `v0.1.0-lab.36`, chưa phát hành chính thức, gói chưa ký số
 > (`signed=0 signed2=0`)**. Chứng chỉ ACME mới cấp được qua Pebble lab local
 > (không được tin công khai), chưa cấp chứng chỉ thật, chưa kiểm chứng
 > WSS qua Internet thật. Chỉ cài trong môi trường lab của chính bạn;
@@ -53,11 +53,11 @@ Tải installer + checksum từ bản lab, **kiểm checksum trước khi chạy
 bất kỳ thứ gì**, không `curl | bash` mù:
 
 ```bash
-# Từ https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.35 (khi phát hành; trước đó link chưa có)
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.35/install.sh
-curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.35/SHA256SUMS
+# Từ https://github.com/tunglamhp/tunnello-free/releases/tag/v0.1.0-lab.36 (khi phát hành; trước đó link chưa có)
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.36/install.sh
+curl -fsSLO https://github.com/tunglamhp/tunnello-free/releases/download/v0.1.0-lab.36/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing   # install.sh phải OK
-bash install.sh --version 0.1.0-lab.35 --repo tunglamhp/tunnello-free
+bash install.sh --version 0.1.0-lab.36 --repo tunglamhp/tunnello-free
 ```
 
 Trình cài tự verify SHA-256 của tarball **trước khi giải nén**; sai
