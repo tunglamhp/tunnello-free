@@ -18,27 +18,35 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.31`, not an official
-> release; lane D `4f0c608` + lane F `e20ba60` + lane C
-> `292aacd` merged onto main `1dac8dc`, CI 4/4 incl. ARM64
-> qemu, unsigned prerelease `v0.1.0-lab.31` with 7 assets.**
-> Internal verification: 682 workspace tests (lab.31 round on a real
-> host: TMPDIR on VeraCrypt 681/682 — the only failure was the concurrent quota test hitting SQLite busy under VeraCrypt fsync; that test alone with a tmpfs TMPDIR passed on repeats, no test change; lab.30 was 676 tests), since lab.31 the
+> **Status: lab/preview `v0.1.0-lab.32`, not an official
+> release; lane D `2f97222` + lane F `48eed87` + lane C
+> `04a1283` merged onto main `f2230cd`, CI 4/4 incl. ARM64
+> qemu, unsigned prerelease `v0.1.0-lab.32` with 7 assets.**
+> Internal verification: 683 workspace tests (682 in lab.31
+> + 1 lane D test; lab.32 round on a real host), since lab.31 the
 > production 10-second domain-task deadline is measured over
 > real HTTP (503 + Retry-After 5, `/healthz` 200 while the
 > resolver hangs, timeout counter increments by 1, recovery
 > after release), an ACME-complete mock retry after an
 > expired issued_mock gets a named error telling it to begin
-> again (no silent re-issue; `cert_not_after = NULL` still
-> gets the generic error), a refusal-audit entry mid-write at
-> shutdown is accounted exactly at quiescence (discrepancy 1
-> to 0; at shutdown return at most 1 pending row can still
-> land afterwards) and slug claims close at the sweep so an
+> again (no silent re-issue; since lab.32 a corrupt
+> `cert_not_after = NULL` row also gets a named
+> missing-validity error telling it to begin again, still
+> fail-closed, other tokens see no validity state), a
+> refusal-audit entry mid-write at shutdown is accounted
+> exactly at quiescence and since lab.32 also exactly at
+> shutdown return (the pending row counts as provisional
+> dropped, a late landing transfers exactly once to
+> written/coalesce, a late failure stays dropped without
+> double counting; the pending row can still land after
+> return or be lost on immediate exit, but is now accounted)
+> and slug claims close at the sweep so an
 > admission queued behind a hung store never lands a
 > claim/lease after the sweep, the checker existence
-> claim must cite the true self-test denominator 493/493
-> (a fabricated 1/1 and the digit-boundary form 493/4930
-> are blocked), since lab.29 domain
+> claim must cite the true self-test denominator 503/503
+> (a fabricated 1/1, the digit-boundary form 503/5030 and
+> anti-slip existence synonyms outside the old list are
+> blocked), since lab.29 domain
 > verify/ACME-complete runs behind a gate of 4
 > concurrent tasks with a 10-second await deadline (excess or
 > timeout gets 503, distinct from the 20/hour/customer guard
@@ -301,7 +309,8 @@ is configured). No inbound router ports, no static IP client-side.
   absolute never/always shapes stay forbidden), (lab.29)
   checkpoint-slip guard + (lab.30/31) fabricated self-test
   denominators and their digit-boundary forms blocked,
-  self-test 493/493, and
+  (lab.32) anti-slip existence synonyms blocked without the
+  true denominator, self-test 503/503, and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
@@ -314,7 +323,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.31 package itself is still unsigned
+  rejected; the lab.32 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -337,11 +346,11 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.31 binaries (packaged with
-`scripts/package.sh` on a real host in the lab.31 round,
+reconnect 0.58 s. Stripped lab.32 binaries (packaged with
+`scripts/package.sh` on a real host in the lab.32 round,
 checker `--bin-dir` matches these numbers byte for byte):
-broker 5,708,624 B (6 MiB budget; lab.30 on a real host
-5,705,552 B), client 2,281,512 B (3 MiB budget), acme
+broker 5,707,856 B (6 MiB budget; lab.31 on a real host
+5,708,624 B), client 2,281,512 B (3 MiB budget), acme
 2,857,736 B. Building needs Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

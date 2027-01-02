@@ -800,11 +800,36 @@ impl Metrics {
         self.refusal_audit_coalesced_total.load(Ordering::Relaxed)
     }
 
-    /// Refusal-audit events dropped because the bounded
-    /// coalesce queue was full of distinct keys (lab.29 lane F).
+    /// Refusal-audit events dropped: bounded coalesce queue
+    /// full, write failure, or shutdown close (lab.29/32
+    /// lane F). At shutdown close the at most one row still
+    /// pending inside its blocking write is included
+    /// provisionally, so emitted = written + coalesced +
+    /// dropped is exact at shutdown return even if exit
+    /// loses that row.
     pub fn inc_refusal_audit_dropped_by(&self, n: u64) {
         self.refusal_audit_dropped_total
             .fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// Transfer a provisional shutdown drop back out when
+    /// the pending row lands after shutdown returned
+    /// (lab.32 lane F): the caller adds it to written +
+    /// coalesced instead. Bounded to that one entry; the
+    /// counter never goes below zero.
+    pub fn dec_refusal_audit_dropped_by(&self, n: u64) {
+        let mut cur = self.refusal_audit_dropped_total.load(Ordering::Relaxed);
+        loop {
+            match self.refusal_audit_dropped_total.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(n),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     pub fn refusal_audit_dropped_total(&self) -> u64 {
@@ -1110,7 +1135,7 @@ impl Metrics {
             "tunnello_refusal_audit_coalesced_total {}\n",
             self.refusal_audit_coalesced_total.load(Ordering::Relaxed)
         ));
-        out.push_str("# HELP tunnello_refusal_audit_dropped_total Refusal audit events dropped because the bounded coalesce queue was full.\n");
+        out.push_str("# HELP tunnello_refusal_audit_dropped_total Refusal audit events dropped (queue full, write failure, or shutdown close incl. at most one pending write counted provisionally; a late landing transfers it to written/coalesced).\n");
         out.push_str("# TYPE tunnello_refusal_audit_dropped_total counter\n");
         out.push_str(&format!(
             "tunnello_refusal_audit_dropped_total {}\n",

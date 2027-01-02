@@ -3750,6 +3750,28 @@ impl TokenStore {
         }))
     }
 
+    /// True when this token's domain holds an `issued_mock`
+    /// with no validity stamp (`cert_not_after IS NULL`, a
+    /// corrupt row; lab.32 D): the retry error names the
+    /// missing validity and the fresh `begin` instead of the
+    /// generic no-pending-challenge error. Fail-closed: the
+    /// row is never returned as success and never silently
+    /// re-issued. Another token's row, a revoked row, or a
+    /// non-issued row is not evidence and stays generic.
+    fn missing_validity_issued_mock(
+        &self,
+        token_id: &str,
+        domain: &str,
+    ) -> Result<bool, BrokerError> {
+        Ok(self.get_domain(domain)?.is_some_and(|row| {
+            row.token_id == token_id
+                && !row.is_revoked()
+                && row.status == DomainStatus::Verified
+                && row.cert_status == CertStatus::IssuedMock
+                && row.cert_not_after.is_none()
+        }))
+    }
+
     /// Complete a mock ACME challenge. DNS-01 is checked through the
     /// resolver; HTTP-01 through the injected fetcher (absent fetcher
     /// fails honestly). Success stamps `issued_mock` — never a real
@@ -3761,7 +3783,9 @@ impl TokenStore {
     /// challenge, observes the same unexpired `issued_mock` row as
     /// success — no re-issue, no second audit row. An expired
     /// `issued_mock` errors by name (lab.31 D: never returned as
-    /// success, never silently re-issued) and a failed challenge
+    /// success, never silently re-issued); an `issued_mock`
+    /// with `cert_not_after IS NULL` (corrupt row) likewise
+    /// errors by name (lab.32 D), and a failed challenge
     /// or another token's row still errors generically, so a
     /// fresh `begin` is required there.
     pub fn complete_acme_mock(
@@ -3800,6 +3824,12 @@ impl TokenStore {
             if self.expired_issued_mock(token_id, &domain)? {
                 return Err(BrokerError::Store(
                     "custom domain: issued_mock certificate expired; begin a new ACME challenge"
+                        .into(),
+                ));
+            }
+            if self.missing_validity_issued_mock(token_id, &domain)? {
+                return Err(BrokerError::Store(
+                    "custom domain: issued_mock certificate validity missing; begin a new ACME challenge"
                         .into(),
                 ));
             }
@@ -3846,6 +3876,12 @@ impl TokenStore {
             if self.expired_issued_mock(token_id, &domain)? {
                 return Err(BrokerError::Store(
                     "custom domain: issued_mock certificate expired; begin a new ACME challenge"
+                        .into(),
+                ));
+            }
+            if self.missing_validity_issued_mock(token_id, &domain)? {
+                return Err(BrokerError::Store(
+                    "custom domain: issued_mock certificate validity missing; begin a new ACME challenge"
                         .into(),
                 ));
             }
