@@ -681,9 +681,9 @@ impl Metrics {
     /// Refusal-audit events coalesced into an existing queued
     /// row (lab.29 lane F). Accounting: emitted = written +
     /// coalesced + dropped. Aggregate only.
-    pub fn inc_refusal_audit_coalesced(&self) {
+    pub fn inc_refusal_audit_coalesced_by(&self, n: u64) {
         self.refusal_audit_coalesced_total
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn refusal_audit_coalesced_total(&self) -> u64 {
@@ -692,9 +692,9 @@ impl Metrics {
 
     /// Refusal-audit events dropped because the bounded
     /// coalesce queue was full of distinct keys (lab.29 lane F).
-    pub fn inc_refusal_audit_dropped(&self) {
+    pub fn inc_refusal_audit_dropped_by(&self, n: u64) {
         self.refusal_audit_dropped_total
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn refusal_audit_dropped_total(&self) -> u64 {
