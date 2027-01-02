@@ -4196,12 +4196,26 @@ async fn domain_verify(
     csrf: &str,
 ) -> Response {
     let (token_id, domain) = domain_form_fields(req);
-    // DNS is blocking I/O; keep it off the async workers.
+    // DNS is blocking I/O; keep it off the async workers and
+    // behind the lab.29 lane D domain task gate.
     let blocking_state = state.clone();
-    let result =
-        tokio::task::spawn_blocking(move || blocking_state.verify_domain(&token_id, &domain)).await;
+    let result = state
+        .run_domain_task(move || blocking_state.verify_domain(&token_id, &domain))
+        .await;
     match result {
-        Ok(Ok(row)) if row.status == crate::DomainStatus::Verified => domains_page(
+        crate::DomainTaskOutcome::Busy | crate::DomainTaskOutcome::TimedOut => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                503,
+                "Hệ thống đang kiểm tra tên miền cho nhiều khách hoặc DNS phản hồi chậm. Hãy thử lại sau ít giây.".into(),
+            )),
+        )
+        .with_header("Retry-After", "5".to_string()),
+        crate::DomainTaskOutcome::Completed(Ok(row))
+            if row.status == crate::DomainStatus::Verified => domains_page(
             state,
             dash,
             theme,
@@ -4214,7 +4228,7 @@ async fn domain_verify(
                 ),
             )),
         ),
-        Ok(Ok(row)) => domains_page(
+        crate::DomainTaskOutcome::Completed(Ok(row)) => domains_page(
             state,
             dash,
             theme,
@@ -4228,14 +4242,14 @@ async fn domain_verify(
                 ),
             )),
         ),
-        Ok(Err(e)) => domains_page(
+        crate::DomainTaskOutcome::Completed(Err(e)) => domains_page(
             state,
             dash,
             theme,
             csrf,
             Some((400, format!("Chưa xác minh được tên miền: {e}"))),
         ),
-        Err(_) => domains_page(
+        crate::DomainTaskOutcome::Failed => domains_page(
             state,
             dash,
             theme,
@@ -4346,11 +4360,22 @@ async fn domain_acme_complete(
 ) -> Response {
     let (token_id, domain) = domain_form_fields(req);
     let blocking_state = state.clone();
-    let result =
-        tokio::task::spawn_blocking(move || blocking_state.complete_acme_mock(&token_id, &domain))
-            .await;
+    let result = state
+        .run_domain_task(move || blocking_state.complete_acme_mock(&token_id, &domain))
+        .await;
     match result {
-        Ok(Ok(row)) => domains_page(
+        crate::DomainTaskOutcome::Busy | crate::DomainTaskOutcome::TimedOut => domains_page(
+            state,
+            dash,
+            theme,
+            csrf,
+            Some((
+                503,
+                "Hệ thống đang xử lý tên miền cho nhiều khách hoặc kiểm tra ACME mô phỏng phản hồi chậm. Hãy thử lại sau ít giây.".into(),
+            )),
+        )
+        .with_header("Retry-After", "5".to_string()),
+        crate::DomainTaskOutcome::Completed(Ok(row)) => domains_page(
             state,
             dash,
             theme,
@@ -4364,14 +4389,14 @@ async fn domain_acme_complete(
                 ),
             )),
         ),
-        Ok(Err(e)) => domains_page(
+        crate::DomainTaskOutcome::Completed(Err(e)) => domains_page(
             state,
             dash,
             theme,
             csrf,
             Some((400, format!("ACME mô phỏng chưa hoàn tất: {e}"))),
         ),
-        Err(_) => domains_page(
+        crate::DomainTaskOutcome::Failed => domains_page(
             state,
             dash,
             theme,

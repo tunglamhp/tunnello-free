@@ -1389,6 +1389,12 @@ pub(crate) struct BrokerState {
     /// actually finishes, so a hung store cannot accumulate
     /// unbounded blocking tasks behind released handshakes.
     admission_semaphore: Arc<Semaphore>,
+    /// Bounds concurrent domain-verify/ACME-complete blocking
+    /// tasks (lab.29 lane D): at most MAX_DOMAIN_TASKS run at
+    /// once, excess is refused fast (503), and the await has a
+    /// DOMAIN_TASK_DEADLINE; the permit lives inside the
+    /// blocking task so a deadline never frees it early.
+    domain_task_semaphore: Arc<Semaphore>,
     /// Configured blocking-store gate capacity (clamped), for
     /// metrics/doctor occupancy: in-use = capacity - available.
     admission_gate_capacity: usize,
@@ -1471,7 +1477,79 @@ pub(crate) struct BrokerState {
     pub(crate) anomaly: AnomalyCounters,
 }
 
+
+/// Concurrent domain-verify/ACME-complete blocking tasks cap
+/// (lab.29 lane D). No queue: excess is refused fast with 503,
+/// distinct from the portal verify guard 20/hour/customer (429).
+pub(crate) const MAX_DOMAIN_TASKS: usize = 4;
+
+/// Await deadline for one domain-verify/ACME-complete task
+/// (lab.29 lane D), counted from gate admission. DNS is 5 s per
+/// query with CNAME hops and SERVFAIL retry, so an ungated await
+/// could hold a handler for tens of seconds; on deadline the
+/// caller answers 503 and the blocking work keeps its gate
+/// permit until it truly finishes, so later tasks are refused
+/// instead of piling onto a hung resolver. A task that
+/// completes after the deadline may still apply its result;
+/// the domain state stays readable and a retry is idempotent.
+pub(crate) const DOMAIN_TASK_DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DomainTaskOutcome<T> {
+    Completed(T),
+    /// Gate full: refused fast, nothing queued.
+    Busy,
+    /// Deadline hit; blocking work keeps the permit.
+    TimedOut,
+    /// Blocking task panicked or was cancelled.
+    Failed,
+}
+
+/// Run one synchronous domain task bounded: try-acquire gate
+/// (permit moves into the blocking task), `spawn_blocking`,
+/// deadline. Never queues, never blocks the async worker.
+pub(crate) async fn run_domain_task_bounded<T, F>(
+    gate: &Arc<Semaphore>,
+    deadline: Duration,
+    work: F,
+) -> DomainTaskOutcome<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = match gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => return DomainTaskOutcome::Busy,
+    };
+    let join = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    match timeout(deadline, join).await {
+        Ok(Ok(value)) => DomainTaskOutcome::Completed(value),
+        Ok(Err(_)) => DomainTaskOutcome::Failed,
+        Err(_) => DomainTaskOutcome::TimedOut,
+    }
+}
+
 impl BrokerState {
+    /// Domain-verify/ACME-complete through the lab.29 lane D
+    /// gate, with refusal/timeout counters (aggregate only).
+    pub(crate) async fn run_domain_task<T, F>(&self, work: F) -> DomainTaskOutcome<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let outcome =
+            run_domain_task_bounded(&self.domain_task_semaphore, DOMAIN_TASK_DEADLINE, work)
+                .await;
+        match &outcome {
+            DomainTaskOutcome::Busy => self.metrics.inc_domain_task_gate_rejected(),
+            DomainTaskOutcome::TimedOut => self.metrics.inc_domain_task_timeout(),
+            _ => {}
+        }
+        outcome
+    }
     fn session_count(&self) -> usize {
         self.sessions.lock().unwrap().len()
     }
@@ -3513,6 +3591,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
                 .max_concurrent_admissions
                 .clamp(1, MAX_CONCURRENT_ADMISSIONS),
         )),
+        domain_task_semaphore: Arc::new(Semaphore::new(MAX_DOMAIN_TASKS)),
         admission_gate_capacity: config
             .max_concurrent_admissions
             .clamp(1, MAX_CONCURRENT_ADMISSIONS),
@@ -6146,5 +6225,96 @@ mod http_head_fuzz_tests {
         let ok = b"POST /x HTTP/1.1\r\nHost: a.b\r\nContent-Length: 5\r\nX-A: 1\r\n\r\nhello";
         let head_len = find_subslice(ok, b"\r\n\r\n").unwrap() + 4;
         assert!(parse_http_head(ok, head_len, peer, "http").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod domain_task_bounded_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// D1: gate full -> excess refused fast, nothing queued.
+    #[test]
+    fn gate_full_refuses_fast_without_queueing() {
+        let rt = runtime();
+        rt.block_on(async {
+            let gate = Arc::new(Semaphore::new(MAX_DOMAIN_TASKS));
+            let started = Arc::new(AtomicU64::new(0));
+            let mut joins = Vec::new();
+            for _ in 0..MAX_DOMAIN_TASKS {
+                let gate = gate.clone();
+                let started = started.clone();
+                joins.push(tokio::spawn(async move {
+                    run_domain_task_bounded(&gate, Duration::from_secs(10), move || {
+                        started.fetch_add(1, AtomicOrdering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(900));
+                        1
+                    })
+                    .await
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(started.load(AtomicOrdering::SeqCst), MAX_DOMAIN_TASKS as u64);
+            let t0 = std::time::Instant::now();
+            for _ in 0..8 {
+                let outcome =
+                    run_domain_task_bounded(&gate, Duration::from_secs(10), || 2).await;
+                assert_eq!(outcome, DomainTaskOutcome::Busy);
+            }
+            assert!(t0.elapsed() < Duration::from_secs(2), "refusal must be fast");
+            for join in joins {
+                assert_eq!(join.await.unwrap(), DomainTaskOutcome::Completed(1));
+            }
+            // Gate recovered: a new task completes.
+            let after = run_domain_task_bounded(&gate, Duration::from_secs(5), || 3).await;
+            assert_eq!(after, DomainTaskOutcome::Completed(3));
+        });
+    }
+
+    /// D2: deadline cuts the await; permit stays with the
+    /// blocking work past the deadline, then frees.
+    #[test]
+    fn deadline_times_out_and_permit_held_until_work_ends() {
+        let rt = runtime();
+        rt.block_on(async {
+            let gate = Arc::new(Semaphore::new(1));
+            let t0 = std::time::Instant::now();
+            let outcome = run_domain_task_bounded(&gate, Duration::from_millis(200), || {
+                std::thread::sleep(Duration::from_millis(1100));
+                7
+            })
+            .await;
+            assert_eq!(outcome, DomainTaskOutcome::TimedOut);
+            assert!(t0.elapsed() < Duration::from_millis(800));
+            let busy = run_domain_task_bounded(&gate, Duration::from_millis(200), || 8).await;
+            assert_eq!(busy, DomainTaskOutcome::Busy, "no second task queued");
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let after = run_domain_task_bounded(&gate, Duration::from_secs(5), || 9).await;
+            assert_eq!(after, DomainTaskOutcome::Completed(9));
+        });
+    }
+
+    /// Panic fails closed and releases the gate.
+    #[test]
+    fn panicking_domain_task_fails_closed() {
+        let rt = runtime();
+        rt.block_on(async {
+            let gate = Arc::new(Semaphore::new(1));
+            let outcome = run_domain_task_bounded(&gate, Duration::from_secs(5), || -> i32 {
+                panic!("simulated resolver panic")
+            })
+            .await;
+            assert_eq!(outcome, DomainTaskOutcome::Failed);
+            let after = run_domain_task_bounded(&gate, Duration::from_secs(5), || 3).await;
+            assert_eq!(after, DomainTaskOutcome::Completed(3));
+        });
     }
 }

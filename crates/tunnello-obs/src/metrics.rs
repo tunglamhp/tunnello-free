@@ -50,10 +50,11 @@ pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
 /// lab.25) + admin handler gate 1 (rejected counter; lab.27
 /// lane A) + public relay pool 5 (capacity/in-use gauges,
 /// pool/per-IP refusal and idle-timeout counters; lab.27
-/// lane B) = 379. Only slots the broker actually
+/// lane B) + domain task gate 2 (gate-rejected/timeout
+/// counters; lab.29 lane D) = 381. Only slots the broker actually
 /// configured ever render; the bound is the worst case at the
 /// custom-certificate configuration cap.
-pub const MAX_SERIES: usize = 120 + MAX_CERT_SLOT_SERIES;
+pub const MAX_SERIES: usize = 122 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -419,6 +420,8 @@ pub struct Metrics {
     /// exceeded its execution deadline, or it panicked.
     /// Aggregate only.
     admin_gate_rejected_total: AtomicU64,
+    domain_task_gate_rejected_total: AtomicU64,
+    domain_task_timeout_total: AtomicU64,
     /// Public relay pool (lab.27 lane B): capacity/in-use gauges
     /// for the shared HTTP/HTTPS/TCP visitor permit pool, plus
     /// since-start counters for visitors refused because the pool
@@ -467,6 +470,8 @@ impl Metrics {
             quota_stale_total: AtomicU64::new(0),
             store_task_failures_total: AtomicU64::new(0),
             admin_gate_rejected_total: AtomicU64::new(0),
+            domain_task_gate_rejected_total: AtomicU64::new(0),
+            domain_task_timeout_total: AtomicU64::new(0),
             public_pool_capacity: AtomicI64::new(0),
             public_pool_in_use: AtomicI64::new(0),
             public_pool_rejected_total: AtomicU64::new(0),
@@ -669,6 +674,30 @@ impl Metrics {
 
     pub fn admin_gate_rejected_total(&self) -> u64 {
         self.admin_gate_rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// One domain-verify/ACME-complete task refused fast (503)
+    /// because the lab.29 lane D gate (4 concurrent) was full.
+    /// Aggregate only, no tenant/domain identity.
+    pub fn inc_domain_task_gate_rejected(&self) {
+        self.domain_task_gate_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn domain_task_gate_rejected_total(&self) -> u64 {
+        self.domain_task_gate_rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// One domain-verify/ACME-complete task whose await hit the
+    /// lab.29 lane D 10 s deadline (the blocking work keeps its
+    /// gate permit until it truly finishes).
+    pub fn inc_domain_task_timeout(&self) {
+        self.domain_task_timeout_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn domain_task_timeout_total(&self) -> u64 {
+        self.domain_task_timeout_total.load(Ordering::Relaxed)
     }
 
     /// Public relay pool occupancy at scrape time (lab.27).
@@ -905,6 +934,18 @@ impl Metrics {
             "tunnello_admin_gate_rejected_total {}\n",
             self.admin_gate_rejected_total.load(Ordering::Relaxed)
         ));
+        out.push_str("# HELP tunnello_domain_task_gate_rejected_total Domain verify/ACME-complete tasks refused 503 by the bounded domain task gate.\n");
+        out.push_str("# TYPE tunnello_domain_task_gate_rejected_total counter\n");
+        out.push_str(&format!(
+            "tunnello_domain_task_gate_rejected_total {}\n",
+            self.domain_task_gate_rejected_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_domain_task_timeout_total Domain verify/ACME-complete tasks whose await hit the domain task deadline.\n");
+        out.push_str("# TYPE tunnello_domain_task_timeout_total counter\n");
+        out.push_str(&format!(
+            "tunnello_domain_task_timeout_total {}\n",
+            self.domain_task_timeout_total.load(Ordering::Relaxed)
+        ));
         out.push_str("# HELP tunnello_public_pool_capacity Concurrent public visitor connections admitted by the relay pool.\n");
         out.push_str("# TYPE tunnello_public_pool_capacity gauge\n");
         out.push_str(&format!(
@@ -1113,6 +1154,10 @@ impl Metrics {
             quota_stale_total: self.quota_stale_total.load(Ordering::Relaxed),
             store_task_failures_total: self.store_task_failures_total.load(Ordering::Relaxed),
             admin_gate_rejected_total: self.admin_gate_rejected_total.load(Ordering::Relaxed),
+            domain_task_gate_rejected_total: self
+                .domain_task_gate_rejected_total
+                .load(Ordering::Relaxed),
+            domain_task_timeout_total: self.domain_task_timeout_total.load(Ordering::Relaxed),
             public_pool_capacity: self.public_pool_capacity.load(Ordering::Relaxed),
             public_pool_in_use: self.public_pool_in_use.load(Ordering::Relaxed),
             public_pool_rejected_total: self.public_pool_rejected_total.load(Ordering::Relaxed),
@@ -1188,6 +1233,10 @@ pub struct MetricsSnapshot {
     /// Dashboard/portal handler-gate refusals (lab.27).
     /// Aggregate only, no tenant identity.
     pub admin_gate_rejected_total: u64,
+    /// Domain task gate refusals/timeouts (lab.29 lane D).
+    /// Aggregate only, no tenant/domain identity.
+    pub domain_task_gate_rejected_total: u64,
+    pub domain_task_timeout_total: u64,
     /// Public relay pool occupancy + refusal/idle counters
     /// (lab.27). Aggregate only; no source IP is ever recorded.
     pub public_pool_capacity: i64,
