@@ -45,6 +45,10 @@ dịch `BEGIN IMMEDIATE`):
   còn tươi — kể cả cùng token (client trùng lặp không gây "chiến
   tranh giành slug" qua lại).
 - Broker chủ gia hạn lease mỗi `--ha-heartbeat-secs` (mặc định 5).
+  Từ lab.28 mỗi nhịp heartbeat + gia hạn chạy trên blocking thread
+  (single-flight vì vòng lặp chờ từng nhịp), nên kho treo không
+  chiếm async worker; kho bệnh vẫn làm heartbeat trễ và fencing
+  chỉ xảy ra ở lần gia hạn thành công đầu tiên sau đó.
   Nếu gia hạn thấy lease đã bị broker khác lấy, broker tự **fence**:
   đóng phiên đó ngay. Hai broker không bao giờ cùng phục vụ một slug
   một cách bền vững.
