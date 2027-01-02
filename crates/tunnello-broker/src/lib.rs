@@ -1477,7 +1477,6 @@ pub(crate) struct BrokerState {
     pub(crate) anomaly: AnomalyCounters,
 }
 
-
 /// Concurrent domain-verify/ACME-complete blocking tasks cap
 /// (lab.29 lane D). No queue: excess is refused fast with 503,
 /// distinct from the portal verify guard 20/hour/customer (429).
@@ -1541,8 +1540,7 @@ impl BrokerState {
         F: FnOnce() -> T + Send + 'static,
     {
         let outcome =
-            run_domain_task_bounded(&self.domain_task_semaphore, DOMAIN_TASK_DEADLINE, work)
-                .await;
+            run_domain_task_bounded(&self.domain_task_semaphore, DOMAIN_TASK_DEADLINE, work).await;
         match &outcome {
             DomainTaskOutcome::Busy => self.metrics.inc_domain_task_gate_rejected(),
             DomainTaskOutcome::TimedOut => self.metrics.inc_domain_task_timeout(),
@@ -6262,14 +6260,19 @@ mod domain_task_bounded_tests {
                 }));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
-            assert_eq!(started.load(AtomicOrdering::SeqCst), MAX_DOMAIN_TASKS as u64);
+            assert_eq!(
+                started.load(AtomicOrdering::SeqCst),
+                MAX_DOMAIN_TASKS as u64
+            );
             let t0 = std::time::Instant::now();
             for _ in 0..8 {
-                let outcome =
-                    run_domain_task_bounded(&gate, Duration::from_secs(10), || 2).await;
+                let outcome = run_domain_task_bounded(&gate, Duration::from_secs(10), || 2).await;
                 assert_eq!(outcome, DomainTaskOutcome::Busy);
             }
-            assert!(t0.elapsed() < Duration::from_secs(2), "refusal must be fast");
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "refusal must be fast"
+            );
             for join in joins {
                 assert_eq!(join.await.unwrap(), DomainTaskOutcome::Completed(1));
             }
