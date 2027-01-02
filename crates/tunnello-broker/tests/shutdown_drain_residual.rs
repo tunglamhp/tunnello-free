@@ -1167,3 +1167,127 @@ async fn cleanup_cut_before_open_lands_exactly_once_on_store_recovery() {
     assert_eq!(lease_count(&db, "lab36-cleanup"), 0, "no lease residue");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Lab.37 lane F residual, dynamic: a session whose cleanup
+/// never started — the connection task is cut while the
+/// session is still in the map (here deterministically via
+/// the force/second-signal path on a current-thread runtime:
+/// shutdown aborts the conn task before it is polled again,
+/// so `cleanup_session` never runs and nothing registers in
+/// `pending_cleanups`). The sweep must hand the session to
+/// the same rescue phase as a cut cleanup: lease release,
+/// quota flush and `session_close` land exactly once, after
+/// `session_open`, inside the existing rescue deadline
+/// semantics (force = detached, lands while the process
+/// stays alive; immediate exit still loses it, counted/
+/// logged). Baseline: sweep only freezes the slug — lease
+/// row remains (TTL-bound), quota slot stays active and
+/// `session_close` never lands, at return and quiescence.
+#[tokio::test(flavor = "current_thread")]
+async fn cleanup_never_started_lands_exactly_once_via_sweep_rescue() {
+    let dir = temp_dir("cleanup37");
+    let db = dir.join("tokens.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (owner_rec, owner) = store.create_token(new_token("lab37-cleanup")).unwrap();
+    drop(store);
+
+    let broker = start(&db, &[]).await;
+    let addr = broker.ws_addr();
+    let (outcome, write, read) = hello_once(addr, &owner).await.expect("connect owner");
+    assert!(matches!(outcome, HelloOutcome::Ack(_)), "owner acks");
+
+    // Precondition: session live in the map, lease landed,
+    // `session_open` landed, quota slot active — cleanup has
+    // not started and, once force-cut, never will.
+    let mut ready = false;
+    for _ in 0..300 {
+        if lease_count(&db, "lab37-cleanup") == 1
+            && audit_session_events(&db) == vec!["session_open".to_string()]
+            && broker.session_count() == 1
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready, "session live with lease+open landed before shutdown");
+    assert_eq!(
+        broker
+            .quota_snapshot(&owner_rec.id)
+            .unwrap()
+            .active_sessions,
+        1,
+        "owner quota slot active"
+    );
+
+    // Force (second signal) then shutdown, awaited inline on
+    // the current-thread runtime: from request_close to the
+    // conn-task abort shutdown never yields, so the conn
+    // task cannot start cleanup before the cut — the session
+    // is still in the map at the sweep, deterministically.
+    broker.force_shutdown();
+    let started = Instant::now();
+    timeout(Duration::from_secs(10), broker.shutdown())
+        .await
+        .expect("shutdown resolves");
+    let elapsed = started.elapsed();
+    eprintln!("cleanup-never-started shutdown elapsed: {elapsed:?}");
+    assert!(
+        broker.metrics_snapshot().shutdown_drain_cut_total >= 1,
+        "conn task must be cut, not drained"
+    );
+    drop(write);
+    drop(read);
+
+    let leases = lease_count(&db, "lab37-cleanup");
+    let events = audit_session_events(&db);
+    let active = broker
+        .quota_snapshot(&owner_rec.id)
+        .map(|q| q.active_sessions)
+        .unwrap_or(0);
+    eprintln!("at shutdown return: leases={leases} events={events:?} quota_active={active}");
+    // Force rescue is detached (deadline zero): poll to
+    // quiescence — baseline never lands at all.
+    let mut landed = false;
+    for _ in 0..300 {
+        let leases = lease_count(&db, "lab37-cleanup");
+        let events = audit_session_events(&db);
+        let active = broker
+            .quota_snapshot(&owner_rec.id)
+            .map(|q| q.active_sessions)
+            .unwrap_or(0);
+        if leases == 0
+            && events == vec!["session_open".to_string(), "session_close".to_string()]
+            && active == 0
+        {
+            landed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        landed,
+        "never-started cleanup must land exactly once via sweep rescue \
+         (leases={} events={:?} quota_active={})",
+        lease_count(&db, "lab37-cleanup"),
+        audit_session_events(&db),
+        broker
+            .quota_snapshot(&owner_rec.id)
+            .map(|q| q.active_sessions)
+            .unwrap_or(0)
+    );
+    let frozen = load_slug_freeze_file(&slug_freeze_path_for_store(&db)).unwrap();
+    assert!(
+        frozen.iter().any(|f| f.slug == "lab37-cleanup"),
+        "slug stays frozen: {frozen:?}"
+    );
+    // Exactly once at quiescence: no duplicate close lands late.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        audit_session_events(&db),
+        vec!["session_open".to_string(), "session_close".to_string()],
+        "no duplicate session_close at quiescence"
+    );
+    assert_eq!(lease_count(&db, "lab37-cleanup"), 0, "no lease residue");
+    let _ = std::fs::remove_dir_all(&dir);
+}

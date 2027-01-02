@@ -3646,6 +3646,17 @@ impl BrokerHandle {
         // below. Sessions still mapped are closed and unmapped.
         // A detached blocking cleanup that lands later finds
         // its slug already frozen (release is then a no-op).
+        // Lab.37 lane F: a mapped session whose cleanup never
+        // started (conn task cut before `cleanup_session`) is
+        // handed to the rescue phase below instead of losing
+        // its lease release, quota flush and `session_close`:
+        // winning `claim_cleanup` here means the conn task's
+        // own cleanup can no longer run, so the fast part and
+        // the pending registration happen here and rescue
+        // lands the blocking half exactly once (open<close via
+        // the same settled wait). A session whose cleanup
+        // already claimed is left to that cleanup + its own
+        // pending registration (lab.35/36).
         {
             let remaining: Vec<Arc<SessionHandle>> = {
                 let mut sessions = self.state.sessions.lock().unwrap();
@@ -3653,6 +3664,19 @@ impl BrokerHandle {
             };
             for session in &remaining {
                 session.request_close();
+                if session.claim_cleanup() {
+                    session.signal_shutdown();
+                    session.close_all_streams();
+                    let release_quota = session.release_quota_once();
+                    if release_quota {
+                        self.state.metrics.session_closed();
+                    }
+                    self.state
+                        .pending_cleanups
+                        .lock()
+                        .unwrap()
+                        .push((session.clone(), release_quota));
+                }
             }
             let swept = self.state.registry.lock().unwrap().release_all_to_freeze();
             if swept > 0 {
