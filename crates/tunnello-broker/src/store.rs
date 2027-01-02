@@ -3785,6 +3785,23 @@ impl TokenStore {
             .is_some_and(|row| row.token_id == token_id && row.is_revoked()))
     }
 
+    /// True when this token's own verified domain holds a
+    /// `failed` mock challenge (lab.36 D): the completion error
+    /// names the failed validation and the fresh `begin`
+    /// instead of the generic race/retry errors, so a concurrent
+    /// loser (or a plain retry) observes the same outcome the
+    /// completing caller saw. Another token's row, a revoked
+    /// row, or a non-failed row is not failure evidence and
+    /// stays generic, so a wrong token learns nothing.
+    fn failed_challenge(&self, token_id: &str, domain: &str) -> Result<bool, BrokerError> {
+        Ok(self.get_domain(domain)?.is_some_and(|row| {
+            row.token_id == token_id
+                && !row.is_revoked()
+                && row.status == DomainStatus::Verified
+                && row.cert_status == CertStatus::Failed
+        }))
+    }
+
     /// Complete a mock ACME challenge. DNS-01 is checked through the
     /// resolver; HTTP-01 through the injected fetcher (absent fetcher
     /// fails honestly). Success stamps `issued_mock` — never a real
@@ -3800,9 +3817,9 @@ impl TokenStore {
     /// with `cert_not_after IS NULL` (corrupt row) likewise
     /// errors by name (lab.32 D), the owner's own revoked row
     /// errors by name with the re-register recovery (lab.35 D),
-    /// and a failed challenge
-    /// or another token's row still errors generically, so a
-    /// fresh `begin` is required there.
+    /// and the owner's own failed challenge errors by name with
+    /// the fresh `begin` (lab.36 D); another token's row still
+    /// errors generically, so nothing about it leaks.
     pub fn complete_acme_mock(
         &self,
         token_id: &str,
@@ -3853,6 +3870,11 @@ impl TokenStore {
                     "custom domain: domain revoked; re-register and verify the domain \
                      before beginning a new ACME challenge"
                         .into(),
+                ));
+            }
+            if self.failed_challenge(token_id, &domain)? {
+                return Err(BrokerError::Store(
+                    "custom domain: mock ACME validation failed; begin a new ACME challenge".into(),
                 ));
             }
             return Err(BrokerError::Store(
@@ -3912,6 +3934,11 @@ impl TokenStore {
                     "custom domain: domain revoked; re-register and verify the domain \
                      before beginning a new ACME challenge"
                         .into(),
+                ));
+            }
+            if self.failed_challenge(token_id, &domain)? {
+                return Err(BrokerError::Store(
+                    "custom domain: mock ACME validation failed; begin a new ACME challenge".into(),
                 ));
             }
             return Err(BrokerError::Store(

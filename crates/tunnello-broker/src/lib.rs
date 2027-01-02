@@ -1641,10 +1641,14 @@ pub(crate) const AUDIT_FLUSH_DEADLINE: Duration = Duration::from_millis(500);
 /// Lab.35 lane F: bounded window for shutdown to land the
 /// blocking half (lease release, quota flush, `session_close`)
 /// of cleanups cut while queued behind the admission gate.
-/// One deadline for all rescued cleanups together; a store
-/// still hung past it leaves the rescue thread detached
-/// (lands on recovery if the process stays alive, lost on
-/// immediate exit — counted/logged, never silent).
+/// Lab.36 lane F: cleanups cut while still waiting for the
+/// `session_open` audit attempt get the same window — rescue
+/// waits for the open attempt to settle inside it, then
+/// claims. One deadline for all rescued cleanups together
+/// (waiting + landing); a store still hung past it leaves the
+/// rescue task detached (lands on recovery if the process
+/// stays alive, lost on immediate exit — counted/logged,
+/// never silent).
 pub(crate) const CLEANUP_RESCUE_DEADLINE: Duration = Duration::from_millis(500);
 /// Lab.30 lane F: the final freeze persist is bounded too.
 /// The freeze file is written first (small, local); the store
@@ -3664,11 +3668,20 @@ impl BrokerHandle {
         // before spawn_blocking. Shutdown lands it here,
         // exactly once via the session's blocking-cleanup
         // claim (an in-flight blocking half keeps ownership
-        // and lands late as before; a cleanup still waiting
-        // on the `session_open` ordering signal is not
-        // rescued, so close can never overtake open). One
-        // bounded deadline for all rescues together; force
-        // (second signal) spawns without awaiting.
+        // and lands late as before). Lab.36 lane F: a cleanup
+        // cut while still waiting for the `session_open`
+        // audit attempt is rescued too — rescue awaits the
+        // same settled flag cleanup was waiting on, then
+        // claims, so close still cannot overtake open and
+        // the claim still lands the blocking half exactly
+        // once against a cleanup that was never cut. Settled
+        // cleanups go first so one hung open attempt cannot
+        // delay rescues that are ready to land. One bounded
+        // deadline for all rescues together (waiting +
+        // landing); past it the rescue task stays detached
+        // and lands on store recovery if the process stays
+        // alive. Force (second signal) spawns without
+        // awaiting.
         {
             let pending: Vec<(Arc<SessionHandle>, bool)> = {
                 let mut guard = self.state.pending_cleanups.lock().unwrap();
@@ -3677,12 +3690,28 @@ impl BrokerHandle {
             if !pending.is_empty() {
                 let total = pending.len();
                 let state = self.state.clone();
-                let rescue = tokio::task::spawn_blocking(move || {
+                let rescue = tokio::spawn(async move {
+                    let (settled, unsettled): (Vec<_>, Vec<_>) = pending
+                        .into_iter()
+                        .partition(|(session, _)| session.open_audit_settled());
                     let mut rescued = 0usize;
-                    for (session, release_quota) in &pending {
-                        if session.cleanup_blocking_ready() && session.claim_blocking_cleanup() {
-                            cleanup_session_blocking(&state, session, *release_quota);
+                    for (session, release_quota) in settled.into_iter().chain(unsettled) {
+                        session.wait_open_audit_settled().await;
+                        if !session.claim_blocking_cleanup() {
+                            continue;
+                        }
+                        let blocking_state = state.clone();
+                        let joined = tokio::task::spawn_blocking(move || {
+                            cleanup_session_blocking(&blocking_state, &session, release_quota);
+                        })
+                        .await;
+                        if joined.is_ok() {
                             rescued += 1;
+                        } else {
+                            state.metrics.inc_store_task_failure();
+                            eprintln!(
+                                "tunnello-broker: WARNING rescued cleanup task failed; lease expiry bounds any residue"
+                            );
                         }
                     }
                     rescued
@@ -5347,11 +5376,21 @@ async fn handle_ws_conn<S>(
     drop(handshake_permit);
     {
         let audit_state = state.clone();
+        let audit_session = session.clone();
         let token_id = record.id.clone();
         let detail = format!("tunnels={kinds:?}");
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        session.set_open_audit_done(done_rx);
+        session.begin_open_audit();
         tokio::spawn(async move {
+            // Settle on every exit, panic included (lab.36
+            // lane F): cleanup and shutdown rescue both wait
+            // on this flag before writing `session_close`.
+            struct SettleOnDrop(Arc<SessionHandle>);
+            impl Drop for SettleOnDrop {
+                fn drop(&mut self) {
+                    self.0.mark_open_audit_settled();
+                }
+            }
+            let _settle = SettleOnDrop(audit_session);
             match audit_state
                 .admission_semaphore
                 .clone()
@@ -5377,10 +5416,9 @@ async fn handle_ws_conn<S>(
                     eprintln!("tunnello-broker: WARNING session_open audit gate closed");
                 }
             }
-            // Resolve cleanup's ordering wait on every path; if
-            // this task panics first, the dropped sender resolves
-            // it as an error and cleanup proceeds.
-            let _ = done_tx.send(());
+            // The drop guard settles the ordering wait here,
+            // on the panic path, and if this task is aborted
+            // with the runtime.
         });
     }
     run_session(
@@ -5654,21 +5692,18 @@ async fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>)
         .unwrap()
         .push((session.clone(), release_quota));
     // Audit order (lab.28): if the ack path spawned the gated
-    // `session_open` audit, wait for its completion signal
+    // `session_open` audit, wait for the attempt to complete
     // before queueing for the gate, so the `session_close` row
     // written below is not written before that attempt
     // completes. No gate permit is held while waiting, so this
-    // cannot deadlock against the
-    // audit task's own gate queue; a dropped sender (audit task
-    // panicked/aborted, already counted there) also resolves
-    // the wait. Early cleanup paths never set a signal.
-    if let Some(open_done) = session.take_open_audit_done() {
-        let _ = open_done.await;
-    }
-    // Past the ordering wait: shutdown rescue may now land
-    // the blocking half without `session_close` overtaking
-    // `session_open` (lab.35 lane F).
-    session.mark_cleanup_blocking_ready();
+    // cannot deadlock against the audit task's own gate queue;
+    // a panicked/aborted audit task settles via its drop guard
+    // (already counted there). Early cleanup paths never began
+    // an open audit and do not wait. Lab.36 lane F: if this
+    // future is cut while waiting, shutdown rescue awaits the
+    // same settled flag before claiming the blocking half, so
+    // the cleanup is rescued instead of skipped.
+    session.wait_open_audit_settled().await;
     // Queue asynchronously for a gate permit: a saturated gate
     // (hung store) queues connection tasks, never blocking
     // threads, and each queued cleanup is one already-ended
