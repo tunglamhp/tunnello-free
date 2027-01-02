@@ -61,10 +61,11 @@ is configured). No inbound router ports, no static IP client-side.
 > after the fix; exiting the process at the exact landing
 > instant stays bounded by TTL/heartbeat-stale), the checker
 > existence
-> claim must cite the true self-test denominator 515/515
-> (a fabricated 1/1, the digit-boundary form 515/5150 and
-> anti-slip existence synonyms outside the lab.32 list are
-> blocked), since lab.29 domain
+> claim must cite the true self-test denominator 527/527
+> (a fabricated 1/1, the digit-boundary form 527/5270 and
+> anti-slip/residual/F/D absolutising synonyms and
+> qualifiers outside the lab.34 list are blocked), since
+> lab.29 domain
 > verify/ACME-complete runs behind a gate of 4
 > concurrent tasks with a 10-second await deadline (excess or
 > timeout gets 503, distinct from the 20/hour/customer guard
@@ -330,7 +331,10 @@ is configured). No inbound router ports, no static IP client-side.
   (lab.32) anti-slip existence synonyms blocked without the
   true denominator, self-test 503/503, (lab.33 lane C)
   synonyms outside the lab.32 list blocked without the true
-  denominator, self-test 515/515, and
+  denominator, self-test 515/515, (lab.35 lane C)
+  absolutising synonyms/qualifiers outside the lab.34 list
+  blocked, bounded true-denominator wording still passing,
+  self-test 527/527, and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the

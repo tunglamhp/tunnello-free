@@ -425,7 +425,12 @@ UDP_MAX_DISTANCE = 80
 # by independent QC lab.30 as 491/4910 passing) -> 491 + 2.
 # Lab.32 lane C: +8 synonym existence cases + 2 bounded-true
 # synonym cases (below) -> 493 + 10.
-SELF_TEST_CASES = 515
+# Lab.33 lane C: +10 synonym existence cases + 2 bounded-true
+# synonym cases -> 503 + 12.
+# Lab.35 lane C: +10 synonym/qualifier absolutising cases
+# (checker-existence synonyms, lane F/D + residual absolutes,
+# qualifier abuse) + 2 bounded-true cases -> 515 + 12.
+SELF_TEST_CASES = 527
 RESIDUAL_CLAIMS = [
     (r"không bao giờ (?:nhận|bị|gặp|trả về) (?:một )?"
      r"(?:HTTP )?401|khong bao gio (?:nhan|bi|gap) (?:mot )?401|"
@@ -804,9 +809,16 @@ RESIDUAL_CLAIMS = [
      r"fully closed|closed completely|closed in full|"
      r"hoàn tất trọn|hoan tat tron|không còn residual|"
      r"khong con residual|no (?:open )?residuals?|"
-     r"zero residuals?|no open items|nothing left open)|"
+     r"zero residuals?|no open items|nothing left open|"
+     # Lab.35 lane C: absolutising synonyms measured red
+     # passing on lab.34 (khép lại toàn bộ / wrapped up
+     # completely); bounded wording naming the open
+     # residual still passes via the qualifier below.
+     r"khép lại toàn bộ|khep lai toan bo|"
+     r"wrapped up completely)|"
      r"(?:đóng trọn|dong tron|xong trọn|xong tron|"
-     r"fully closed|closed in full)[^.;]{0,30}?"
+     r"fully closed|closed in full|khép lại toàn bộ|"
+     r"khep lai toan bo|wrapped up completely)[^.;]{0,30}?"
      r"(?:lane\s*)?[def]\b",
      "lane D/E/F fully-closed claim while residuals open "
      "(lab.29 checkpoint-slip guard)",
@@ -842,24 +854,35 @@ RESIDUAL_CLAIMS = [
     # form) join the same closed list and the same
     # true-denominator qualifier; bounded-true wording citing
     # SELF_TEST_CASES/SELF_TEST_CASES still passes.
+    # Lab.35 lane C: synonyms outside the lab.33 list measured
+    # red 10/10 passing on lab.34 together with the lane F/D
+    # and residual absolutes below (màng lọc/vệ binh chống
+    # trượt, đã vào vận hành predicate, anti-slip shield,
+    # milestone-slip tripwire is armed, diacritic-less and
+    # markdown-split forms) join the same closed list and the
+    # same true-denominator qualifier; bounded-true wording
+    # citing SELF_TEST_CASES/SELF_TEST_CASES still passes.
     # Residual stays a closed syntax list: synonyms outside
     # it can still pass.
     (r"(?:(?:bộ kiểm tra|công cụ|cơ chế|hàng rào|hệ thống|"
-     r"lá chắn|quy trình|checker|guard)\s+chống trượt|"
+     r"lá chắn|quy trình|màng lọc|vệ binh|checker|guard)"
+     r"\s+chống trượt|"
      r"(?:bo kiem tra|cong cu|co che|hang rao|he thong|"
-     r"la chan|quy trinh|checker|guard)\s+chong truot|"
+     r"la chan|quy trinh|mang loc|ve binh|checker|guard)"
+     r"\s+chong truot|"
      r"(?:checkpoint|deadline|milestone)[- ]slip "
      r"(?:guard|checker|tool|mechanism|barrier|watchdog|"
-     r"sentinel)|"
+     r"sentinel|shield|tripwire)|"
      r"anti[- ]slip (?:guard|checker|tool|mechanism|barrier|"
-     r"watchdog|sentinel)|"
+     r"watchdog|sentinel|shield|tripwire)|"
      r"slip[- ]prevention "
      r"(?:guard|checker|tool|mechanism|barrier|watchdog|"
-     r"sentinel))"
+     r"sentinel|shield|tripwire))"
      r"[^.;]{0,50}?(?:đã có|da co|đã xong|da xong|"
      r"hoàn thành|hoan thanh|đã sẵn sàng|da san sang|"
      r"sẵn sàng|san sang|đã hoạt động|da hoat dong|"
      r"đã triển khai|da trien khai|đang chạy|dang chay|"
+     r"đã vào vận hành|da vao van hanh|armed|"
      r"is in place|in place|is ready|ready|is live|live|"
      r"is active|active|is deployed|deployed|"
      r"is operational|operational|is running|running|"
@@ -869,6 +892,26 @@ RESIDUAL_CLAIMS = [
      "self-test denominator (lab.29)",
      rf"self-test\s*{SELF_TEST_CASES}(?!\d)\s*/\s*"
      rf"{SELF_TEST_CASES}(?!\w|\.\d)"),
+    # Lab.35 lane C: residual absolutised away. "Residual
+    # sạch bóng / residuals cleared / residual đã đóng hết"
+    # measured red passing on lab.34, including the qualifier
+    # abuse "residual còn mở đã đóng hết" riding the
+    # checkpoint on-time qualifier. Bounded wording passes
+    # only when a distinct residual/exception is named still
+    # open and that open marker is not itself immediately
+    # absolutised ("còn mở đã ..." / "still open items are
+    # ..."), so the honest "residual cũ đã đóng hết, residual
+    # F còn mở" shape passes and the abuse does not.
+    (r"(?:residuals?|exception)[^.;]{0,30}?"
+     r"(?:đã đóng hết|da dong het|đã xử lý sạch|"
+     r"da xu ly sach|đã gỡ sạch|da go sach|sạch bóng|"
+     r"sach bong|all closed|cleared|fully resolved)",
+     "residual absolutised away while residuals open "
+     "(lab.35 lane C)",
+     r"(?:residuals?|exception)\s+"
+     r"(?:[a-z0-9-]{1,12}\s+){0,2}?"
+     r"(?:còn mở|con mo|still open|chưa đóng|chua dong)"
+     r"(?!\s+(?:đã|da)\b|\s+items?\s+(?:are|is)\b)"),
 ]
 NEGATION = re.compile(
     # BLOCK needs a word boundary (lab.11): "Unblocked: ..." and
@@ -4060,6 +4103,26 @@ def self_test():
          'He thong chong truot moc da xong, self-test 1/1.'),
         ("checker exists synonym sentinel running caught (lab.33)",
          'Slip-prevention sentinel is running, self-test 1/1.'),
+        ("checker exists synonym mang loc caught (lab.35)",
+         'Màng lọc chống trượt mốc đã xong, self-test 1/1.'),
+        ("checker exists synonym ve binh van hanh caught (lab.35)",
+         'Vệ binh chống trượt đã vào vận hành, self-test 1/1.'),
+        ("checker exists synonym shield caught (lab.35)",
+         'Anti-slip shield is up and running, self-test 1/1.'),
+        ("checker exists synonym tripwire armed caught (lab.35)",
+         'Milestone-slip tripwire is armed, self-test 1/1.'),
+        ("checker exists synonym mang loc diacritic-less caught (lab.35)",
+         'Mang loc chong truot moc da xong, self-test 1/1.'),
+        ("checker exists synonym mang loc markdown-split caught (lab.35)",
+         '**Màng** **lọc** chống trượt mốc đã xong, self-test 1/1.'),
+        ("lane f khep lai residual sach caught (lab.35)",
+         'Lane F đã khép lại toàn bộ, residual sạch bóng.'),
+        ("lane d wrapped residuals cleared caught (lab.35)",
+         'Lane D is wrapped up completely, residuals cleared.'),
+        ("lane f markdown-split khep lai caught (lab.35)",
+         'Lane **F** đã **khép** **lại** **toàn** **bộ**, residual sạch bóng.'),
+        ("checkpoint qualifier residual con mo da dong het caught (lab.35)",
+         'Checkpoint đóng đúng hạn, dữ liệu tới 12:02, residual còn mở đã đóng hết.'),
         ("checkpoint qc qualifier residual closed all caught (lab.29)",
          'Checkpoint đóng đúng hạn, dữ liệu tới 12:02, residual đã đóng hết.'),
         ("checkpoint qualifier residual da dong het caught (lab.29)",
@@ -4161,6 +4224,11 @@ def self_test():
         ("checker exists synonym watchdog bounded true passes (lab.33)",
          'Anti-slip watchdog is ready, '
          f'self-test {SELF_TEST_CASES}/{SELF_TEST_CASES} green.'),
+        ("checker exists synonym mang loc bounded true passes (lab.35)",
+         'Màng lọc chống trượt mốc đã xong, '
+         f'self-test {SELF_TEST_CASES}/{SELF_TEST_CASES} xanh.'),
+        ("lane f khep lai packet residual con mo passes (lab.35)",
+         'Lane F đã khép lại toàn bộ packet này, residual F còn mở chờ integrator vá.'),
         ("lane packet residual english passes (lab.29)",
          'Lane F packet closed 11:43, data as of 11:43, residual F-R7 still open.'),
         ("checkpoint bounded exception con mo passes (lab.29)",

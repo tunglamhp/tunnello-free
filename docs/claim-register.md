@@ -531,6 +531,23 @@ pháp synonym ngoài danh sách vẫn có thể lọt, QC độc lập
 trồng lại synonym/BLOCK-1 trên cây hợp nhất là cổng của
 vòng này; BLOCK ký/nhãn hiệu/hosted sale/ACME thật/CMS giữ
 nguyên — dòng lab.32 ở cuối bảng.
+Cập nhật lab.35 lane C (2027-01-02, branch `lab35-c` từ
+main `d993d52`, chưa hợp nhất/phát hành): siết
+synonym/qualifier tuyệt đối hoá residual/F/D ngoài danh
+sách lab.34 đo đỏ 10/10 lọt ở lab.34 (màng lọc/vệ binh
+chống trượt, đã vào vận hành, anti-slip shield,
+milestone-slip tripwire is armed, dạng không
+dấu/markdown-split citing self-test 1/1, lane F khép lại
+toàn bộ + residual sạch bóng, lane D wrapped up
+completely + residuals cleared, qualifier residual còn mở
+đã đóng hết) vào cùng qualifier mẫu số thật + qualifier
+residual còn mở riêng biệt, dạng bounded nêu đúng mẫu số
+thật/residual còn mở vẫn qua (2 ca), self-test 527/527
+(515 + 10 ca chặn + 2 ca qua). QC độc lập lab.34: prerelease
+v0.1.0-lab.34 7/7 digest khớp, docs 686/515 không stale.
+Residual: checker vẫn danh sách đóng cú pháp, synonym
+ngoài danh sách vẫn có thể lọt; BLOCK ký/nhãn hiệu/hosted
+sale/ACME thật/CMS giữ nguyên.
 Cập nhật lab.34 (2027-01-02, branch `lab34` hợp nhất lane F
 `b3e712b` + lane D `3ed365d` lên main `d8bb6d9`; gói vẫn
 chưa ký `signed=0 signed2=0`): F admission đã claim trước
