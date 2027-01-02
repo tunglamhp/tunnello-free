@@ -21,7 +21,7 @@ residual lab.25 + stale download, lab.27 lane C (branch
 siết dạng rửa residual dashboard/portal store đồng bộ + relay
 idle/per-IP, integrator thu hẹp pattern tồn tại khi lane A/B
 landing cổng/trần/deadline, lab.28 lane C (branch
-`lab28-c`, hợp nhất vào branch `lab28` chưa merge/phát hành)
+`lab28-c`, hợp nhất lab.28 đã merge PR #41/phát hành prerelease)
 siết dạng rửa residual serve poll/audit đường từ chối/domain
 verify/HA heartbeat/audit prune (audit lane B lab.26 mục 3-6);
 integrator lab.28 thu hẹp pattern tồn tại serve-poll
