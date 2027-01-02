@@ -18,24 +18,23 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.30`, chưa phát hành chính
-> thức; hợp nhất lane D `3dd5120` + lane F `2d3f402` lên main
-> `d5991dc`, CI 4/4 gồm ARM64 qemu, prerelease unsigned
-> `v0.1.0-lab.30` 7 asset.**
+> **Trạng thái: lab/preview `v0.1.0-lab.31`, chưa phát hành chính
+> thức; hợp nhất lane D `4f0c608` + lane F `e20ba60` + lane C
+> `292aacd` lên main `1dac8dc`, CI 4/4 gồm ARM64 qemu,
+> prerelease unsigned `v0.1.0-lab.31` 7 asset.**
 > Kiểm chứng nội bộ:
-> 676 test workspace (máy thật lamqt-ev vòng lab.30: TMPDIR trên VeraCrypt 675/676 — fail duy nhất test quota đồng thời SQLite busy dưới fsync VeraCrypt, chạy riêng TMPDIR tmpfs 1/1 xanh, không sửa test;
-> lab.29 là 670 test), từ lab.30 ACME-complete mock retry sau
-> issued_mock là idempotent (cùng cert, không audit lần hai;
-> hết hạn vẫn phải begin lại), domain verify guard lượt 21
-> nhận 429 + Retry-After 3600 và cổng domain đầy nhận 503 +
-> Retry-After 5 trong khi `/healthz` vẫn 200 (đo HTTP thật,
-> resolver treo; deadline sản xuất 10 giây qua HTTP chưa đo
-> riêng), shutdown sweep slug của task bị cắt vào freeze +
-> persist cuối có deadline 500 ms (store treo toàn drain đo
-> 3,52 giây, trước vá 10,01 giây; restart x20 + store hồi
-> phục giữa drain xanh; quota flush/session_close audit của
-> cleanup bị cắt vẫn có thể mất, tối đa 1 entry audit đang
-> ghi dở có thể landing sau khi đếm drop), checker claim
+> 682 test workspace (máy thật lamqt-ev vòng lab.31: TMPDIR trên VeraCrypt 681/682 — fail duy nhất test quota đồng thời SQLite busy dưới fsync VeraCrypt, chạy riêng TMPDIR tmpfs lặp xanh, không sửa test;
+> lab.30 là 676 test), từ lab.31 deadline sản xuất 10 giây
+> của domain task đã đo qua HTTP thật (503 + Retry-After 5,
+> `/healthz` 200 khi resolver treo, counter timeout tăng 1,
+> hồi phục sau khi nhả), ACME-complete mock retry sau
+> issued_mock hết hạn nhận lỗi nêu tên phải begin lại (không
+> re-issue lặng; `cert_not_after = NULL` vẫn lỗi chung),
+> audit từ chối đang ghi lúc shutdown được kế toán đúng ở
+> quiescence (sai lệch 1 thành 0; tại lúc shutdown return còn
+> tối đa 1 hàng pending landing sau return) và slug claim
+> đóng tại sweep nên admission xếp hàng sau store treo không
+> landing claim/lease sau sweep, checker claim
 > tồn tại đòi đúng mẫu số self-test thật 493/493 (mẫu số giả
 > 1/1 và dạng biên số 493/4930 bị chặn), từ lab.29
 > domain verify/ACME-complete qua cổng 4 tác vụ đồng thời + deadline await 10 giây (vượt
@@ -275,7 +274,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.30 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.31 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -296,10 +295,10 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.30 (đóng gói bằng `scripts/package.sh` trên
-lamqt-ev vòng lab.30, checker `--bin-dir` khớp từng byte với
-số này): broker 5.705.552 B (trần 6 MiB; lab.29 lamqt-ev
-5.701.712 B), client 2.281.512 B (trần 3 MiB), acme
+stripped lab.31 (đóng gói bằng `scripts/package.sh` trên
+lamqt-ev vòng lab.31, checker `--bin-dir` khớp từng byte với
+số này): broker 5.708.624 B (trần 6 MiB; lab.30 lamqt-ev
+5.705.552 B), client 2.281.512 B (trần 3 MiB), acme
 2.857.736 B. Build cần
 Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
