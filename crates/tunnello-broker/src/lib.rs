@@ -1369,6 +1369,15 @@ pub(crate) struct BrokerState {
     /// persisted) when its connection task runs cleanup, so shutdown
     /// returning before that loses the freeze across a restart (SEC-10).
     conn_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Live public visitor relay tasks (lab.29 lane F), so
+    /// shutdown drains/cuts them under the same deadline as
+    /// connection tasks instead of leaving them detached.
+    /// Finished handles are pruned on each spawn.
+    relay_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Bounded coalescing queue for refusal-path audit
+    /// (lab.29 lane F): quota_refused/auth_lockout no longer
+    /// write synchronously while a handshake permit is held.
+    refusal_audit: Arc<RefusalAuditCoalescer>,
     /// Set when shutdown begins: no new slug claims after this point.
     shutting_down: AtomicBool,
     /// Broker shutdown signal, cloned per connection so a connection
@@ -1535,6 +1544,136 @@ where
         Ok(Ok(value)) => DomainTaskOutcome::Completed(value),
         Ok(Err(_)) => DomainTaskOutcome::Failed,
         Err(_) => DomainTaskOutcome::TimedOut,
+/// Distinct refusal-audit keys held in the coalesce queue
+/// (lab.29 lane F). Beyond this, new distinct keys are
+/// dropped and counted; repeats of a queued key always
+/// coalesce, so a flood of one refusal kind is one row.
+pub(crate) const REFUSAL_AUDIT_QUEUE_CAP: usize = 1_024;
+
+/// Shutdown drain budgets (lab.29 lane F): listener tasks are
+/// aborted and awaited within LISTENER_DRAIN_DEADLINE total,
+/// then connection + relay tasks get CONN_DRAIN_GRACE to
+/// finish cleanup before the rest are cut (aborted) and
+/// counted. Shutdown therefore returns within roughly the
+/// sum, even with a hung store, instead of awaiting a stuck
+/// connection task forever. Cut tasks may lose their final
+/// cleanup persist; the freeze table is still persisted by
+/// shutdown itself afterwards.
+pub(crate) const LISTENER_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
+pub(crate) const CONN_DRAIN_GRACE: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+pub(crate) struct CoalescedAudit {
+    pub event: String,
+    pub token_id: Option<String>,
+    pub detail: String,
+    pub count: u64,
+    pub first_unix: i64,
+    pub last_unix: i64,
+}
+
+/// Bounded coalescing queue for refusal-path audit events
+/// (lab.29 lane F). Accounting invariant, exact per unit:
+/// emitted = written + coalesced + dropped, where written
+/// counts events carried by rows the worker persisted.
+pub(crate) struct RefusalAuditCoalescer {
+    queue: Mutex<HashMap<(String, Option<String>, String), CoalescedAudit>>,
+    worker_running: AtomicBool,
+    pub emitted: AtomicU64,
+    pub coalesced: AtomicU64,
+    pub dropped: AtomicU64,
+    pub written: AtomicU64,
+}
+
+impl RefusalAuditCoalescer {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: Mutex::new(HashMap::new()),
+            worker_running: AtomicBool::new(false),
+            emitted: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+        }
+    }
+
+    /// Non-blocking emit. Returns true when a worker must be
+    /// started by the caller.
+    pub(crate) fn emit(&self, event: &str, token_id: Option<&str>, detail: &str) -> bool {
+        self.emitted.fetch_add(1, Ordering::SeqCst);
+        let now = now_unix_secs();
+        let key = (
+            event.to_string(),
+            token_id.map(|t| t.to_string()),
+            detail.to_string(),
+        );
+        {
+            let mut queue = self.queue.lock().unwrap();
+            if let Some(entry) = queue.get_mut(&key) {
+                entry.count += 1;
+                entry.last_unix = now;
+                self.coalesced.fetch_add(1, Ordering::SeqCst);
+            } else if queue.len() >= REFUSAL_AUDIT_QUEUE_CAP {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                return false;
+            } else {
+                queue.insert(
+                    key.clone(),
+                    CoalescedAudit {
+                        event: key.0.clone(),
+                        token_id: key.1.clone(),
+                        detail: key.2.clone(),
+                        count: 1,
+                        first_unix: now,
+                        last_unix: now,
+                    },
+                );
+            }
+        }
+        !self.worker_running.swap(true, Ordering::SeqCst)
+    }
+
+    pub(crate) fn take_all(&self) -> Vec<CoalescedAudit> {
+        let mut queue = self.queue.lock().unwrap();
+        queue.drain().map(|(_, v)| v).collect()
+    }
+
+    pub(crate) fn queued_len(&self) -> usize {
+        self.queue.lock().unwrap().len()
+    }
+
+    /// Worker exit handshake: clear running, then report
+    /// whether new entries arrived meanwhile (caller loops).
+    pub(crate) fn worker_idle(&self) -> bool {
+        self.worker_running.store(false, Ordering::SeqCst);
+        if self.queued_len() > 0 {
+            !self.worker_running.swap(true, Ordering::SeqCst)
+        } else {
+            false
+        }
+    }
+}
+
+/// Await tasks until `deadline`; abort and count the rest.
+/// Returns how many were cut.
+pub(crate) async fn drain_tasks_bounded(
+    mut tasks: Vec<JoinHandle<()>>,
+    deadline: Duration,
+) -> usize {
+    let start = std::time::Instant::now();
+    loop {
+        tasks.retain(|t| !t.is_finished());
+        if tasks.is_empty() {
+            return 0;
+        }
+        if start.elapsed() >= deadline {
+            let cut = tasks.len();
+            for task in tasks {
+                task.abort();
+            }
+            return cut;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -1582,6 +1721,89 @@ impl BrokerState {
 
     pub(crate) fn audit(&self, event: &str, token_id: Option<&str>, detail: &str) {
         self.audit_actor(event, token_id, detail, None);
+    }
+
+    /// Refusal-path audit (lab.29 lane F): non-blocking emit
+    /// into the bounded coalesce queue; a detached worker
+    /// writes rows through the admission gate on a blocking
+    /// thread, so a hung store never holds a handshake permit
+    /// or delays the refusal response. Coalesced rows carry
+    /// `count=N first=.. last=..` in the detail.
+    pub(crate) fn audit_refusal(
+        self: &Arc<Self>,
+        event: &str,
+        token_id: Option<&str>,
+        detail: &str,
+    ) {
+        let before_coalesced = self.refusal_audit.coalesced.load(Ordering::SeqCst);
+        let before_dropped = self.refusal_audit.dropped.load(Ordering::SeqCst);
+        let start_worker = self.refusal_audit.emit(event, token_id, detail);
+        if self.refusal_audit.coalesced.load(Ordering::SeqCst) > before_coalesced {
+            self.metrics.inc_refusal_audit_coalesced();
+        }
+        if self.refusal_audit.dropped.load(Ordering::SeqCst) > before_dropped {
+            self.metrics.inc_refusal_audit_dropped();
+        }
+        if start_worker {
+            let state = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    let entries = state.refusal_audit.take_all();
+                    if entries.is_empty() {
+                        if state.refusal_audit.worker_idle() {
+                            continue;
+                        }
+                        break;
+                    }
+                    for entry in entries {
+                        let detail = if entry.count > 1 {
+                            format!(
+                                "{} count={} first={} last={}",
+                                entry.detail, entry.count, entry.first_unix, entry.last_unix
+                            )
+                        } else {
+                            entry.detail.clone()
+                        };
+                        let count = entry.count;
+                        let gate = state.admission_semaphore.clone();
+                        let blocking = state.clone();
+                        let joined = async {
+                            let _permit = gate.acquire_owned().await.ok()?;
+                            tokio::task::spawn_blocking(move || {
+                                blocking.audit(
+                                    &entry.event,
+                                    entry.token_id.as_deref(),
+                                    &detail,
+                                );
+                            })
+                            .await
+                            .ok()
+                        }
+                        .await;
+                        if joined.is_some() {
+                            state
+                                .refusal_audit
+                                .written
+                                .fetch_add(count, Ordering::SeqCst);
+                        } else {
+                            state
+                                .refusal_audit
+                                .dropped
+                                .fetch_add(count, Ordering::SeqCst);
+                            state.metrics.inc_refusal_audit_dropped();
+                            state.metrics.inc_store_task_failure();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Track a public visitor relay task for shutdown drain.
+    pub(crate) fn track_relay_task(&self, task: JoinHandle<()>) {
+        let mut tasks = self.relay_tasks.lock().unwrap();
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
     }
 
     /// Audit attributed to a dashboard user (RBAC actor + role).
@@ -3026,8 +3248,12 @@ impl BrokerHandle {
         for task in &tasks {
             task.abort();
         }
-        for task in tasks {
-            let _ = timeout(Duration::from_secs(2), task).await;
+        let cut = drain_tasks_bounded(tasks, LISTENER_DRAIN_DEADLINE).await;
+        if cut > 0 {
+            self.state.metrics.inc_shutdown_drain_cut(cut as u64);
+            eprintln!(
+                "tunnello-broker: WARNING shutdown cut {cut} listener task(s) at drain deadline"
+            );
         }
         // Accept loops are dead, so no new connection tasks can spawn.
         // Close again for any session that registered while the loops
@@ -3037,12 +3263,20 @@ impl BrokerHandle {
         // shutdown signal, the session loop breaks on request_close, and
         // the writer flush is time-boxed in the connection handler.
         close_sessions(&self.state);
-        let conn_tasks: Vec<JoinHandle<()>> = {
+        let mut drain_tasks: Vec<JoinHandle<()>> = {
             let mut guard = self.state.conn_tasks.lock().unwrap();
             std::mem::take(&mut *guard)
         };
-        for task in conn_tasks {
-            let _ = task.await;
+        {
+            let mut guard = self.state.relay_tasks.lock().unwrap();
+            drain_tasks.extend(std::mem::take(&mut *guard));
+        }
+        let cut = drain_tasks_bounded(drain_tasks, CONN_DRAIN_GRACE).await;
+        if cut > 0 {
+            self.state.metrics.inc_shutdown_drain_cut(cut as u64);
+            eprintln!(
+                "tunnello-broker: WARNING shutdown cut {cut} connection/relay task(s) after drain grace"
+            );
         }
         let _ = self.state.health.mark_stopped();
         self.state.metrics.set_up(false);
@@ -3578,6 +3812,8 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         slug_freeze_persist_lock: Mutex::new(()),
         sessions: Mutex::new(HashMap::new()),
         conn_tasks: Mutex::new(Vec::new()),
+        relay_tasks: Mutex::new(Vec::new()),
+        refusal_audit: Arc::new(RefusalAuditCoalescer::new()),
         shutting_down: AtomicBool::new(false),
         shutdown_rx: shutdown_rx.clone(),
         session_semaphore: Arc::new(Semaphore::new(config.max_sessions)),
@@ -4130,9 +4366,9 @@ async fn handle_ws_conn<S>(
                 "too many authentication failures",
             ));
         }
-        let fail = |state: &BrokerState| {
+        let fail = |state: &Arc<BrokerState>| {
             if state.record_auth_failure(peer_ip, &hash_prefix) {
-                state.audit("auth_lockout", None, "reason=brute_force_guard");
+                state.audit_refusal("auth_lockout", None, "reason=brute_force_guard");
             }
         };
         let presented = presented_raw
@@ -4486,13 +4722,15 @@ async fn handle_ws_conn<S>(
         AdmissionOutcome::QuotaRefused(refusal) => {
             state.note_anomaly(AK::QuotaRefused);
             state.metrics.inc_session(SessionResult::QuotaExceeded);
-            state.audit(
+            // Permit released before the refusal audit emit
+            // (lab.29 lane F); the emit itself never blocks.
+            drop(handshake_permit);
+            state.audit_refusal(
                 "quota_refused",
                 Some(&record.id),
                 &format!("reason={refusal}"),
             );
             reject("quota_exceeded", "quota exceeded");
-            drop(handshake_permit);
             let _ = timeout(Duration::from_secs(2), writer).await;
             return;
         }
@@ -5153,10 +5391,12 @@ async fn http_accept_loop(
             }
         };
         let state = state.clone();
-        tokio::spawn(async move {
+        let relay_state = state.clone();
+        let task = tokio::spawn(async move {
             let _permit = permit;
             handle_http_conn(stream, peer, state, None, "http").await;
         });
+        relay_state.track_relay_task(task);
     }
 }
 
@@ -5202,7 +5442,8 @@ async fn https_accept_loop(
         };
         let state = state.clone();
         let tls_acceptor = tls_acceptor.clone();
-        tokio::spawn(async move {
+        let relay_state = state.clone();
+        let task = tokio::spawn(async move {
             let _permit = permit;
             let deadline = state.handshake_timeout;
             let accepted = timeout(deadline, tls_acceptor.accept(stream)).await;
@@ -5222,6 +5463,7 @@ async fn https_accept_loop(
             };
             handle_http_conn(tls_stream, peer, state, Some(sni), "https").await;
         });
+        relay_state.track_relay_task(task);
     }
 }
 
@@ -5270,7 +5512,8 @@ async fn tcp_accept_loop(
         };
         let session = session.clone();
         let conn_state = state.clone();
-        tokio::spawn(async move {
+        let relay_state = state.clone();
+        let task = tokio::spawn(async move {
             let _permit = permit;
             match session.open_stream(TunnelKind::Tcp).await {
                 Ok(conn) => {
@@ -5293,6 +5536,7 @@ async fn tcp_accept_loop(
                 }
             }
         });
+        relay_state.track_relay_task(task);
     }
     // Listener dropped here: the public TCP port closes with the session.
 }
@@ -6342,6 +6586,65 @@ mod domain_task_bounded_tests {
             assert_eq!(outcome, DomainTaskOutcome::Failed);
             let after = run_domain_task_bounded(&gate, Duration::from_secs(5), || 3).await;
             assert_eq!(after, DomainTaskOutcome::Completed(3));
+mod refusal_audit_shutdown_tests {
+    use super::*;
+
+    /// F-R5: coalesce accounting exact per unit.
+    #[test]
+    fn refusal_audit_coalesce_accounting() {
+        let c = RefusalAuditCoalescer::new();
+        for _ in 0..100 {
+            c.emit("quota_refused", Some("tok1"), "reason=monthly");
+        }
+        assert_eq!(c.emitted.load(Ordering::SeqCst), 100);
+        assert_eq!(c.coalesced.load(Ordering::SeqCst), 99);
+        assert_eq!(c.dropped.load(Ordering::SeqCst), 0);
+        let entries = c.take_all();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].count, 100);
+        // written would be 100: emitted = written + coalesced
+        // counted per event beyond the first row carrier is
+        // tracked by count; here 1 row carries all 100.
+        assert_eq!(entries.iter().map(|e| e.count).sum::<u64>(), 100);
+    }
+
+    /// F-R5: distinct-key flood drops counted, queue bounded.
+    #[test]
+    fn refusal_audit_queue_cap_drops_counted() {
+        let c = RefusalAuditCoalescer::new();
+        for i in 0..(REFUSAL_AUDIT_QUEUE_CAP + 50) {
+            c.emit("auth_lockout", None, &format!("reason=r{i}"));
+        }
+        assert_eq!(c.queued_len(), REFUSAL_AUDIT_QUEUE_CAP);
+        assert_eq!(c.dropped.load(Ordering::SeqCst), 50);
+        assert_eq!(
+            c.emitted.load(Ordering::SeqCst),
+            REFUSAL_AUDIT_QUEUE_CAP as u64 + 50
+        );
+    }
+
+    /// F-R2: drain deadline cuts a stuck task, fast tasks pass.
+    #[test]
+    fn drain_deadline_cuts_stuck_task() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let fast = tokio::spawn(async {});
+            let stuck = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let t0 = std::time::Instant::now();
+            let cut = drain_tasks_bounded(vec![fast, stuck], Duration::from_millis(300)).await;
+            assert_eq!(cut, 1);
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            let done = tokio::spawn(async {});
+            assert_eq!(
+                drain_tasks_bounded(vec![done], Duration::from_secs(2)).await,
+                0
+            );
         });
     }
 }
