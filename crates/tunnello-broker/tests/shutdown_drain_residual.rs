@@ -600,3 +600,189 @@ async fn admission_claim_after_sweep_never_lands() {
     drop(read);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn lease_count_all(db: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM ha_slug_leases", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// Lab.34 lane F residual, dynamic: an admission that already
+/// claimed its slug locally BEFORE the shutdown sweep, but whose
+/// store lease can only land AFTER the sweep. Deterministic
+/// fixture: a random-slug token skips the pre-claim store freeze
+/// check, claims locally, then blocks in the post-claim freeze
+/// check behind the refusal-audit worker holding the store
+/// mutex on an external write lock. The sweep freezes the live
+/// claim (proven by the freeze file gaining a second slug);
+/// once the lock releases, no lease may land after the sweep:
+/// the client was already refused, so a late lease would be a
+/// ghost row only the reaper/TTL removes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_claimed_before_sweep_lease_never_lands_after() {
+    let dir = temp_dir("adm34");
+    let db = dir.join("tokens.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (cap_rec, cap_token) = store.create_token(capped_token("lab34-cap")).unwrap();
+    store
+        .record_usage(&cap_rec.id, &utc_period(now_unix_secs()), 100, 0)
+        .unwrap();
+    let (adm_rec, adm_token) = store
+        .create_token(NewToken {
+            slug: None,
+            scopes: vec![TunnelKind::Http],
+            max_sessions: Some(1),
+            ..NewToken::default()
+        })
+        .unwrap();
+    drop(store);
+
+    let broker = start(&db, &[]).await;
+    let addr = broker.ws_addr();
+
+    // Warm admission: loads the quota month so the measured
+    // admission reaches the local claim without touching the
+    // store first, and proves the token admits cleanly.
+    let (outcome, write, read) = hello_once(addr, &adm_token).await.expect("connect warm");
+    let warm_slug = match outcome {
+        HelloOutcome::Ack(ack) => ack.slug,
+        _ => panic!("warm admission must ack"),
+    };
+    drop(write);
+    drop(read);
+    for _ in 0..300 {
+        let active = broker
+            .quota_snapshot(&adm_rec.id)
+            .map(|q| q.active_sessions)
+            .unwrap_or(0);
+        if active == 0 && lease_count_all(&db) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(lease_count_all(&db), 0, "warm lease released");
+
+    // Deterministic landing recorder: a lease that lands after
+    // the sweep and is rolled back milliseconds later would
+    // slip a polling window, so the test DB itself records
+    // every lease insert from here on.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE lease_landings (slug TEXT); \
+             CREATE TRIGGER record_lease_landing AFTER INSERT ON ha_slug_leases \
+             BEGIN INSERT INTO lease_landings VALUES (NEW.slug); END;",
+        )
+        .unwrap();
+    }
+
+    let locker = rusqlite::Connection::open(&db).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    // One refusal: the audit worker blocks inside its write,
+    // holding the store connection mutex.
+    let (outcome, write, read) = hello_once(addr, &cap_token).await.expect("connect cap");
+    assert!(matches!(outcome, HelloOutcome::Error(ref c) if c == "quota_exceeded"));
+    drop(write);
+    drop(read);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Measured admission: quota (already loaded) + local random
+    // claim land, then the post-claim store freeze check queues
+    // behind the hung audit write. Lease has not landed.
+    let adm_hello = tokio::spawn(async move { hello_once(addr, &adm_token).await });
+    for _ in 0..300 {
+        let active = broker
+            .quota_snapshot(&adm_rec.id)
+            .map(|q| q.active_sessions)
+            .unwrap_or(0);
+        if active == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        broker.quota_snapshot(&adm_rec.id).unwrap().active_sessions,
+        1,
+        "measured admission acquired its quota slot"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(lease_count_all(&db), 0, "lease not landed before sweep");
+
+    let started = Instant::now();
+    broker.shutdown().await;
+    let elapsed = started.elapsed();
+    eprintln!("claimed-before-sweep shutdown elapsed: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "shutdown must stay inside the 5s phase budget, took {elapsed:?}"
+    );
+    let (outcome, write, read) = timeout(Duration::from_secs(10), adm_hello)
+        .await
+        .expect("adm hello resolves")
+        .expect("adm hello task")
+        .expect("connect adm");
+    match outcome {
+        HelloOutcome::Error(code) => assert_eq!(code, "internal"),
+        _ => panic!("admission during shutdown must not ack"),
+    }
+    drop(write);
+    drop(read);
+
+    // The sweep saw the live local claim: freeze file holds the
+    // warm slug plus exactly one swept slug.
+    let frozen = load_slug_freeze_file(&slug_freeze_path_for_store(&db)).unwrap();
+    let swept: Vec<&str> = frozen
+        .iter()
+        .map(|f| f.slug.as_str())
+        .filter(|s| *s != warm_slug)
+        .collect();
+    eprintln!("freeze entries at shutdown return: {frozen:?}");
+    assert_eq!(
+        swept.len(),
+        1,
+        "sweep must freeze the claim landed before it: {frozen:?}"
+    );
+    let swept_slug = swept[0].to_string();
+
+    locker.execute_batch("ROLLBACK").unwrap();
+    drop(locker);
+
+    // Wait for the late admission to resolve completely (quota
+    // slot released is the last rollback step), bounded.
+    let resolve_started = Instant::now();
+    for _ in 0..1000 {
+        let active = broker
+            .quota_snapshot(&adm_rec.id)
+            .map(|q| q.active_sessions)
+            .unwrap_or(0);
+        if active == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let landings: i64 = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM lease_landings", [], |row| row.get(0))
+            .unwrap()
+    };
+    eprintln!(
+        "late admission resolved in {:?}; lease landings after sweep: {landings}",
+        resolve_started.elapsed()
+    );
+    assert_eq!(
+        landings, 0,
+        "no slug lease may land after the shutdown sweep froze the claim"
+    );
+    assert_eq!(lease_count_all(&db), 0, "no lease residue at quiescence");
+    if let Some(quota) = broker.quota_snapshot(&adm_rec.id) {
+        assert_eq!(quota.active_sessions, 0, "quota slot released");
+    }
+    let frozen = load_slug_freeze_file(&slug_freeze_path_for_store(&db)).unwrap();
+    assert!(
+        frozen.iter().any(|f| f.slug == swept_slug),
+        "swept slug stays frozen after late admission resolves: {frozen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

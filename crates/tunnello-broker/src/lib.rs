@@ -1027,6 +1027,21 @@ impl SlugRegistry {
     /// before the final persist. Returns how many were swept.
     /// A late cleanup release for a swept slug is a no-op
     /// (owner already gone), so this cannot double-freeze.
+    /// Lab.34 lane F: may the store lease for a claim landed
+    /// before the shutdown sweep still land? Only while the
+    /// claim is still the live owner and claims are open.
+    /// After the sweep the claim is frozen and claims are
+    /// closed, so a blocking admission that was queued behind
+    /// a hung store must fail instead of landing a ghost lease
+    /// for a client already refused.
+    pub fn claim_still_live(&self, slug: &str, session_owner: u64) -> bool {
+        !self.claims_closed
+            && self
+                .owners
+                .get(slug)
+                .is_some_and(|o| o.session_owner == session_owner)
+    }
+
     pub fn release_all_to_freeze(&mut self) -> usize {
         // Close claims first, atomically with the sweep:
         // an admission still queued on a hung store fails
@@ -5394,6 +5409,26 @@ fn admit_session(
                     return Err(e);
                 }
             }
+            // Lab.34 lane F: the local claim may have landed
+            // before the shutdown sweep while this admission
+            // was queued behind a hung store. If the sweep
+            // already froze the claim, the lease must never
+            // land after it.
+            if !state
+                .registry
+                .lock()
+                .unwrap()
+                .claim_still_live(&candidate, owner)
+            {
+                state
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .release_no_freeze(&candidate, owner);
+                return Err(BrokerError::SlugUnavailable(
+                    "broker is shutting down".to_string(),
+                ));
+            }
             match store.claim_slug_lease(
                 &candidate,
                 &record.token_hash,
@@ -5403,7 +5438,36 @@ fn admit_session(
                 &state.ha,
                 now_unix_secs(),
             ) {
-                Ok(Ok(_lease)) => return Ok(candidate),
+                Ok(Ok(_lease)) => {
+                    // Narrow race: the sweep ran between the
+                    // pre-lease check and the lease landing.
+                    // Roll the lease back here, in the admission
+                    // thread, instead of leaving a ghost row
+                    // for the reaper/TTL.
+                    if !state
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .claim_still_live(&candidate, owner)
+                    {
+                        if let Err(e) =
+                            store.release_slug_lease(&candidate, &state.broker_id, owner)
+                        {
+                            eprintln!(
+                                "tunnello-broker: WARNING cannot release lease landed after shutdown sweep: {e}"
+                            );
+                        }
+                        state
+                            .registry
+                            .lock()
+                            .unwrap()
+                            .release_no_freeze(&candidate, owner);
+                        return Err(BrokerError::SlugUnavailable(
+                            "broker is shutting down".to_string(),
+                        ));
+                    }
+                    return Ok(candidate);
+                }
                 Ok(Err(refusal)) => {
                     state
                         .registry
@@ -7180,7 +7244,10 @@ mod refusal_audit_shutdown_tests {
     fn slug_claims_closed_after_shutdown_sweep() {
         let mut registry = SlugRegistry::new();
         registry.claim_fixed("lab31-live", 1, "hash-a").unwrap();
+        assert!(registry.claim_still_live("lab31-live", 1));
+        assert!(!registry.claim_still_live("lab31-live", 2));
         assert_eq!(registry.release_all_to_freeze(), 1);
+        assert!(!registry.claim_still_live("lab31-live", 1));
         assert!(registry.claim_fixed("lab31-late", 2, "hash-b").is_err());
         assert!(registry.claim_random(2, "hash-b").is_err());
         assert!(!registry.contains("lab31-late"));
