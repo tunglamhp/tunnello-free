@@ -18,12 +18,12 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.37`, not an official
-> release; lane F `12dcb29` + lane D `21740d2` merged onto
-> main `defe013`, CI 4/4 incl. ARM64
-> qemu, unsigned prerelease `v0.1.0-lab.37` with 7 assets.**
-> Internal verification: 696 workspace tests (691 in lab.36
-> + 5 lane F/D residual tests; lab.37 round on a real host), since lab.31 the
+> **Status: lab/preview `v0.1.0-lab.38`, not an official
+> release; lane F `74785e5` + lane D `178b3c1` + lane C
+> `8922d81` merged onto main `73a1d0e`, CI 4/4 incl. ARM64
+> qemu, unsigned prerelease `v0.1.0-lab.38` with 7 assets.**
+> Internal verification: 701 workspace tests (696 in lab.37
+> + 5 lane F/D residual tests; lab.38 round on a real host), since lab.31 the
 > production 10-second domain-task deadline is measured over
 > real HTTP (503 + Retry-After 5, `/healthz` 200 while the
 > resolver hangs, timeout counter increments by 1, recovery
@@ -61,7 +61,17 @@ is configured). No inbound router ports, no static IP client-side.
 > the branch's generic error with no state of another
 > token's row leaked, proven by a mutation removing the
 > token scope going red 0/5, no production code change in
-> lane D), a
+> lane D; since lab.38 a row changing hands twice and
+> another token's `challenge_pending` row at the loser
+> UPDATE also have their own deterministic dynamic tests
+> still returning the generic error with no state leaked,
+> and a loser parked past challenge expiry or holding a
+> stale proof after re-begin no longer stamps issued (the
+> final UPDATE only stamps the checked, still-unexpired
+> challenge, the owner gets a named expiry error telling it
+> to begin again, other tokens still get the generic error;
+> measured red 2/4 on the baseline, token-scope/acme_token
+> mutations go red, mock), a
 > refusal-audit entry mid-write at shutdown is accounted
 > exactly at quiescence and since lab.32 also exactly at
 > shutdown return (the pending row counts as provisional
@@ -108,15 +118,22 @@ is configured). No inbound router ports, no static IP client-side.
 > return and quiescence and
 > 0/[session_open, session_close]/0 after the fix, with a
 > mutation removing the sweep registration going red again
-> at the baseline numbers; a cleanup already claimed but
-> preempted in the sync segment before rescue registration,
+> at the baseline numbers; since lab.38 a claimed cleanup
+> registers for rescue atomically with the claim so rescue
+> cannot pass a claimed-but-unregistered cleanup, measured
+> red on the baseline with
+> leases=1/events=[session_open]/quota_active=1 at shutdown
+> return and quiescence and 0/quota_active=0 at return with
+> events=[session_open, session_close] at quiescence after
+> the fix, with a mutation moving registration back after
+> closing streams going red again at the baseline numbers;
 > a rescue past 500 ms while the store still hangs, or
 > immediate process exit can still lose it), the checker
 > existence
-> claim must cite the true self-test denominator 539/539
-> (a fabricated 1/1, the digit-boundary form 539/5390 and
+> claim must cite the true self-test denominator 554/554
+> (a fabricated 1/1, the digit-boundary form 554/5540 and
 > anti-slip/residual/F/D absolutising synonyms and
-> qualifiers outside the lab.35 list are blocked), since
+> qualifiers outside the lab.36 list are blocked), since
 > lab.29 domain
 > verify/ACME-complete runs behind a gate of 4
 > concurrent tasks with a 10-second await deadline (excess or
@@ -389,7 +406,10 @@ is configured). No inbound router ports, no static IP client-side.
   self-test 527/527, (lab.36 lane C)
   absolutising synonyms/qualifiers outside the lab.35 list
   blocked, bounded true-denominator wording still passing,
-  self-test 539/539, and
+  self-test 539/539, (lab.38 lane C)
+  absolutising synonyms/qualifiers outside the lab.36 list
+  blocked, bounded true-denominator wording still passing,
+  self-test 554/554, and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
@@ -402,7 +422,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.37 package itself is still unsigned
+  rejected; the lab.38 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -425,11 +445,11 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.37 binaries (packaged with
-`scripts/package.sh` on a real host in the lab.37 round,
+reconnect 0.58 s. Stripped lab.38 binaries (packaged with
+`scripts/package.sh` on a real host in the lab.38 round,
 checker `--bin-dir` matches these numbers byte for byte):
-broker 5,729,744 B (6 MiB budget; lab.36 on a real host
-5,729,360 B), client 2,281,512 B (3 MiB budget), acme
+broker 5,731,280 B (6 MiB budget; lab.37 on a real host
+5,729,744 B), client 2,281,512 B (3 MiB budget), acme
 2,857,736 B. Building needs Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

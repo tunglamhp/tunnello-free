@@ -18,10 +18,10 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use tunnello_broker::{
-    hash_admin_password, start_broker, txt_record_name, txt_record_value, AcmeChallengeType,
-    AcmeHttpFetcher, BrokerConfig, BrokerHandle, CertStatus, DashboardConfig, DnsError,
-    DnsResolver, DomainStatus, NewToken, StaticResolver, TokenRecord, TokenStore, TunnelKind,
-    VerificationMethod, DOMAIN_REVOKE_FREEZE_SECS,
+    hash_admin_password, start_broker, txt_record_name, txt_record_value, AcmeChallenge,
+    AcmeChallengeType, AcmeHttpFetcher, BrokerConfig, BrokerHandle, CertStatus, DashboardConfig,
+    DnsError, DnsResolver, DomainStatus, NewToken, StaticResolver, TokenRecord, TokenStore,
+    TunnelKind, VerificationMethod, DOMAIN_REVOKE_FREEZE_SECS,
 };
 use tunnello_proto::{Frame, Hello, HelloAck, Opcode, PingPong, Token, TunnelRequest};
 
@@ -2575,6 +2575,445 @@ fn acme_complete_race_loser_other_token_missing_validity_row_stays_generic() {
 #[test]
 fn acme_complete_race_loser_other_token_failed_row_stays_generic() {
     acme_race_loser_other_token_row_state_stays_generic(OtherTokenRowState::Failed);
+}
+
+/// lab.38 D residual: the three `changed == 0` race shapes left
+/// unmeasured by lab.37 — row changes hands twice while the
+/// loser is parked, another token's row is `challenge_pending`
+/// at the loser UPDATE, and the loser is parked past its
+/// challenge expiry before its UPDATE — plus the adjacent
+/// stale-challenge shape the expiry guard must also close (the
+/// owner re-begins while the loser is parked, so the loser's
+/// proof belongs to a superseded challenge). The parked loser
+/// must never succeed, never learn another token's state, and
+/// the current owner must recover exactly as its own error
+/// names. Mock only: no Pebble, no real CA.
+fn acme_audit_count(store: &TokenStore, event: &str) -> usize {
+    store
+        .list_audit(100)
+        .unwrap()
+        .iter()
+        .filter(|e| e.event == event)
+        .count()
+}
+
+#[allow(clippy::type_complexity)]
+fn acme_race_setup(
+    label: &str,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    TokenStore,
+    String,
+    String,
+    String,
+    StaticResolver,
+    AcmeChallenge,
+) {
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-acme-race38-{label}-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    let store = TokenStore::open(&db).unwrap();
+    let mut ids = Vec::new();
+    for slug in ["shop-a", "shop-b", "shop-c"] {
+        let (token, _) = store
+            .create_token(NewToken {
+                slug: Some(slug.into()),
+                scopes: vec![TunnelKind::Http],
+                ..NewToken::default()
+            })
+            .unwrap();
+        ids.push(token.id);
+    }
+    let resolver = StaticResolver::new();
+    let row = store
+        .register_domain(&ids[0], "shop.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    store
+        .verify_domain(&ids[0], "shop.example.com", BASE, &resolver)
+        .unwrap();
+    let challenge = store
+        .begin_acme_mock(&ids[0], "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    resolver.set_txt(&challenge.txt_name, vec![challenge.txt_value.clone()]);
+    let c = ids.pop().unwrap();
+    let b = ids.pop().unwrap();
+    let a = ids.pop().unwrap();
+    (dir, db, store, a, b, c, resolver, challenge)
+}
+
+#[allow(clippy::type_complexity)]
+fn park_acme_loser(
+    store: &TokenStore,
+    token_id: &str,
+    challenge: &AcmeChallenge,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<Result<(String, CertStatus, Option<i64>), String>>,
+) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocking = BlockingTxtResolver {
+        txt_value: challenge.txt_value.clone(),
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+    };
+    let loser_store = store.clone();
+    let loser_id = token_id.to_string();
+    let loser = std::thread::spawn(move || {
+        loser_store
+            .complete_acme_mock(&loser_id, "shop.example.com", &blocking, None)
+            .map(|row| (row.token_id, row.cert_status, row.cert_not_after))
+            .map_err(|e| e.to_string())
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("loser must reach the DNS check with the challenge still pending");
+    (release_tx, loser)
+}
+
+/// Revoke `from_id`, let the freeze elapse (backdated), reclaim
+/// for `to_id`, re-verify, and begin a fresh challenge whose TXT
+/// proof is published. Returns the new owner's challenge.
+fn reclaim_acme_begin(
+    store: &TokenStore,
+    db: &std::path::Path,
+    resolver: &StaticResolver,
+    from_id: &str,
+    to_id: &str,
+) -> AcmeChallenge {
+    assert!(store.revoke_domain(from_id, "shop.example.com").unwrap());
+    {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE custom_domains SET revoked_at = revoked_at - ?1 \
+                 WHERE domain = ?2",
+                rusqlite::params![DOMAIN_REVOKE_FREEZE_SECS + 60, "shop.example.com"],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    let row = store
+        .register_domain(to_id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    assert_eq!(row.token_id, to_id);
+    assert_eq!(row.status, DomainStatus::Pending);
+    resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    store
+        .verify_domain(to_id, "shop.example.com", BASE, resolver)
+        .unwrap();
+    let challenge = store
+        .begin_acme_mock(to_id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    resolver.set_txt(&challenge.txt_name, vec![challenge.txt_value.clone()]);
+    challenge
+}
+
+#[test]
+fn acme_complete_race_loser_row_changes_hands_twice_stays_generic() {
+    let (dir, db, store, a, b, c, resolver, challenge) = acme_race_setup("two-hands");
+    let (release_tx, loser) = park_acme_loser(&store, &a, &challenge);
+
+    // While A is parked the row changes hands twice: A -> B
+    // (B completes) -> C (C completes and holds issued_mock).
+    let _b_challenge = reclaim_acme_begin(&store, &db, &resolver, &a, &b);
+    let issued_b = store
+        .complete_acme_mock(&b, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(issued_b.cert_status, CertStatus::IssuedMock);
+    let _c_challenge = reclaim_acme_begin(&store, &db, &resolver, &b, &c);
+    let issued_c = store
+        .complete_acme_mock(&c, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(issued_c.token_id, c);
+    assert_eq!(issued_c.cert_status, CertStatus::IssuedMock);
+    assert_eq!(acme_audit_count(&store, "domain_acme_begin"), 3);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 2);
+    assert_eq!(acme_audit_count(&store, "domain_revoke"), 2);
+
+    // Release A: exactly the generic race error; C's issued row
+    // is never returned to A as success and nothing leaks.
+    release_tx.send(()).unwrap();
+    let err = loser
+        .join()
+        .unwrap()
+        .expect_err("race loser after two handovers must not succeed");
+    assert!(
+        err.contains("challenge changed during completion") && !err.contains("no pending"),
+        "changed == 0 branch must stay generic after two handovers: {err}"
+    );
+    assert_no_acme_state_leak(&err, "two-handover loser error");
+    let row = store.get_domain("shop.example.com").unwrap().unwrap();
+    assert_eq!(row.token_id, c, "loser must not disturb ownership");
+    assert_eq!(row.cert_status, CertStatus::IssuedMock);
+    assert_eq!(row.cert_not_after, issued_c.cert_not_after);
+    assert_eq!(acme_audit_count(&store, "domain_acme_begin"), 3);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 2);
+
+    // Both former owners retry generically and cannot begin.
+    for former in [&a, &b] {
+        let err = store
+            .complete_acme_mock(former, "shop.example.com", &resolver, None)
+            .expect_err("former owner must not complete C's domain")
+            .to_string();
+        assert!(
+            err.contains("no pending") && !err.contains("challenge changed"),
+            "no-pending branch must stay generic for a former owner: {err}"
+        );
+        assert_no_acme_state_leak(&err, "former-owner retry error");
+        assert!(
+            store
+                .begin_acme_mock(former, "shop.example.com", AcmeChallengeType::Dns01)
+                .is_err(),
+            "begin by a former owner must refuse"
+        );
+    }
+    assert_eq!(acme_audit_count(&store, "domain_acme_begin"), 3);
+
+    // Current owner C still observes its own issuance
+    // idempotently, with no re-issue and no extra audit.
+    let retry = store
+        .complete_acme_mock(&c, "shop.example.com", &resolver, None)
+        .expect("owner retry after issued_mock is idempotent");
+    assert_eq!(retry.token_id, c);
+    assert_eq!(retry.cert_not_after, issued_c.cert_not_after);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acme_complete_race_loser_other_token_pending_row_stays_generic() {
+    let (dir, db, store, a, b, _c, resolver, challenge) = acme_race_setup("other-pending");
+    let (release_tx, loser) = park_acme_loser(&store, &a, &challenge);
+
+    // While A is parked: A -> B, and B's row sits in
+    // challenge_pending (begun, not completed) at A's UPDATE.
+    let _b_challenge = reclaim_acme_begin(&store, &db, &resolver, &a, &b);
+    let row = store.get_domain("shop.example.com").unwrap().unwrap();
+    assert_eq!(row.token_id, b);
+    assert_eq!(row.status, DomainStatus::Verified);
+    assert!(!row.is_revoked());
+    assert_eq!(row.cert_status, CertStatus::ChallengePending);
+    assert_eq!(row.cert_not_after, None);
+    assert_eq!(acme_audit_count(&store, "domain_acme_begin"), 2);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 0);
+
+    // Release A: generic race error, no hint that B has a
+    // challenge in flight, and B's pending row is untouched
+    // (A's stale proof must not stamp it issued).
+    release_tx.send(()).unwrap();
+    let err = loser
+        .join()
+        .unwrap()
+        .expect_err("race loser over another token's pending row must not succeed");
+    assert!(
+        err.contains("challenge changed during completion") && !err.contains("no pending"),
+        "changed == 0 branch must stay generic for a pending row: {err}"
+    );
+    assert_no_acme_state_leak(&err, "other-token pending loser error");
+    assert!(
+        !err.contains("pending"),
+        "loser must not learn another token has a challenge pending: {err}"
+    );
+    let row = store.get_domain("shop.example.com").unwrap().unwrap();
+    assert_eq!(row.token_id, b, "loser must not disturb ownership");
+    assert_eq!(
+        row.cert_status,
+        CertStatus::ChallengePending,
+        "loser must not stamp another token's pending row"
+    );
+    assert_eq!(row.cert_not_after, None);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 0);
+    assert_eq!(acme_audit_count(&store, "domain_acme_failed"), 0);
+
+    // Plain retry by A is generic too; A cannot begin.
+    let err = store
+        .complete_acme_mock(&a, "shop.example.com", &resolver, None)
+        .expect_err("retry over another token's pending row must not succeed")
+        .to_string();
+    assert!(
+        err.contains("no pending") && !err.contains("challenge changed"),
+        "no-pending branch must stay generic: {err}"
+    );
+    assert_no_acme_state_leak(&err, "other-token pending retry error");
+    assert!(
+        store
+            .begin_acme_mock(&a, "shop.example.com", AcmeChallengeType::Dns01)
+            .is_err(),
+        "begin by the former owner must refuse"
+    );
+    assert_eq!(acme_audit_count(&store, "domain_acme_begin"), 2);
+
+    // Owner B completes its own pending challenge exactly once;
+    // retry is idempotent and A still learns nothing.
+    let issued = store
+        .complete_acme_mock(&b, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(issued.token_id, b);
+    assert_eq!(issued.cert_status, CertStatus::IssuedMock);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 1);
+    let retry = store
+        .complete_acme_mock(&b, "shop.example.com", &resolver, None)
+        .expect("owner retry after issued_mock is idempotent");
+    assert_eq!(retry.cert_not_after, issued.cert_not_after);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 1);
+    let err = store
+        .complete_acme_mock(&a, "shop.example.com", &resolver, None)
+        .expect_err("former owner must not complete B's domain")
+        .to_string();
+    assert_no_acme_state_leak(&err, "former-owner retry after B issued");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acme_complete_parked_past_challenge_expiry_needs_fresh_begin() {
+    let (dir, db, store, a, b, _c, resolver, challenge) = acme_race_setup("parked-expiry");
+    let (release_tx, loser) = park_acme_loser(&store, &a, &challenge);
+
+    // The challenge TTL elapses while the loser is parked inside
+    // the DNS check (backdated expiry, the same time compression
+    // the freeze/expiry tests use): the proof returns after the
+    // challenge has expired, so it must not stamp issued_mock.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE custom_domains SET acme_expires_at = 1 WHERE domain = ?1",
+                rusqlite::params!["shop.example.com"],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    release_tx.send(()).unwrap();
+    let err = loser
+        .join()
+        .unwrap()
+        .expect_err("proof returned after challenge expiry must not issue");
+    assert!(
+        err.contains("expired") && err.contains("begin"),
+        "owner error must name the expiry and the fresh begin: {err}"
+    );
+    assert!(
+        !err.contains("challenge changed") && !err.contains("no pending"),
+        "named expiry error must replace both generic errors: {err}"
+    );
+    let row = store.get_domain("shop.example.com").unwrap().unwrap();
+    assert_eq!(row.token_id, a);
+    assert_eq!(
+        row.cert_status,
+        CertStatus::ChallengePending,
+        "expired proof must not stamp issued or failed over the row"
+    );
+    assert_eq!(row.cert_not_after, None);
+    assert_eq!(acme_audit_count(&store, "domain_acme_begin"), 1);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 0);
+    assert_eq!(acme_audit_count(&store, "domain_acme_failed"), 0);
+
+    // Another token learns nothing about A's expired challenge.
+    let err = store
+        .complete_acme_mock(&b, "shop.example.com", &resolver, None)
+        .expect_err("another token cannot complete A's domain")
+        .to_string();
+    assert!(
+        err.contains("no pending"),
+        "wrong token stays on the generic branch: {err}"
+    );
+    assert_no_acme_state_leak(&err, "wrong-token expired-challenge error");
+
+    // Plain retry by the owner names the same expiry + begin
+    // (never a generic loop), then fresh begin + correct TXT
+    // recovers exactly once and retry is idempotent.
+    let err = store
+        .complete_acme_mock(&a, "shop.example.com", &resolver, None)
+        .expect_err("retry over an expired challenge must not succeed")
+        .to_string();
+    assert!(
+        err.contains("expired") && err.contains("begin") && !err.contains("no pending"),
+        "owner retry keeps the named expiry error: {err}"
+    );
+    let second = store
+        .begin_acme_mock(&a, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    assert_ne!(second.token, challenge.token);
+    resolver.set_txt(&second.txt_name, vec![second.txt_value.clone()]);
+    let issued = store
+        .complete_acme_mock(&a, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(issued.cert_status, CertStatus::IssuedMock);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(issued.cert_not_after.is_some_and(|t| t > now));
+    assert_eq!(acme_audit_count(&store, "domain_acme_begin"), 2);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 1);
+    let retry = store
+        .complete_acme_mock(&a, "shop.example.com", &resolver, None)
+        .expect("retry after fresh issued_mock is idempotent");
+    assert_eq!(retry.cert_not_after, issued.cert_not_after);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acme_complete_race_loser_stale_challenge_after_rebegin_stays_generic() {
+    let (dir, _db, store, a, _b, _c, resolver, challenge) = acme_race_setup("stale-rebegin");
+    let (release_tx, loser) = park_acme_loser(&store, &a, &challenge);
+
+    // The owner re-begins while the loser is parked: the row is
+    // challenge_pending again, but for a NEW challenge whose TXT
+    // proof the loser never checked. The stale proof must not
+    // stamp the new challenge issued.
+    let second = store
+        .begin_acme_mock(&a, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    assert_ne!(second.token, challenge.token);
+    resolver.set_txt(&second.txt_name, vec![second.txt_value.clone()]);
+    release_tx.send(()).unwrap();
+    let err = loser
+        .join()
+        .unwrap()
+        .expect_err("stale proof must not complete the superseding challenge");
+    assert!(
+        err.contains("challenge changed during completion"),
+        "stale loser stays on the generic race error: {err}"
+    );
+    let row = store.get_domain("shop.example.com").unwrap().unwrap();
+    assert_eq!(row.token_id, a);
+    assert_eq!(
+        row.cert_status,
+        CertStatus::ChallengePending,
+        "new challenge must remain pending for its own proof"
+    );
+    assert_eq!(row.cert_not_after, None);
+    assert_eq!(acme_audit_count(&store, "domain_acme_begin"), 2);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 0);
+    assert_eq!(acme_audit_count(&store, "domain_acme_failed"), 0);
+
+    // The owner completes the current challenge exactly once.
+    let issued = store
+        .complete_acme_mock(&a, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(issued.cert_status, CertStatus::IssuedMock);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 1);
+    let retry = store
+        .complete_acme_mock(&a, "shop.example.com", &resolver, None)
+        .expect("retry after issued_mock is idempotent");
+    assert_eq!(retry.cert_not_after, issued.cert_not_after);
+    assert_eq!(acme_audit_count(&store, "domain_acme_issued_mock"), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

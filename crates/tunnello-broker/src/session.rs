@@ -274,6 +274,16 @@ impl SessionHandle {
         !self.blocking_cleanup_claimed.swap(true, Ordering::SeqCst)
     }
 
+    /// Test barrier (lab.38 lane F): hold the streams lock so
+    /// a cleanup that already claimed blocks inside
+    /// `close_all_streams` — the deterministic form of being
+    /// preempted in the sync segment before registering in
+    /// `pending_cleanups` (baseline ordering).
+    #[cfg(test)]
+    pub(crate) fn streams_guard_for_test(&self) -> impl Drop + '_ {
+        self.streams.lock().unwrap()
+    }
+
     /// Mark the `session_open` audit attempt in flight
     /// (lab.28/36). Called once, on the ack path, before the
     /// audit task spawns, so a cleanup that starts after this

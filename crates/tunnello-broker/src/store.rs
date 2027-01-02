@@ -3802,6 +3802,30 @@ impl TokenStore {
         }))
     }
 
+    /// True when this token's own verified domain holds a
+    /// `challenge_pending` row whose challenge expiry has passed
+    /// (lab.38 D): a completion parked past the TTL (or a plain
+    /// retry after it) names the expiry and the fresh `begin`
+    /// instead of the generic race error. Another token's row
+    /// is not expiry evidence and stays generic, so a wrong
+    /// token learns nothing.
+    fn expired_pending_challenge(&self, token_id: &str, domain: &str) -> Result<bool, BrokerError> {
+        let now = now_unix_secs();
+        let conn = self.conn.lock().unwrap();
+        let found = conn
+            .query_row(
+                "SELECT 1 FROM custom_domains \
+                 WHERE domain=?1 AND token_id=?2 AND revoked_at IS NULL \
+                 AND status='verified' AND cert_status='challenge_pending' \
+                 AND acme_expires_at IS NOT NULL AND acme_expires_at <= ?3",
+                params![domain, token_id, now],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(store_err)?;
+        Ok(found.is_some())
+    }
+
     /// Complete a mock ACME challenge. DNS-01 is checked through the
     /// resolver; HTTP-01 through the injected fetcher (absent fetcher
     /// fails honestly). Success stamps `issued_mock` — never a real
@@ -3819,7 +3843,13 @@ impl TokenStore {
     /// errors by name with the re-register recovery (lab.35 D),
     /// and the owner's own failed challenge errors by name with
     /// the fresh `begin` (lab.36 D); another token's row still
-    /// errors generically, so nothing about it leaks.
+    /// errors generically, so nothing about it leaks. The final
+    /// UPDATE only stamps the exact challenge that was checked
+    /// and only while it is still unexpired (lab.38 D): a proof
+    /// returned after the TTL, or for a challenge superseded by
+    /// a re-`begin` while checking, stamps nothing — the owner
+    /// observes the named expiry (or the generic race error for
+    /// a superseded challenge) and recovers by fresh `begin`.
     pub fn complete_acme_mock(
         &self,
         token_id: &str,
@@ -3906,8 +3936,16 @@ impl TokenStore {
                  acme_token=NULL, acme_key_authorization=NULL, acme_txt_value=NULL, \
                  acme_expires_at=NULL, updated_at=?3 \
                  WHERE domain=?4 AND token_id=?5 AND cert_status='challenge_pending' \
-                 AND revoked_at IS NULL",
-                params![cert_status.as_str(), not_after, now, domain, token_id],
+                 AND revoked_at IS NULL AND acme_token=?6 \
+                 AND acme_expires_at IS NOT NULL AND acme_expires_at > ?3",
+                params![
+                    cert_status.as_str(),
+                    not_after,
+                    now,
+                    domain,
+                    token_id,
+                    challenge.token
+                ],
             )
             .map_err(store_err)?
         };
@@ -3939,6 +3977,11 @@ impl TokenStore {
             if self.failed_challenge(token_id, &domain)? {
                 return Err(BrokerError::Store(
                     "custom domain: mock ACME validation failed; begin a new ACME challenge".into(),
+                ));
+            }
+            if self.expired_pending_challenge(token_id, &domain)? {
+                return Err(BrokerError::Store(
+                    "custom domain: ACME challenge expired; begin a new ACME challenge".into(),
                 ));
             }
             return Err(BrokerError::Store(

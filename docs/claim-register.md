@@ -563,6 +563,63 @@ nhánh đua chưa test động riêng, Pebble/ACME thật BLOCK;
 checker vẫn danh sách đóng cú pháp synonym ngoài danh sách
 vẫn có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME
 thật/CMS giữ nguyên — dòng lab.35 ở cuối bảng.
+Cập nhật lab.38 integrator (2027-01-02, branch `lab38` hợp
+nhất lane F `74785e5` + lane D `178b3c1` + lane C `8922d81`
+lên main `73a1d0e`; gói vẫn chưa ký `signed=0 signed2=0`):
+F cleanup đã claim đăng ký rescue nguyên tử cùng claim,
+rescue không thể đi qua cleanup đã claim mà chưa đăng ký,
+landing lease/quota flush/`session_close` đúng một lần
+trong deadline 500 ms của shutdown — đo đỏ baseline tại
+shutdown return và quiescence leases=1,
+events=[session_open], quota_active=1, sau vá
+0/quota_active=0 tại return và
+events=[session_open, session_close] tại quiescence, đột
+biến trả đăng ký về sau close streams đo đỏ lại đúng số
+baseline, test mới 1/1, shutdown_drain_residual 9/9 ở lane;
+D row đổi tay hai lần và row `challenge_pending` của token
+khác tại loser UPDATE lỗi chung không lộ trạng thái, loser
+đậu quá hạn challenge và proof stale sau re-begin không còn
+stamp issued (UPDATE cuối chỉ stamp đúng challenge đã check
+còn hạn, owner lỗi nêu tên hết hạn phải begin lại, token
+khác lỗi chung), đo đỏ baseline 2/4, đột biến gỡ
+token-scope/acme_token đo đỏ, targeted ACME 20/20, mock;
+C checker 554/554 (539 + 13 ca chặn + 2 ca qua). QC độc lập
+lab.37 GO: prerelease lab.37 7/7 digest khớp, docs 696/539
+không stale, CI merge-commit `73a1d0e` xác nhận lại 4/4.
+701 test workspace (696 lab.37 + 5 test residual lane F/D),
+broker stripped 5.731.280 B, client 2.281.512 B, acme
+2.857.736 B, checker self-test 554/554. Residual: F hàng
+audit pending landing sau shutdown return/mất khi thoát
+ngay (đã vào kế toán tại return), đường grace-cut 3 s không
+force chưa fixture riêng cho cửa sổ claim-trước-đăng-ký,
+rescue chuỗi landing quá deadline 500 ms detached landing
+sau return nếu tiến trình còn sống, thoát ngay vẫn mất,
+flake test F lab.35 cũ 1/16 chưa rõ mode; D loser đậu quá
+hạn đồng thời row đổi tay, HTTP-01 fetcher đậu quá hạn và
+row pending `acme_expires_at IS NULL` corrupt chưa test
+riêng, Pebble/ACME thật BLOCK; checker vẫn danh sách đóng
+cú pháp synonym ngoài danh sách lab.38 vẫn có thể lọt;
+BLOCK ký/nhãn hiệu/hosted sale/ACME thật/CMS giữ nguyên —
+dòng lab.38 ở cuối bảng.
+Cập nhật lab.38 lane C (2027-01-02, branch `lab38-c` từ
+main `73a1d0e`, đã hợp nhất vào branch `lab38` ở cập nhật
+integrator trên): siết
+synonym/qualifier tuyệt đối hoá residual/F/D ngoài danh
+sách lab.36 đo đỏ 10/10 lọt ở lab.37 (tấm khiên/đèn cảnh
+báo chống trượt, đã bật, anti-slip sentry on duty,
+deadline-slip beacon lit, dạng không dấu/markdown-split
+citing self-test 1/1, lane F thu dọn sạch sẽ + residual đã
+tan biến, lane D done and dusted + residuals vanished,
+qualifier residual còn mở đã tan biến hết) cộng 3 biến thể
+qualifier abuse vẫn lọt khi đã thêm synonym (still open
+items have vanished, still open have vanished, còn mở nay
+đã tan biến) vào cùng qualifier mẫu số thật + qualifier
+residual còn mở riêng biệt, dạng bounded nêu đúng mẫu số
+thật/residual còn mở vẫn qua (2 ca), self-test 554/554
+(539 + 13 ca chặn + 2 ca qua). QC độc lập lab.37 GO
+(xem cập nhật integrator trên). Residual: checker vẫn danh sách đóng cú pháp,
+synonym ngoài danh sách vẫn có thể lọt; BLOCK ký/nhãn
+hiệu/hosted sale/ACME thật/CMS giữ nguyên.
 Cập nhật lab.37 (2027-01-02, branch `lab37` hợp nhất lane F
 `12dcb29` + lane D `21740d2` lên main `defe013`; lane C bị
 execution-risk dừng, worktree tại `defe013` chưa sửa/push,
@@ -919,3 +976,4 @@ qualifier residual-còn-mở, bản đầu 471) | Residual: D3 lượt 21/D4 Peb
 | Lab.35 — residual F/D + checker synonym/qualifier (branch `lab35` hợp nhất lane F `3371b6a` + lane D `cef3d08` + lane C `3c6c759` lên main `d993d52`; gói vẫn chưa ký `signed=0 signed2=0`): cleanup bị cắt khi xếp hàng chờ admission gate được rescue 500 ms trong shutdown landing lease/quota/`session_close` đúng một lần khi store hồi phục trong cửa sổ (đo đỏ baseline leases=1/quota_active=1 tại return, sau vá 0/0, đột biến gỡ rescue đo đỏ lại), biến thể revoked nhánh `changed == 0` lỗi nêu tên re-register/verify lại ở cả hai nhánh lỗi token khác lỗi chung (test động xác định, đột biến nhánh đo đỏ, mock), checker 527/527 synonym/qualifier tuyệt đối hoá residual/F/D ngoài danh sách lab.34 bị chặn bounded đúng mẫu số/residual còn mở riêng biệt qua | 688 test workspace, broker 5.720.656 B client 2.281.512 B acme 2.857.736 B | Residual: hàng audit pending landing sau return/mất khi thoát ngay (đã vào kế toán), cleanup cắt trước chờ `session_open`/rescue quá 500 ms store còn treo vẫn mất khi thoát ngay, flake test F mới 1/16, token khác ở nhánh đua chưa test riêng, checker synonym ngoài danh sách, BLOCK ký/nhãn hiệu/hosted/ACME/CMS giữ nguyên |
 | Lab.36 — residual F/D + checker synonym/qualifier (branch `lab36` hợp nhất lane F `56ccfb1` + lane D `4930ec4` + lane C `781eddc` lên main `9ef2c4a`; gói vẫn chưa ký `signed=0 signed2=0`): cleanup bị cắt trước khi qua chờ `session_open` settle được rescue chờ open settle rồi claim landing lease/quota/`session_close` đúng một lần trong deadline 500 ms khi store hồi phục (đo đỏ baseline leases=1/quota_active=1 tại return và quiescence, sau vá 0/0, đột biến bỏ qua cleanup chưa settled đo đỏ lại), biến thể failed của chính owner nhánh `changed == 0` lỗi nêu tên validation failed phải begin mới ở cả hai nhánh lỗi, token khác row revoked người khác lỗi chung riêng của nhánh không lộ trạng thái (hai test động xác định, đột biến nhánh/token-scope đo đỏ, mock), checker 539/539 synonym/qualifier tuyệt đối hoá residual/F/D ngoài danh sách lab.35 bị chặn bounded đúng mẫu số/residual còn mở riêng biệt qua | 691 test workspace, broker 5.729.360 B client 2.281.512 B acme 2.857.736 B | Residual: hàng audit pending landing sau return/mất khi thoát ngay (đã vào kế toán), cleanup chưa bắt đầu không rescue, rescue quá 500 ms detached/thoát ngay vẫn mất, flake test F lab.35 cũ 1/16, token khác trạng thái expired/NULL/failed/issued ở nhánh đua chưa test riêng từng trạng thái, checker synonym ngoài danh sách, BLOCK ký/nhãn hiệu/hosted/ACME/CMS giữ nguyên |
 | Lab.37 — residual F/D (branch `lab37` hợp nhất lane F `12dcb29` + lane D `21740d2` lên main `defe013`, lane C bị execution-risk dừng chưa sửa/push; gói vẫn chưa ký `signed=0 signed2=0`): cleanup chưa bắt đầu được sweep claim exactly-once rồi đăng ký rescue landing lease/quota/`session_close` đúng một lần trong deadline 500 ms (đo đỏ baseline leases=1/quota_active=1 tại return và quiescence, sau vá 0/0, đột biến bỏ đăng ký sweep đo đỏ lại), token khác row issued/expired/NULL/failed của người khác ở nhánh `changed == 0` lỗi chung riêng của nhánh không lộ trạng thái (bốn test động xác định riêng từng trạng thái, đột biến gỡ token-scope đo đỏ 0/5, không đổi code production, mock), checker giữ 539/539 | 696 test workspace, broker 5.729.744 B client 2.281.512 B acme 2.857.736 B | Residual: hàng audit pending landing sau return/mất khi thoát ngay (đã vào kế toán), cleanup đã claim bị preempt đoạn sync trước đăng ký rescue chưa fixture riêng, rescue quá 500 ms detached/thoát ngay vẫn mất, flake test F lab.35 cũ 1/16, row đổi tay hai lần/loser quá hạn challenge/row challenge_pending token khác ở nhánh đua chưa test riêng, checker synonym ngoài danh sách lab.36 (lane C lab.37 chưa làm được), BLOCK ký/nhãn hiệu/hosted/ACME/CMS giữ nguyên |
+| Lab.38 — residual F/D + checker synonym/qualifier (branch `lab38` hợp nhất lane F `74785e5` + lane D `178b3c1` + lane C `8922d81` lên main `73a1d0e`; gói vẫn chưa ký `signed=0 signed2=0`): cleanup đã claim đăng ký rescue nguyên tử cùng claim nên rescue không thể đi qua cleanup đã claim mà chưa đăng ký, landing lease/quota/`session_close` đúng một lần trong deadline 500 ms (đo đỏ baseline leases=1/quota_active=1 tại return và quiescence, sau vá 0/0 tại return, đột biến trả đăng ký về sau close streams đo đỏ lại), row đổi tay hai lần + row `challenge_pending` token khác lỗi chung không lộ trạng thái, loser đậu quá hạn challenge + proof stale sau re-begin không stamp issued (UPDATE chỉ stamp challenge đã check còn hạn, owner lỗi nêu tên hết hạn, đo đỏ baseline 2/4, đột biến token-scope/acme_token đo đỏ, mock), checker 554/554 synonym/qualifier ngoài danh sách lab.36 bị chặn bounded đúng mẫu số/residual còn mở riêng biệt qua, QC độc lập lab.37 GO + CI merge-commit lab.37 xác nhận 4/4 | 701 test workspace, broker 5.731.280 B client 2.281.512 B acme 2.857.736 B | Residual: hàng audit pending landing sau return/mất khi thoát ngay (đã vào kế toán), grace-cut 3 s chưa fixture riêng, rescue quá 500 ms detached/thoát ngay vẫn mất, flake test F lab.35 cũ 1/16, D loser quá hạn đồng thời đổi tay/HTTP-01 quá hạn/row NULL corrupt chưa test riêng, checker synonym ngoài danh sách lab.38, BLOCK ký/nhãn hiệu/hosted/ACME/CMS giữ nguyên |
