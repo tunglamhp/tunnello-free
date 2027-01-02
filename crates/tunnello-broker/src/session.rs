@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep_until, timeout, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -170,22 +170,23 @@ pub(crate) struct SessionHandle {
     /// the shutdown rescue race for it, exactly one runs
     /// lease release / quota flush / `session_close`.
     blocking_cleanup_claimed: AtomicBool,
-    /// Set once cleanup passed the `session_open` audit
-    /// ordering wait and is only queued for the gate
-    /// (lab.35 lane F). Shutdown rescue may run the blocking
-    /// half only after this point, so a rescued
-    /// `session_close` can never overtake `session_open`.
-    cleanup_blocking_ready: AtomicBool,
-    /// Completion signal of the detached gated `session_open`
-    /// audit task (lab.28), set just before that task spawns.
-    /// Cleanup takes and awaits it before queueing for the gate,
-    /// so cleanup does not write `session_close` until the
-    /// `session_open` audit attempt has completed — even when a
-    /// pipelined close reaches
-    /// cleanup before the audit task is first polled. `None`
-    /// until the ack path spawns the audit (early cleanup paths
-    /// never wrote an open row and must not wait).
-    open_audit_done: Mutex<Option<oneshot::Receiver<()>>>,
+    /// Whether the detached gated `session_open` audit attempt
+    /// (lab.28) has completed — landed, failed, or never
+    /// spawned. Starts settled: early cleanup paths never wrote
+    /// an open row and must not wait. The ack path clears it
+    /// just before spawning the audit task; the task sets it
+    /// again on every exit (drop guard, so a panic settles too).
+    /// Cleanup awaits it before queueing for the gate so
+    /// `session_close` is never written before the open attempt
+    /// completes. Lab.36 lane F: a flag + `Notify` instead of a
+    /// taken-once oneshot receiver, so shutdown rescue can also
+    /// await the same completion when cleanup was cut while
+    /// still waiting on it — the receiver used to be dropped
+    /// with the aborted cleanup future, leaving rescue unable
+    /// to tell when the open row landed and forced to skip the
+    /// cleanup entirely (lease/quota/`session_close` lost).
+    open_audit_settled: AtomicBool,
+    open_audit_notify: Notify,
     pub(crate) tcp_port: Mutex<Option<u16>>,
     outbound_tx: mpsc::Sender<Outbound>,
     /// Interface the per-session public UDP socket binds to, and
@@ -236,8 +237,8 @@ impl SessionHandle {
             quota_released: AtomicBool::new(false),
             cleanup_claimed: AtomicBool::new(false),
             blocking_cleanup_claimed: AtomicBool::new(false),
-            cleanup_blocking_ready: AtomicBool::new(false),
-            open_audit_done: Mutex::new(None),
+            open_audit_settled: AtomicBool::new(true),
+            open_audit_notify: Notify::new(),
             tcp_port: Mutex::new(None),
             outbound_tx,
             udp_bind_ip,
@@ -273,26 +274,49 @@ impl SessionHandle {
         !self.blocking_cleanup_claimed.swap(true, Ordering::SeqCst)
     }
 
-    pub(crate) fn mark_cleanup_blocking_ready(&self) {
-        self.cleanup_blocking_ready.store(true, Ordering::SeqCst);
+    /// Mark the `session_open` audit attempt in flight
+    /// (lab.28/36). Called once, on the ack path, before the
+    /// audit task spawns, so a cleanup that starts after this
+    /// point waits for the attempt instead of overtaking it.
+    pub(crate) fn begin_open_audit(&self) {
+        self.open_audit_settled.store(false, Ordering::SeqCst);
     }
 
-    pub(crate) fn cleanup_blocking_ready(&self) -> bool {
-        self.cleanup_blocking_ready.load(Ordering::SeqCst)
+    /// Mark the `session_open` audit attempt completed and wake
+    /// every waiter (cleanup and shutdown rescue). Idempotent;
+    /// the audit task's drop guard calls it on every exit —
+    /// normal, panic, or runtime abort — so waiters can never
+    /// wait on a signal that will not come.
+    pub(crate) fn mark_open_audit_settled(&self) {
+        self.open_audit_settled.store(true, Ordering::SeqCst);
+        self.open_audit_notify.notify_waiters();
     }
 
-    /// Record the `session_open` audit completion signal (lab.28).
-    /// Called once, on the ack path, before the audit task spawns.
-    pub(crate) fn set_open_audit_done(&self, done: oneshot::Receiver<()>) {
-        *self.open_audit_done.lock().unwrap() = Some(done);
+    pub(crate) fn open_audit_settled(&self) -> bool {
+        self.open_audit_settled.load(Ordering::SeqCst)
     }
 
-    /// Take the `session_open` audit completion signal, if the
-    /// ack path set one. Cleanup awaits it (a dropped sender —
-    /// audit task panicked or was aborted — also resolves it, so
-    /// cleanup can never wait on a signal that will not come).
-    pub(crate) fn take_open_audit_done(&self) -> Option<oneshot::Receiver<()>> {
-        self.open_audit_done.lock().unwrap().take()
+    /// Wait until the `session_open` audit attempt has
+    /// completed (or was never spawned). Safe for several
+    /// concurrent waiters; each re-checks the flag after
+    /// registering for notification, so a settle racing the
+    /// registration is never missed.
+    pub(crate) async fn wait_open_audit_settled(&self) {
+        loop {
+            if self.open_audit_settled() {
+                return;
+            }
+            let notified = self.open_audit_notify.notified();
+            tokio::pin!(notified);
+            // Register before re-checking: a settle after this
+            // point wakes us, a settle before it is seen by the
+            // re-check.
+            let _ = notified.as_mut().enable();
+            if self.open_audit_settled() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn stream_count(&self) -> usize {
