@@ -448,9 +448,23 @@ async fn flood_refusal_shutdown_db_rows_reconcile_exact() {
         "shutdown must stay inside the 5s phase budget, took {elapsed:?}"
     );
     let snap_at_return = broker.metrics_snapshot();
+    let rows_at_return = audit_rows(&db, "quota_refused").len() as u64;
     eprintln!(
-        "at shutdown return: coalesced={} dropped={}",
+        "at shutdown return: rows={rows_at_return} coalesced={} dropped={}",
         snap_at_return.refusal_audit_coalesced_total, snap_at_return.refusal_audit_dropped_total
+    );
+    // Lab.32 lane F: accounting must already be exact at
+    // shutdown return, including the at most one row still
+    // pending inside its blocking write. If the process
+    // exited here that row would be lost, so it must be
+    // inside the dropped term at return; a late landing
+    // transfers it to written+coalesced exactly once.
+    assert_eq!(
+        emitted,
+        rows_at_return
+            + snap_at_return.refusal_audit_coalesced_total
+            + snap_at_return.refusal_audit_dropped_total,
+        "emitted must equal DB rows + coalesced + dropped at shutdown return, pending included"
     );
 
     // Release the lock well inside the audit write busy

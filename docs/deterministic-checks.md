@@ -49,7 +49,12 @@ trượt phải nêu đúng mẫu số self-test thật (hằng số
 giả 1/1 và 999/999 trồng bị chặn — residual QC độc lập
 lab.29), self-test 491/491; lab.31 vá biên số của qualifier
 (dạng 493/4930 và 4930/493 trồng bị chặn — BLOCK QC độc lập
-lab.30 trồng 491/4910 lọt), self-test 493/493. Mục đích:
+lab.30 trồng 491/4910 lọt), self-test 493/493; lab.32 lane C
+siết synonym tồn tại chống trượt đo đỏ 8/8 lọt ở lab.31 (bộ
+kiểm tra/công cụ/cơ chế/hàng rào chống trượt, anti-slip guard
+is ready, slip-prevention checker, deadline-slip guard is
+live, dạng không dấu) vào cùng qualifier mẫu số thật, dạng
+bounded nêu đúng mẫu số vẫn qua, self-test 503/503. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
