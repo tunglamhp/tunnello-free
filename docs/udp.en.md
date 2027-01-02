@@ -6,7 +6,7 @@
 > **Status, stated plainly (lab.34):** Tunnello supports
 > UDP forwarding to exactly one fixed local target since
 > lab.18; the current lab/preview
-> build `v0.1.0-lab.35` keeps operator-configurable rate-limit
+> build `v0.1.0-lab.36` keeps operator-configurable rate-limit
 > and reply-budget caps inside fail-closed hard ceilings (not
 > an official release, package unsigned). Merged evidence is in the claim register:
 > workspace tests on a real host including UDP socket round
@@ -217,7 +217,7 @@ period; datagram contents are not in the audit log. We do not
 claim no-log.
 
 **When can I use it?** Since lab.18 (current lab/preview
-build `v0.1.0-lab.35`),
+build `v0.1.0-lab.36`),
 with a `udp`-scope token, `--udp-target` on the
 client, and `--udp-bind-ip` on the broker as at the top of this
 page. It is still an unsigned lab build with no real-Internet

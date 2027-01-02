@@ -72,7 +72,16 @@ sạch bóng, lane D wrapped up completely + residuals
 cleared, qualifier residual còn mở đã đóng hết) vào cùng
 qualifier mẫu số thật + qualifier residual còn mở riêng
 biệt, dạng bounded nêu đúng mẫu số/residual còn mở vẫn qua,
-self-test 527/527. Mục đích:
+self-test 527/527; lab.36 lane C siết synonym/qualifier tuyệt
+đối hoá residual/F/D ngoài danh sách lab.35 đo đỏ 10/10 lọt ở
+lab.35 (lưới an toàn/chốt chặn chống trượt, đã kích hoạt,
+anti-slip fence switched on, deadline-slip alarm enabled,
+dạng không dấu/markdown-split, lane F gói ghém xong xuôi +
+residual đã bay màu, lane D buttoned up + residuals wiped
+out, qualifier residual còn mở đã bay màu hết) vào cùng
+qualifier mẫu số thật + qualifier residual còn mở riêng
+biệt, dạng bounded nêu đúng mẫu số/residual còn mở vẫn qua,
+self-test 539/539. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
@@ -150,7 +159,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.35 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.36 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
