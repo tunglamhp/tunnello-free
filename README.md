@@ -19,9 +19,8 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 router, không cần IP tĩnh phía client.
 
 > **Trạng thái: lab/preview `v0.1.0-lab.28`, chưa phát hành chính
-> thức; branch `lab28` chưa merge/chưa có prerelease (lab.27 đã
-> merge PR #39 vào main `649fea5`, CI 4/4 gồm ARM64 qemu,
-> prerelease unsigned `v0.1.0-lab.27` 7 asset).**
+> thức; đã merge PR #41 vào main `b60c1cd`, CI 4/4 gồm
+> ARM64 qemu, prerelease unsigned `v0.1.0-lab.28` 7 asset.**
 > Kiểm chứng nội bộ:
 > 655 test workspace (máy thật lamqt-ev vòng lab.28, TMPDIR trên
 > VeraCrypt: 654/655 — fail duy nhất là test quota đồng thời
