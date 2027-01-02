@@ -1430,6 +1430,15 @@ pub(crate) struct BrokerState {
     /// connection tasks instead of leaving them detached.
     /// Finished handles are pruned on each spawn.
     relay_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Cleanups whose fast teardown ran but whose blocking
+    /// store half has not completed (lab.35 lane F), with the
+    /// exactly-once quota-release flag. A cleanup cut while
+    /// queued behind the gate is invisible in `sessions`
+    /// (already removed), so shutdown rescues from this list
+    /// instead of losing lease/quota/`session_close` forever.
+    /// Bounded by the session pool; entries are removed when
+    /// the blocking half completes or is rescued.
+    pending_cleanups: Mutex<Vec<(Arc<SessionHandle>, bool)>>,
     /// Bounded coalescing queue for refusal-path audit
     /// (lab.29 lane F): quota_refused/auth_lockout no longer
     /// write synchronously while a handshake permit is held.
@@ -1615,9 +1624,11 @@ pub(crate) const REFUSAL_AUDIT_QUEUE_CAP: usize = 1_024;
 /// <= 5 s: listener tasks aborted and awaited within
 /// LISTENER_DRAIN_DEADLINE, connection + relay tasks get
 /// CONN_DRAIN_GRACE to finish cleanup before the rest are
-/// cut (aborted) and counted, then the refusal-audit queue
-/// gets AUDIT_FLUSH_DEADLINE before its remainder is counted
-/// as dropped. The final slug-freeze persist after these
+/// cut (aborted) and counted, cut cleanups queued behind
+/// the gate get CLEANUP_RESCUE_DEADLINE for shutdown itself
+/// to land their blocking half (lab.35 lane F), then the
+/// refusal-audit queue gets AUDIT_FLUSH_DEADLINE before its
+/// remainder is counted as dropped. The final slug-freeze persist after these
 /// phases is a separate named step (small file write), not
 /// hidden inside the sum. A second termination signal sets
 /// the force flag and cuts the current phase immediately
@@ -1627,6 +1638,14 @@ pub(crate) const REFUSAL_AUDIT_QUEUE_CAP: usize = 1_024;
 pub(crate) const LISTENER_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
 pub(crate) const CONN_DRAIN_GRACE: Duration = Duration::from_secs(3);
 pub(crate) const AUDIT_FLUSH_DEADLINE: Duration = Duration::from_millis(500);
+/// Lab.35 lane F: bounded window for shutdown to land the
+/// blocking half (lease release, quota flush, `session_close`)
+/// of cleanups cut while queued behind the admission gate.
+/// One deadline for all rescued cleanups together; a store
+/// still hung past it leaves the rescue thread detached
+/// (lands on recovery if the process stays alive, lost on
+/// immediate exit — counted/logged, never silent).
+pub(crate) const CLEANUP_RESCUE_DEADLINE: Duration = Duration::from_millis(500);
 /// Lab.30 lane F: the final freeze persist is bounded too.
 /// The freeze file is written first (small, local); the store
 /// merge behind it can block on a hung store for a whole busy
@@ -3638,6 +3657,63 @@ impl BrokerHandle {
                 );
             }
         }
+        // Cleanup rescue phase (lab.35 lane F): a cleanup cut
+        // while queued behind the admission gate never runs
+        // its blocking half (lease release, quota flush,
+        // `session_close`) — the aborted future is dropped
+        // before spawn_blocking. Shutdown lands it here,
+        // exactly once via the session's blocking-cleanup
+        // claim (an in-flight blocking half keeps ownership
+        // and lands late as before; a cleanup still waiting
+        // on the `session_open` ordering signal is not
+        // rescued, so close can never overtake open). One
+        // bounded deadline for all rescues together; force
+        // (second signal) spawns without awaiting.
+        {
+            let pending: Vec<(Arc<SessionHandle>, bool)> = {
+                let mut guard = self.state.pending_cleanups.lock().unwrap();
+                std::mem::take(&mut *guard)
+            };
+            if !pending.is_empty() {
+                let total = pending.len();
+                let state = self.state.clone();
+                let rescue = tokio::task::spawn_blocking(move || {
+                    let mut rescued = 0usize;
+                    for (session, release_quota) in &pending {
+                        if session.cleanup_blocking_ready() && session.claim_blocking_cleanup() {
+                            cleanup_session_blocking(&state, session, *release_quota);
+                            rescued += 1;
+                        }
+                    }
+                    rescued
+                });
+                let deadline = if self.state.force_drain.load(Ordering::SeqCst) {
+                    Duration::ZERO
+                } else {
+                    CLEANUP_RESCUE_DEADLINE
+                };
+                match tokio::time::timeout(deadline, rescue).await {
+                    Ok(Ok(rescued)) if rescued > 0 => {
+                        eprintln!(
+                            "tunnello-broker: WARNING shutdown rescued {rescued} cut cleanup(s) (lease/quota/session_close landed by shutdown)"
+                        );
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => {
+                        self.state.metrics.inc_store_task_failure();
+                        eprintln!(
+                            "tunnello-broker: WARNING cleanup rescue task failed; lease expiry bounds any residue"
+                        );
+                    }
+                    Err(_) => {
+                        self.state.metrics.inc_store_task_failure();
+                        eprintln!(
+                            "tunnello-broker: WARNING cleanup rescue of {total} pending cleanup(s) exceeded drain deadline; detached rescue may still land on store recovery"
+                        );
+                    }
+                }
+            }
+        }
         // Refusal-audit flush phase: bounded wait for the
         // gated worker, then the remainder is counted
         // dropped so emitted = written + coalesced + dropped
@@ -4208,6 +4284,7 @@ pub async fn start_broker(config: BrokerConfig) -> Result<BrokerHandle, BrokerEr
         sessions: Mutex::new(HashMap::new()),
         conn_tasks: Mutex::new(Vec::new()),
         relay_tasks: Mutex::new(Vec::new()),
+        pending_cleanups: Mutex::new(Vec::new()),
         refusal_audit: Arc::new(RefusalAuditCoalescer::new()),
         force_drain: AtomicBool::new(false),
         shutting_down: AtomicBool::new(false),
@@ -5567,6 +5644,15 @@ async fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>)
     if release_quota {
         state.metrics.session_closed();
     }
+    // Register before any await that shutdown can cut
+    // (lab.35 lane F): if this future is aborted while queued
+    // behind the gate, shutdown rescues the blocking half
+    // from this list instead of losing it forever.
+    state
+        .pending_cleanups
+        .lock()
+        .unwrap()
+        .push((session.clone(), release_quota));
     // Audit order (lab.28): if the ack path spawned the gated
     // `session_open` audit, wait for its completion signal
     // before queueing for the gate, so the `session_close` row
@@ -5579,6 +5665,10 @@ async fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>)
     if let Some(open_done) = session.take_open_audit_done() {
         let _ = open_done.await;
     }
+    // Past the ordering wait: shutdown rescue may now land
+    // the blocking half without `session_close` overtaking
+    // `session_open` (lab.35 lane F).
+    session.mark_cleanup_blocking_ready();
     // Queue asynchronously for a gate permit: a saturated gate
     // (hung store) queues connection tasks, never blocking
     // threads, and each queued cleanup is one already-ended
@@ -5588,8 +5678,10 @@ async fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>)
         Err(_) => {
             // Semaphore closed (never in practice): count it
             // rather than silently losing the store cleanup.
+            // The pending entry stays registered, so shutdown
+            // rescue still lands the blocking half (lab.35).
             state.metrics.inc_store_task_failure();
-            eprintln!("tunnello-broker: WARNING cleanup gate closed; store cleanup skipped");
+            eprintln!("tunnello-broker: WARNING cleanup gate closed; store cleanup deferred to shutdown rescue");
             return;
         }
     };
@@ -5597,7 +5689,18 @@ async fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>)
     let blocking_session = session.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let _gate_permit = gate_permit;
-        cleanup_session_blocking(&blocking_state, &blocking_session, release_quota);
+        // Exactly once against the shutdown rescue (lab.35
+        // lane F): if rescue already claimed the blocking
+        // half after this task was cut, skip — lease, quota
+        // flush and `session_close` must not double-land.
+        if blocking_session.claim_blocking_cleanup() {
+            cleanup_session_blocking(&blocking_state, &blocking_session, release_quota);
+        }
+        blocking_state
+            .pending_cleanups
+            .lock()
+            .unwrap()
+            .retain(|(pending, _)| !Arc::ptr_eq(pending, &blocking_session));
     })
     .await;
     if joined.is_err() {

@@ -165,6 +165,17 @@ pub(crate) struct SessionHandle {
     /// fast in-memory teardown plus the gated blocking store
     /// cleanup; losers return immediately.
     cleanup_claimed: AtomicBool,
+    /// Exactly-once claim for the blocking store half of
+    /// cleanup (lab.35 lane F): the gated cleanup thread and
+    /// the shutdown rescue race for it, exactly one runs
+    /// lease release / quota flush / `session_close`.
+    blocking_cleanup_claimed: AtomicBool,
+    /// Set once cleanup passed the `session_open` audit
+    /// ordering wait and is only queued for the gate
+    /// (lab.35 lane F). Shutdown rescue may run the blocking
+    /// half only after this point, so a rescued
+    /// `session_close` can never overtake `session_open`.
+    cleanup_blocking_ready: AtomicBool,
     /// Completion signal of the detached gated `session_open`
     /// audit task (lab.28), set just before that task spawns.
     /// Cleanup takes and awaits it before queueing for the gate,
@@ -224,6 +235,8 @@ impl SessionHandle {
             quota,
             quota_released: AtomicBool::new(false),
             cleanup_claimed: AtomicBool::new(false),
+            blocking_cleanup_claimed: AtomicBool::new(false),
+            cleanup_blocking_ready: AtomicBool::new(false),
             open_audit_done: Mutex::new(None),
             tcp_port: Mutex::new(None),
             outbound_tx,
@@ -252,6 +265,20 @@ impl SessionHandle {
     /// cleanup (lab.25).
     pub(crate) fn claim_cleanup(&self) -> bool {
         !self.cleanup_claimed.swap(true, Ordering::SeqCst)
+    }
+
+    /// True exactly once: the caller that wins runs the
+    /// blocking store half of cleanup (lab.35 lane F).
+    pub(crate) fn claim_blocking_cleanup(&self) -> bool {
+        !self.blocking_cleanup_claimed.swap(true, Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_cleanup_blocking_ready(&self) {
+        self.cleanup_blocking_ready.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn cleanup_blocking_ready(&self) -> bool {
+        self.cleanup_blocking_ready.load(Ordering::SeqCst)
     }
 
     /// Record the `session_open` audit completion signal (lab.28).
