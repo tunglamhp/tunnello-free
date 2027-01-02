@@ -497,6 +497,17 @@ số ca thật, self-test 493/493 (491 + 2 ca biên). Residual:
 checker vẫn danh sách đóng cú pháp, synonym ngoài danh sách vẫn
 có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME thật/CMS giữ
 nguyên.
+Cập nhật lab.32 lane C (2027-01-02, branch `lab32-c` từ main
+`f2230cd`, chưa hợp nhất/phát hành): siết synonym tồn tại
+checker chống trượt đo đỏ 8/8 lọt ở lab.31 (bộ kiểm tra/công
+cụ/cơ chế/hàng rào chống trượt đã xong, anti-slip guard is
+ready, slip-prevention checker, deadline-slip guard is live,
+dạng không dấu, đều citing self-test 1/1) vào cùng qualifier
+mẫu số thật; dạng bounded synonym nêu đúng mẫu số thật vẫn
+qua (2 ca), self-test 503/503 (493 + 8 ca chặn + 2 ca qua).
+Residual: checker vẫn danh sách đóng cú pháp, synonym ngoài
+danh sách vẫn có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME
+thật/CMS giữ nguyên.
 Cập nhật lab.31 (2027-01-02, branch `lab31` hợp nhất lane D
 `4f0c608` + lane F `e20ba60` + lane C `292aacd` lên main
 `1dac8dc`; gói vẫn chưa ký `signed=0 signed2=0`): deadline

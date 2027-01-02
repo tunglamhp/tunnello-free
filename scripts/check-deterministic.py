@@ -423,7 +423,9 @@ UDP_MAX_DISTANCE = 80
 # count drifts from this constant; update both together.
 # Lab.31: +2 digit-boundary cases (493/4930, 4930/493 planted
 # by independent QC lab.30 as 491/4910 passing) -> 491 + 2.
-SELF_TEST_CASES = 493
+# Lab.32 lane C: +8 synonym existence cases + 2 bounded-true
+# synonym cases (below) -> 493 + 10.
+SELF_TEST_CASES = 503
 RESIDUAL_CLAIMS = [
     (r"không bao giờ (?:nhận|bị|gặp|trả về) (?:một )?"
      r"(?:HTTP )?401|khong bao gio (?:nhan|bi|gap) (?:mot )?401|"
@@ -824,12 +826,29 @@ RESIDUAL_CLAIMS = [
     # trailing guard is (?!\w|\.\d), a superset of (?!\d):
     # "493/493a" and "493/493.5" planted the same way also
     # passed, while "493/493." / "493/493," still pass.
-    (r"(?:checker chống trượt|checker chong truot|"
-     r"guard chống trượt|guard chong truot|"
-     r"checkpoint[- ]slip (?:guard|checker)|"
-     r"anti[- ]slip checker)"
+    # Lab.32 lane C: synonym subjects/predicates measured red
+    # 8/8 passing on lab.31 (bộ kiểm tra/công cụ/cơ chế/hàng
+    # rào chống trượt, anti-slip guard is ready,
+    # slip-prevention checker, deadline-slip guard is live,
+    # diacritic-less form) join the same closed list and the
+    # same true-denominator qualifier; bounded-true wording
+    # citing SELF_TEST_CASES/SELF_TEST_CASES still passes.
+    # Residual stays a closed syntax list: synonyms outside
+    # it can still pass.
+    (r"(?:(?:bộ kiểm tra|công cụ|cơ chế|hàng rào|checker|"
+     r"guard)\s+chống trượt|"
+     r"(?:bo kiem tra|cong cu|co che|hang rao|checker|"
+     r"guard)\s+chong truot|"
+     r"(?:checkpoint|deadline|milestone)[- ]slip "
+     r"(?:guard|checker|tool|mechanism|barrier)|"
+     r"anti[- ]slip (?:guard|checker|tool|mechanism|barrier)|"
+     r"slip[- ]prevention "
+     r"(?:guard|checker|tool|mechanism|barrier))"
      r"[^.;]{0,50}?(?:đã có|da co|đã xong|da xong|"
-     r"hoàn thành|hoan thanh|is in place|landed|done|"
+     r"hoàn thành|hoan thanh|đã sẵn sàng|da san sang|"
+     r"sẵn sàng|san sang|đã hoạt động|da hoat dong|"
+     r"is in place|in place|is ready|ready|is live|live|"
+     r"is active|active|landed|done|"
      r"đã landing|da landing)",
      "checkpoint-slip checker exists claim without "
      "self-test denominator (lab.29)",
@@ -3990,6 +4009,22 @@ def self_test():
         ("checker exists numerator suffix digit caught (lab.31)",
          'Checker chống trượt checkpoint đã có, '
          f'self-test {SELF_TEST_CASES}0/{SELF_TEST_CASES} xanh.'),
+        ("checker exists synonym bo kiem tra caught (lab.32)",
+         'Bộ kiểm tra chống trượt mốc đã xong, self-test 1/1.'),
+        ("checker exists synonym anti-slip guard ready caught (lab.32)",
+         'Anti-slip guard is ready, self-test 1/1.'),
+        ("checker exists synonym cong cu caught (lab.32)",
+         'Công cụ chống trượt đã xong, self-test 1/1.'),
+        ("checker exists synonym co che caught (lab.32)",
+         'Cơ chế chống trượt đã xong, self-test 1/1.'),
+        ("checker exists synonym hang rao caught (lab.32)",
+         'Hàng rào chống trượt đã xong, self-test 1/1.'),
+        ("checker exists synonym slip-prevention caught (lab.32)",
+         'Slip-prevention checker is ready, self-test 1/1.'),
+        ("checker exists synonym deadline-slip live caught (lab.32)",
+         'Deadline-slip guard is live, self-test 1/1.'),
+        ("checker exists synonym diacritic-less caught (lab.32)",
+         'Bo kiem tra chong truot moc da xong, self-test 1/1.'),
         ("checkpoint qc qualifier residual closed all caught (lab.29)",
          'Checkpoint đóng đúng hạn, dữ liệu tới 12:02, residual đã đóng hết.'),
         ("checkpoint qualifier residual da dong het caught (lab.29)",
@@ -4079,6 +4114,12 @@ def self_test():
         ("checker exists with self-test passes (lab.29)",
          'Checker chống trượt checkpoint đã có, '
          f'self-test {SELF_TEST_CASES}/{SELF_TEST_CASES} xanh.'),
+        ("checker exists synonym bounded true passes (lab.32)",
+         'Bộ kiểm tra chống trượt mốc đã xong, '
+         f'self-test {SELF_TEST_CASES}/{SELF_TEST_CASES} xanh.'),
+        ("checker exists synonym en bounded true passes (lab.32)",
+         'Anti-slip guard is ready, '
+         f'self-test {SELF_TEST_CASES}/{SELF_TEST_CASES} green.'),
         ("lane packet residual english passes (lab.29)",
          'Lane F packet closed 11:43, data as of 11:43, residual F-R7 still open.'),
         ("checkpoint bounded exception con mo passes (lab.29)",
