@@ -95,9 +95,9 @@ router, không cần IP tĩnh phía client.
 > rescue quá 500 ms khi store còn treo, hoặc thoát tiến
 > trình ngay vẫn có thể mất),
 > checker claim
-> tồn tại đòi đúng mẫu số self-test thật 539/539 (mẫu số giả
-> 1/1, dạng biên số 539/5390 và synonym/qualifier tuyệt đối
-> hoá residual/F/D ngoài danh sách lab.35 bị chặn), từ lab.29
+> tồn tại đòi đúng mẫu số self-test thật 554/554 (mẫu số giả
+> 1/1, dạng biên số 554/5540 và synonym/qualifier tuyệt đối
+> hoá residual/F/D ngoài danh sách lab.36 bị chặn), từ lab.29
 > domain verify/ACME-complete qua cổng 4 tác vụ đồng thời + deadline await 10 giây (vượt
 > cổng/quá hạn nhận 503 phân biệt guard 20/giờ/khách 429),
 > guard map portal/dashboard trần cứng 10.000 mục không evict
@@ -333,7 +333,10 @@ router, không cần IP tĩnh phía client.
   đúng mẫu số thật vẫn qua, self-test 527/527,
   (lab.36 lane C) synonym/qualifier tuyệt đối hoá
   residual/F/D ngoài danh sách lab.35 bị chặn, bounded nêu
-  đúng mẫu số thật vẫn qua, self-test 539/539, và
+  đúng mẫu số thật vẫn qua, self-test 539/539,
+  (lab.38 lane C) synonym/qualifier tuyệt đối hoá
+  residual/F/D ngoài danh sách lab.36 bị chặn, bounded nêu
+  đúng mẫu số thật vẫn qua, self-test 554/554, và
   (lab.14, khi có
   `--bin-dir`) size README khớp từng byte binary đóng gói bị máy
   chặn;

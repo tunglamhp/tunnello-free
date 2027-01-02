@@ -113,10 +113,10 @@ is configured). No inbound router ports, no static IP client-side.
 > a rescue past 500 ms while the store still hangs, or
 > immediate process exit can still lose it), the checker
 > existence
-> claim must cite the true self-test denominator 539/539
-> (a fabricated 1/1, the digit-boundary form 539/5390 and
+> claim must cite the true self-test denominator 554/554
+> (a fabricated 1/1, the digit-boundary form 554/5540 and
 > anti-slip/residual/F/D absolutising synonyms and
-> qualifiers outside the lab.35 list are blocked), since
+> qualifiers outside the lab.36 list are blocked), since
 > lab.29 domain
 > verify/ACME-complete runs behind a gate of 4
 > concurrent tasks with a 10-second await deadline (excess or
@@ -389,7 +389,10 @@ is configured). No inbound router ports, no static IP client-side.
   self-test 527/527, (lab.36 lane C)
   absolutising synonyms/qualifiers outside the lab.35 list
   blocked, bounded true-denominator wording still passing,
-  self-test 539/539, and
+  self-test 539/539, (lab.38 lane C)
+  absolutising synonyms/qualifiers outside the lab.36 list
+  blocked, bounded true-denominator wording still passing,
+  self-test 554/554, and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the

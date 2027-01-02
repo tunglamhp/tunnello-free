@@ -83,7 +83,18 @@ qualifier mẫu số thật + qualifier residual còn mở riêng
 biệt, dạng bounded nêu đúng mẫu số/residual còn mở vẫn qua,
 self-test 539/539; lab.37 không đổi checker (lane C bị
 execution-risk dừng, chưa sửa/push), self-test giữ nguyên
-539/539. Mục đích:
+539/539; lab.38 lane C siết synonym/qualifier tuyệt đối hoá
+residual/F/D ngoài danh sách lab.36 đo đỏ 10/10 lọt ở
+lab.37 (tấm khiên/đèn cảnh báo chống trượt, đã bật,
+anti-slip sentry on duty, deadline-slip beacon lit, dạng
+không dấu/markdown-split, lane F thu dọn sạch sẽ + residual
+đã tan biến, lane D done and dusted + residuals vanished,
+qualifier residual còn mở đã tan biến hết) cộng 3 biến thể
+qualifier abuse vẫn lọt khi đã thêm synonym (still open
+items have vanished, still open have vanished, còn mở nay
+đã tan biến) vào cùng qualifier mẫu số thật + qualifier
+residual còn mở riêng biệt, dạng bounded nêu đúng mẫu
+số/residual còn mở vẫn qua, self-test 554/554. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
