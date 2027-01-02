@@ -50,10 +50,11 @@ pub const MAX_CERT_SLOT_SERIES: usize = 3 + MAX_CERT_CUSTOM_SLOTS;
 /// lab.25) + admin handler gate 1 (rejected counter; lab.27
 /// lane A) + public relay pool 5 (capacity/in-use gauges,
 /// pool/per-IP refusal and idle-timeout counters; lab.27
-/// lane B) = 379. Only slots the broker actually
+/// lane B) + refusal-audit/shutdown 3 (coalesced/dropped/
+/// drain-cut counters; lab.29 lane F) = 382. Only slots the broker actually
 /// configured ever render; the bound is the worst case at the
 /// custom-certificate configuration cap.
-pub const MAX_SERIES: usize = 120 + MAX_CERT_SLOT_SERIES;
+pub const MAX_SERIES: usize = 123 + MAX_CERT_SLOT_SERIES;
 
 /// Finite histogram bucket bounds in seconds (plus the implicit `+Inf`).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 12] = [
@@ -419,6 +420,9 @@ pub struct Metrics {
     /// exceeded its execution deadline, or it panicked.
     /// Aggregate only.
     admin_gate_rejected_total: AtomicU64,
+    shutdown_drain_cut_total: AtomicU64,
+    refusal_audit_dropped_total: AtomicU64,
+    refusal_audit_coalesced_total: AtomicU64,
     /// Public relay pool (lab.27 lane B): capacity/in-use gauges
     /// for the shared HTTP/HTTPS/TCP visitor permit pool, plus
     /// since-start counters for visitors refused because the pool
@@ -467,6 +471,9 @@ impl Metrics {
             quota_stale_total: AtomicU64::new(0),
             store_task_failures_total: AtomicU64::new(0),
             admin_gate_rejected_total: AtomicU64::new(0),
+            shutdown_drain_cut_total: AtomicU64::new(0),
+            refusal_audit_dropped_total: AtomicU64::new(0),
+            refusal_audit_coalesced_total: AtomicU64::new(0),
             public_pool_capacity: AtomicI64::new(0),
             public_pool_in_use: AtomicI64::new(0),
             public_pool_rejected_total: AtomicU64::new(0),
@@ -669,6 +676,40 @@ impl Metrics {
 
     pub fn admin_gate_rejected_total(&self) -> u64 {
         self.admin_gate_rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// Refusal-audit events coalesced into an existing queued
+    /// row (lab.29 lane F). Accounting: emitted = written +
+    /// coalesced + dropped. Aggregate only.
+    pub fn inc_refusal_audit_coalesced(&self) {
+        self.refusal_audit_coalesced_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn refusal_audit_coalesced_total(&self) -> u64 {
+        self.refusal_audit_coalesced_total.load(Ordering::Relaxed)
+    }
+
+    /// Refusal-audit events dropped because the bounded
+    /// coalesce queue was full of distinct keys (lab.29 lane F).
+    pub fn inc_refusal_audit_dropped(&self) {
+        self.refusal_audit_dropped_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn refusal_audit_dropped_total(&self) -> u64 {
+        self.refusal_audit_dropped_total.load(Ordering::Relaxed)
+    }
+
+    /// Connection/relay tasks cut by the shutdown drain
+    /// deadline instead of finishing (lab.29 lane F).
+    pub fn inc_shutdown_drain_cut(&self, n: u64) {
+        self.shutdown_drain_cut_total
+            .fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn shutdown_drain_cut_total(&self) -> u64 {
+        self.shutdown_drain_cut_total.load(Ordering::Relaxed)
     }
 
     /// Public relay pool occupancy at scrape time (lab.27).
@@ -905,6 +946,24 @@ impl Metrics {
             "tunnello_admin_gate_rejected_total {}\n",
             self.admin_gate_rejected_total.load(Ordering::Relaxed)
         ));
+        out.push_str("# HELP tunnello_refusal_audit_coalesced_total Refusal audit events coalesced into a queued row.\n");
+        out.push_str("# TYPE tunnello_refusal_audit_coalesced_total counter\n");
+        out.push_str(&format!(
+            "tunnello_refusal_audit_coalesced_total {}\n",
+            self.refusal_audit_coalesced_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_refusal_audit_dropped_total Refusal audit events dropped because the bounded coalesce queue was full.\n");
+        out.push_str("# TYPE tunnello_refusal_audit_dropped_total counter\n");
+        out.push_str(&format!(
+            "tunnello_refusal_audit_dropped_total {}\n",
+            self.refusal_audit_dropped_total.load(Ordering::Relaxed)
+        ));
+        out.push_str("# HELP tunnello_shutdown_drain_cut_total Connection/relay tasks cut by the shutdown drain deadline.\n");
+        out.push_str("# TYPE tunnello_shutdown_drain_cut_total counter\n");
+        out.push_str(&format!(
+            "tunnello_shutdown_drain_cut_total {}\n",
+            self.shutdown_drain_cut_total.load(Ordering::Relaxed)
+        ));
         out.push_str("# HELP tunnello_public_pool_capacity Concurrent public visitor connections admitted by the relay pool.\n");
         out.push_str("# TYPE tunnello_public_pool_capacity gauge\n");
         out.push_str(&format!(
@@ -1113,6 +1172,11 @@ impl Metrics {
             quota_stale_total: self.quota_stale_total.load(Ordering::Relaxed),
             store_task_failures_total: self.store_task_failures_total.load(Ordering::Relaxed),
             admin_gate_rejected_total: self.admin_gate_rejected_total.load(Ordering::Relaxed),
+            refusal_audit_coalesced_total: self
+                .refusal_audit_coalesced_total
+                .load(Ordering::Relaxed),
+            refusal_audit_dropped_total: self.refusal_audit_dropped_total.load(Ordering::Relaxed),
+            shutdown_drain_cut_total: self.shutdown_drain_cut_total.load(Ordering::Relaxed),
             public_pool_capacity: self.public_pool_capacity.load(Ordering::Relaxed),
             public_pool_in_use: self.public_pool_in_use.load(Ordering::Relaxed),
             public_pool_rejected_total: self.public_pool_rejected_total.load(Ordering::Relaxed),
@@ -1188,6 +1252,11 @@ pub struct MetricsSnapshot {
     /// Dashboard/portal handler-gate refusals (lab.27).
     /// Aggregate only, no tenant identity.
     pub admin_gate_rejected_total: u64,
+    /// Refusal-audit coalesce/drop + shutdown drain-cut
+    /// counters (lab.29 lane F). Aggregate only.
+    pub refusal_audit_coalesced_total: u64,
+    pub refusal_audit_dropped_total: u64,
+    pub shutdown_drain_cut_total: u64,
     /// Public relay pool occupancy + refusal/idle counters
     /// (lab.27). Aggregate only; no source IP is ever recorded.
     pub public_pool_capacity: i64,
