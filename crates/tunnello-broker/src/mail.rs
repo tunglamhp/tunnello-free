@@ -27,6 +27,15 @@ use crate::BrokerError;
 /// bound (lab.4 resource-budget rule).
 pub const MOCK_MAIL_CAPTURE_CAP: usize = 100;
 
+/// Hard caps on the mock mail outbox directory (lab.29 lane
+/// E): at most this many `.eml` files and this many total
+/// bytes after every write. Oldest files are evicted first
+/// (the outbox is a staging inspection aid, mirroring the
+/// in-memory capture cap); a single message larger than the
+/// byte cap is refused instead of written.
+pub const MOCK_MAIL_OUTBOX_FILE_CAP: usize = 100;
+pub const MOCK_MAIL_OUTBOX_BYTE_CAP: u64 = 16 * 1024 * 1024;
+
 /// One outbound message. `body` contains a single-use token link;
 /// treat the whole value as secret material.
 #[derive(Clone)]
@@ -123,6 +132,20 @@ impl MockSmtpTransport {
 }
 
 fn write_outbox_file(dir: &std::path::Path, mail: &OutboundMail) -> Result<(), BrokerError> {
+    write_outbox_file_capped(
+        dir,
+        mail,
+        MOCK_MAIL_OUTBOX_FILE_CAP,
+        MOCK_MAIL_OUTBOX_BYTE_CAP,
+    )
+}
+
+fn write_outbox_file_capped(
+    dir: &std::path::Path,
+    mail: &OutboundMail,
+    file_cap: usize,
+    byte_cap: u64,
+) -> Result<(), BrokerError> {
     std::fs::create_dir_all(dir)
         .map_err(|e| BrokerError::Config(format!("mock mail outbox: {e}")))?;
     #[cfg(unix)]
@@ -144,6 +167,51 @@ fn write_outbox_file(dir: &std::path::Path, mail: &OutboundMail) -> Result<(), B
          Content-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
         mail.to, mail.subject, mail.body
     );
+    if content.len() as u64 > byte_cap {
+        return Err(BrokerError::Config(
+            "mock mail outbox: single message exceeds byte cap; refusing".to_string(),
+        ));
+    }
+    // Evict oldest .eml files until the new file fits both
+    // caps (lab.29 lane E). Only regular .eml files count;
+    // symlinks are never followed or deleted here.
+    {
+        let mut existing: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("eml") {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        existing.push((
+                            meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                            meta.len(),
+                            path,
+                        ));
+                    }
+                }
+            }
+        }
+        existing.sort();
+        let mut total_bytes: u64 = existing.iter().map(|(_, len, _)| *len).sum();
+        let mut count = existing.len();
+        for (_, len, path) in existing {
+            if count < file_cap && total_bytes + content.len() as u64 <= byte_cap {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                count -= 1;
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+        }
+        if count >= file_cap || total_bytes + content.len() as u64 > byte_cap {
+            return Err(BrokerError::Config(
+                "mock mail outbox: caps reached and eviction failed; refusing".to_string(),
+            ));
+        }
+    }
     // Create with mode 0600 from the first byte (lab.6 pentest:
     // write-then-chmod left a window where the token-bearing file
     // was world-readable under a default umask), and never follow
@@ -233,6 +301,41 @@ mod tests {
             let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode();
             assert_eq!(dir_mode & 0o777, 0o700);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod outbox_cap_tests {
+    use super::*;
+
+    fn mail() -> OutboundMail {
+        OutboundMail {
+            to: "a@example.com".to_string(),
+            subject: "s".to_string(),
+            body: "b".repeat(200),
+        }
+    }
+
+    /// E3: file + byte caps hold after every write, oldest evicted.
+    #[test]
+    fn outbox_file_and_byte_caps_hold() {
+        let dir = std::env::temp_dir().join(format!("lab29-mail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for _ in 0..30 {
+            write_outbox_file_capped(&dir, &mail(), 10, 2_000).unwrap();
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let meta = entry.metadata().unwrap();
+                count += 1;
+                bytes += meta.len();
+            }
+            assert!(count <= 10, "count {count}");
+            assert!(bytes <= 2_000, "bytes {bytes}");
+        }
+        // Single message over byte cap is refused.
+        assert!(write_outbox_file_capped(&dir, &mail(), 10, 50).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
