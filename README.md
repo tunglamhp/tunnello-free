@@ -18,13 +18,13 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.36`, chưa phát hành chính
-> thức; hợp nhất lane F `56ccfb1` + lane D `4930ec4` + lane C
-> `781eddc` lên main `9ef2c4a`, CI 4/4 gồm ARM64 qemu,
-> prerelease unsigned `v0.1.0-lab.36` 7 asset.**
+> **Trạng thái: lab/preview `v0.1.0-lab.37`, chưa phát hành chính
+> thức; hợp nhất lane F `12dcb29` + lane D `21740d2` lên main
+> `defe013`, CI 4/4 gồm ARM64 qemu,
+> prerelease unsigned `v0.1.0-lab.37` 7 asset.**
 > Kiểm chứng nội bộ:
-> 691 test workspace (688 lab.35 + 3 test residual lane F/D; máy thật
-> lamqt-ev vòng lab.36), từ lab.31 deadline sản xuất 10 giây
+> 696 test workspace (691 lab.36 + 5 test residual lane F/D; máy thật
+> lamqt-ev vòng lab.37), từ lab.31 deadline sản xuất 10 giây
 > của domain task đã đo qua HTTP thật (503 + Retry-After 5,
 > `/healthz` 200 khi resolver treo, counter timeout tăng 1,
 > hồi phục sau khi nhả), ACME-complete mock retry sau
@@ -48,7 +48,12 @@ router, không cần IP tĩnh phía client.
 > nhánh lỗi, token khác vẫn lỗi chung không lộ trạng thái
 > failed/revoked của row người khác, hai test động xác định
 > riêng đột biến gỡ kiểm tra failed ở đúng nhánh và gỡ
-> token-scope đều đo đỏ),
+> token-scope đều đo đỏ; từ lab.37 token khác với row
+> issued/expired/NULL/failed của người khác ở cùng nhánh
+> cũng có test động xác định riêng từng trạng thái, vẫn lỗi
+> chung riêng của nhánh không lộ trạng thái của row người
+> khác, đột biến gỡ token-scope đo đỏ 0/5, không đổi code
+> production ở lane D),
 > audit từ chối đang ghi lúc shutdown được kế toán đúng ở
 > quiescence và từ lab.32 đúng cả tại lúc shutdown return
 > (hàng pending đếm dropped provisional, landing muộn chuyển
@@ -77,8 +82,17 @@ router, không cần IP tĩnh phía client.
 > leases=1/events=[session_open]/quota_active=1 tại shutdown
 > return và quiescence, sau vá
 > 0/[session_open, session_close]/0, đột biến bỏ qua cleanup
-> chưa settled đo đỏ lại đúng số baseline; cleanup chưa bắt
-> đầu, rescue quá 500 ms khi store còn treo, hoặc thoát tiến
+> chưa settled đo đỏ lại đúng số baseline; từ lab.37
+> cleanup chưa bắt đầu (session còn trong map lúc sweep)
+> cũng được sweep claim exactly-once rồi đăng ký rescue
+> landing lease/quota flush/`session_close` đúng một lần
+> trong cùng deadline 500 ms, đo đỏ baseline
+> leases=1/events=[session_open]/quota_active=1 tại shutdown
+> return và quiescence, sau vá
+> 0/[session_open, session_close]/0, đột biến bỏ đăng ký
+> sweep đo đỏ lại đúng số baseline; cleanup đã claim nhưng
+> bị preempt trong đoạn sync trước khi đăng ký rescue,
+> rescue quá 500 ms khi store còn treo, hoặc thoát tiến
 > trình ngay vẫn có thể mất),
 > checker claim
 > tồn tại đòi đúng mẫu số self-test thật 539/539 (mẫu số giả
@@ -330,7 +344,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.36 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.37 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -351,10 +365,10 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.36 (đóng gói bằng `scripts/package.sh` trên
-lamqt-ev vòng lab.36, checker `--bin-dir` khớp từng byte với
-số này): broker 5.729.360 B (trần 6 MiB; lab.35 lamqt-ev
-5.720.656 B), client 2.281.512 B (trần 3 MiB), acme
+stripped lab.37 (đóng gói bằng `scripts/package.sh` trên
+lamqt-ev vòng lab.37, checker `--bin-dir` khớp từng byte với
+số này): broker 5.729.744 B (trần 6 MiB; lab.36 lamqt-ev
+5.729.360 B), client 2.281.512 B (trần 3 MiB), acme
 2.857.736 B. Build cần
 Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
