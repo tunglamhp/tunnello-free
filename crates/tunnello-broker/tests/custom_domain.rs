@@ -1451,6 +1451,172 @@ fn acme_complete_race_loser_issued_mock_missing_validity_needs_fresh_begin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// lab.34 D residual: the `changed == 0` race branch with an
+/// EXPIRED `issued_mock` (concurrent completion wins, then the
+/// row ages past expiry before the loser UPDATEs) must fail
+/// closed with the same named expired error as the plain retry
+/// path (lab.31) — never the generic "challenge changed" error,
+/// never success, no re-issue, no extra audit. The loser is
+/// parked inside challenge checking while the winner completes
+/// and the row is aged, so the loser provably takes the
+/// `changed == 0` branch rather than the no-pending branch.
+/// Mock only: no Pebble, no real CA.
+#[test]
+fn acme_complete_race_loser_issued_mock_expired_needs_fresh_begin() {
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-acme-race-expired-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (a, _) = store
+        .create_token(NewToken {
+            slug: Some("shop-a".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .unwrap();
+    let (b, _) = store
+        .create_token(NewToken {
+            slug: Some("shop-b".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .unwrap();
+    let resolver = StaticResolver::new();
+    let row = store
+        .register_domain(&a.id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    store
+        .verify_domain(&a.id, "shop.example.com", BASE, &resolver)
+        .unwrap();
+    let audit_count = |store: &TokenStore, event: &str| {
+        store
+            .list_audit(100)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event == event)
+            .count()
+    };
+
+    let challenge = store
+        .begin_acme_mock(&a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    resolver.set_txt(&challenge.txt_name, vec![challenge.txt_value.clone()]);
+
+    // Loser: reads the pending challenge, then parks inside the
+    // DNS check before its UPDATE.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocking = BlockingTxtResolver {
+        txt_value: challenge.txt_value.clone(),
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+    };
+    let loser_store = store.clone();
+    let loser_token = a.id.clone();
+    let loser = std::thread::spawn(move || {
+        loser_store.complete_acme_mock(&loser_token, "shop.example.com", &blocking, None)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("loser must reach the DNS check with the challenge still pending");
+
+    // Winner completes the same challenge while the loser is
+    // parked, then the issued row ages past expiry.
+    let issued = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(issued.cert_status, CertStatus::IssuedMock);
+    assert!(issued.cert_not_after.is_some());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE custom_domains SET cert_not_after = 1 WHERE domain = ?1",
+                rusqlite::params!["shop.example.com"],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    // Release the loser: its UPDATE matches no pending row
+    // (changed == 0) and it must observe the expired row.
+    release_tx.send(()).unwrap();
+    let err = loser
+        .join()
+        .unwrap()
+        .expect_err("race loser over an expired row must not succeed");
+    assert!(
+        err.to_string().contains("expired"),
+        "changed == 0 branch must name the expiry: {err}"
+    );
+    assert!(
+        err.to_string().contains("begin"),
+        "error must tell the caller to begin again: {err}"
+    );
+    assert!(
+        !err.to_string().contains("challenge changed")
+            && !err.to_string().contains("no pending")
+            && !err.to_string().contains("validity missing"),
+        "named expired error must replace both generic errors: {err}"
+    );
+    let row = store.get_domain("shop.example.com").unwrap().unwrap();
+    assert_eq!(row.cert_status, CertStatus::IssuedMock);
+    assert_eq!(row.cert_not_after, Some(1), "loser must not re-issue");
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 1);
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 1);
+
+    // Another token still learns nothing about the expired row.
+    let err = store
+        .complete_acme_mock(&b.id, "shop.example.com", &resolver, None)
+        .expect_err("another token cannot complete A's domain");
+    assert!(
+        !err.to_string().contains("expired")
+            && !err.to_string().contains("validity")
+            && !err.to_string().contains("missing"),
+        "wrong token must not learn expiry state: {err}"
+    );
+
+    // Fresh begin + complete re-issues exactly once; retry of
+    // the fresh issuance is idempotent again.
+    let second_challenge = store
+        .begin_acme_mock(&a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    assert_ne!(second_challenge.token, challenge.token);
+    resolver.set_txt(
+        &second_challenge.txt_name,
+        vec![second_challenge.txt_value.clone()],
+    );
+    let reissued = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(reissued.cert_status, CertStatus::IssuedMock);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(
+        reissued.cert_not_after.is_some_and(|t| t > now),
+        "re-issued cert is unexpired: {:?}",
+        reissued.cert_not_after
+    );
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 2);
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 2);
+    let retry = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .expect("retry after fresh issued_mock is idempotent");
+    assert_eq!(retry.cert_not_after, reissued.cert_not_after);
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acme_http01_without_fetcher_fails_honestly() {
     let fx = start().await;

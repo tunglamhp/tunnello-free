@@ -62,6 +62,7 @@ checkpoint-slip watchdog is deployed, anti-slip guard is
 operational, slip-prevention sentinel is running, dạng
 không dấu, đều citing self-test 1/1) vào cùng qualifier mẫu
 số thật, dạng bounded nêu đúng mẫu số vẫn qua, self-test
+515/515; lab.34 không đổi checker, self-test giữ nguyên
 515/515. Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
@@ -140,7 +141,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.33 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.34 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);
