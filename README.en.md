@@ -18,12 +18,12 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.32`, not an official
-> release; lane D `2f97222` + lane F `48eed87` + lane C
-> `04a1283` merged onto main `f2230cd`, CI 4/4 incl. ARM64
-> qemu, unsigned prerelease `v0.1.0-lab.32` with 7 assets.**
-> Internal verification: 683 workspace tests (682 in lab.31
-> + 1 lane D test; lab.32 round on a real host), since lab.31 the
+> **Status: lab/preview `v0.1.0-lab.33`, not an official
+> release; lane C `5202a85` + lane D/F `094351e` merged onto
+> main `3efe455`, CI 4/4 incl. ARM64
+> qemu, unsigned prerelease `v0.1.0-lab.33` with 7 assets.**
+> Internal verification: 684 workspace tests (683 in lab.32
+> + 1 lane D/F race test; lab.33 round on a real host), since lab.31 the
 > production 10-second domain-task deadline is measured over
 > real HTTP (503 + Retry-After 5, `/healthz` 200 while the
 > resolver hangs, timeout counter increments by 1, recovery
@@ -32,7 +32,11 @@ is configured). No inbound router ports, no static IP client-side.
 > again (no silent re-issue; since lab.32 a corrupt
 > `cert_not_after = NULL` row also gets a named
 > missing-validity error telling it to begin again, still
-> fail-closed, other tokens see no validity state), a
+> fail-closed, other tokens see no validity state; since
+> lab.33 the concurrent-completion race where the winner
+> leaves a NULL row (`changed == 0`) has its own deterministic
+> dynamic test, proven by a mutation removing that branch's
+> check going red with the branch's generic error), a
 > refusal-audit entry mid-write at shutdown is accounted
 > exactly at quiescence and since lab.32 also exactly at
 > shutdown return (the pending row counts as provisional
@@ -43,9 +47,9 @@ is configured). No inbound router ports, no static IP client-side.
 > and slug claims close at the sweep so an
 > admission queued behind a hung store never lands a
 > claim/lease after the sweep, the checker existence
-> claim must cite the true self-test denominator 503/503
-> (a fabricated 1/1, the digit-boundary form 503/5030 and
-> anti-slip existence synonyms outside the old list are
+> claim must cite the true self-test denominator 515/515
+> (a fabricated 1/1, the digit-boundary form 515/5150 and
+> anti-slip existence synonyms outside the lab.32 list are
 > blocked), since lab.29 domain
 > verify/ACME-complete runs behind a gate of 4
 > concurrent tasks with a 10-second await deadline (excess or
@@ -310,7 +314,9 @@ is configured). No inbound router ports, no static IP client-side.
   checkpoint-slip guard + (lab.30/31) fabricated self-test
   denominators and their digit-boundary forms blocked,
   (lab.32) anti-slip existence synonyms blocked without the
-  true denominator, self-test 503/503, and
+  true denominator, self-test 503/503, (lab.33 lane C)
+  synonyms outside the lab.32 list blocked without the true
+  denominator, self-test 515/515, and
   (lab.14, with `--bin-dir`) README sizes matching
   the packaged binaries byte for byte are machine-enforced; CycloneDX/SPDX
   SBOMs carry real licences from crate metadata and pass the
@@ -323,7 +329,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.32 package itself is still unsigned
+  rejected; the lab.33 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -346,11 +352,11 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.32 binaries (packaged with
-`scripts/package.sh` on a real host in the lab.32 round,
+reconnect 0.58 s. Stripped lab.33 binaries (packaged with
+`scripts/package.sh` on a real host in the lab.33 round,
 checker `--bin-dir` matches these numbers byte for byte):
-broker 5,707,856 B (6 MiB budget; lab.31 on a real host
-5,708,624 B), client 2,281,512 B (3 MiB budget), acme
+broker 5,707,856 B (6 MiB budget; lab.32 on a real host
+5,707,856 B), client 2,281,512 B (3 MiB budget), acme
 2,857,736 B. Building needs Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate

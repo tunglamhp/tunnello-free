@@ -19,8 +19,9 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use tunnello_broker::{
     hash_admin_password, start_broker, txt_record_name, txt_record_value, AcmeChallengeType,
-    AcmeHttpFetcher, BrokerConfig, BrokerHandle, CertStatus, DashboardConfig, DomainStatus,
-    NewToken, StaticResolver, TokenRecord, TokenStore, TunnelKind, VerificationMethod,
+    AcmeHttpFetcher, BrokerConfig, BrokerHandle, CertStatus, DashboardConfig, DnsError,
+    DnsResolver, DomainStatus, NewToken, StaticResolver, TokenRecord, TokenStore, TunnelKind,
+    VerificationMethod,
 };
 use tunnello_proto::{Frame, Hello, HelloAck, Opcode, PingPong, Token, TunnelRequest};
 
@@ -1249,6 +1250,199 @@ fn acme_complete_retry_issued_mock_missing_validity_needs_fresh_begin() {
     assert_eq!(audit_count(&store, "domain_acme_begin"), 2);
 
     // Retry of the fresh issuance is idempotent again.
+    let retry = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .expect("retry after fresh issued_mock is idempotent");
+    assert_eq!(retry.cert_not_after, reissued.cert_not_after);
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Resolver that parks the losing completion inside
+/// `check_acme_challenge` (after it read the pending challenge,
+/// before its UPDATE) until the test releases it, so the
+/// `changed == 0` race branch is hit deterministically, not by
+/// timing luck. Mock only: no network.
+struct BlockingTxtResolver {
+    txt_value: String,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl DnsResolver for BlockingTxtResolver {
+    fn txt(&self, _name: &str) -> Result<Vec<String>, DnsError> {
+        let _ = self.entered.send(());
+        // Bounded park: if the test body panics before release,
+        // this thread still finishes instead of hanging the suite.
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30));
+        Ok(vec![self.txt_value.clone()])
+    }
+
+    fn cname(&self, _name: &str) -> Result<Vec<String>, DnsError> {
+        Err(DnsError::NotFound)
+    }
+}
+
+/// lab.33 D residual: the `changed == 0` race branch (a
+/// concurrent completion wins, then the row's validity is
+/// corrupted to NULL before the loser UPDATEs) must fail closed
+/// with the same named missing-validity error as the plain
+/// retry path (lab.32) — never the generic "challenge changed"
+/// error, never success, no re-issue, no extra audit. The loser
+/// is parked inside challenge checking while the winner
+/// completes and the row is corrupted, so the loser provably
+/// takes the `changed == 0` branch rather than the
+/// no-pending-challenge branch. Mock only: no Pebble, no real CA.
+#[test]
+fn acme_complete_race_loser_issued_mock_missing_validity_needs_fresh_begin() {
+    let dir = std::env::temp_dir().join(format!(
+        "tunnello-acme-race-missing-validity-{}-{}",
+        std::process::id(),
+        tunnello_proto::generate_slug()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("broker.db");
+    let store = TokenStore::open(&db).unwrap();
+    let (a, _) = store
+        .create_token(NewToken {
+            slug: Some("shop-a".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .unwrap();
+    let (b, _) = store
+        .create_token(NewToken {
+            slug: Some("shop-b".into()),
+            scopes: vec![TunnelKind::Http],
+            ..NewToken::default()
+        })
+        .unwrap();
+    let resolver = StaticResolver::new();
+    let row = store
+        .register_domain(&a.id, "shop.example.com", VerificationMethod::Txt, BASE)
+        .unwrap();
+    resolver.set_txt(
+        &txt_record_name("shop.example.com"),
+        vec![txt_record_value(&row.challenge)],
+    );
+    store
+        .verify_domain(&a.id, "shop.example.com", BASE, &resolver)
+        .unwrap();
+    let audit_count = |store: &TokenStore, event: &str| {
+        store
+            .list_audit(100)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event == event)
+            .count()
+    };
+
+    let challenge = store
+        .begin_acme_mock(&a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    resolver.set_txt(&challenge.txt_name, vec![challenge.txt_value.clone()]);
+
+    // Loser: reads the pending challenge, then parks inside the
+    // DNS check before its UPDATE.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocking = BlockingTxtResolver {
+        txt_value: challenge.txt_value.clone(),
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+    };
+    let loser_store = store.clone();
+    let loser_token = a.id.clone();
+    let loser = std::thread::spawn(move || {
+        loser_store.complete_acme_mock(&loser_token, "shop.example.com", &blocking, None)
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("loser must reach the DNS check with the challenge still pending");
+
+    // Winner completes the same challenge while the loser is
+    // parked, then the issued row is corrupted to NULL validity.
+    let issued = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(issued.cert_status, CertStatus::IssuedMock);
+    assert!(issued.cert_not_after.is_some());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE custom_domains SET cert_not_after = NULL WHERE domain = ?1",
+                rusqlite::params!["shop.example.com"],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    // Release the loser: its UPDATE matches no pending row
+    // (changed == 0) and it must observe the corrupt row.
+    release_tx.send(()).unwrap();
+    let err = loser
+        .join()
+        .unwrap()
+        .expect_err("race loser over a NULL-validity row must not succeed");
+    assert!(
+        err.to_string().contains("validity missing"),
+        "changed == 0 branch must name the missing validity: {err}"
+    );
+    assert!(
+        err.to_string().contains("begin"),
+        "error must tell the caller to begin again: {err}"
+    );
+    assert!(
+        !err.to_string().contains("challenge changed") && !err.to_string().contains("no pending"),
+        "named error must replace both generic race/retry errors: {err}"
+    );
+    let row = store.get_domain("shop.example.com").unwrap().unwrap();
+    assert_eq!(row.cert_status, CertStatus::IssuedMock);
+    assert_eq!(row.cert_not_after, None, "loser must not re-issue");
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 1);
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 1);
+
+    // Another token still learns nothing about the corrupt row.
+    let err = store
+        .complete_acme_mock(&b.id, "shop.example.com", &resolver, None)
+        .expect_err("another token cannot complete A's domain");
+    assert!(
+        !err.to_string().contains("validity")
+            && !err.to_string().contains("missing")
+            && !err.to_string().contains("expired"),
+        "wrong token must not learn validity state: {err}"
+    );
+
+    // Fresh begin + complete re-issues exactly once; retry of
+    // the fresh issuance is idempotent again.
+    let second_challenge = store
+        .begin_acme_mock(&a.id, "shop.example.com", AcmeChallengeType::Dns01)
+        .unwrap();
+    assert_ne!(second_challenge.token, challenge.token);
+    resolver.set_txt(
+        &second_challenge.txt_name,
+        vec![second_challenge.txt_value.clone()],
+    );
+    let reissued = store
+        .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
+        .unwrap();
+    assert_eq!(reissued.cert_status, CertStatus::IssuedMock);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(
+        reissued.cert_not_after.is_some_and(|t| t > now),
+        "re-issued cert is unexpired: {:?}",
+        reissued.cert_not_after
+    );
+    assert_eq!(audit_count(&store, "domain_acme_issued_mock"), 2);
+    assert_eq!(audit_count(&store, "domain_acme_begin"), 2);
     let retry = store
         .complete_acme_mock(&a.id, "shop.example.com", &resolver, None)
         .expect("retry after fresh issued_mock is idempotent");
