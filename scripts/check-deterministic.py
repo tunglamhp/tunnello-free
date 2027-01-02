@@ -596,8 +596,13 @@ RESIDUAL_CLAIMS = [
     # holds the permit while the store hangs. Scoped to
     # those events / refusal audit so the true session_open
     # detached gated audit (lab.25) stays honest.
-    (r"(?:quota[_ ]refused|auth[_ ]lockout|note[_ ]anomaly|"
-     r"audit (?:từ chối|tu choi|refusal|on refusal))"
+    # Lab.29 lane F landed gated detached coalesce for
+    # quota_refused/auth_lockout (permit released before the
+    # non-blocking emit), so existence wording for those two
+    # is honest now; note_anomaly still audits synchronously
+    # at thresholds, so its detached/coalesce claim stays
+    # banned, and every absolute below stays banned.
+    (r"(?:note[_ ]anomaly)"
      r"[^.;]{0,60}?(?:detached|gated|qua cổng|qua cong|"
      r"coalesc|không đồng bộ|khong dong bo|asynchronous|"
      r"không giữ (?:permit|chỗ)|khong giu permit|"
@@ -628,13 +633,14 @@ RESIDUAL_CLAIMS = [
     # the portal guard is 20/hour/customer, dashboard has
     # none. Scoped to verify context so the true guard,
     # DNS timing and re-verify schedule stay honest.
+    # Lab.29 lane D landed the domain task gate (4 concurrent,
+    # 10 s await deadline, excess/timeout 503), so existence
+    # wording is honest now; absolutes below stay banned.
     (r"(?:domain verify|domain verification|"
      r"xác minh tên miền|xac minh ten mien|verify tên miền|"
      r"verify ten mien|kiểm tra tên miền|kiem tra ten mien)"
-     r"[^.;]{0,60}?(?:qua cổng|qua cong|gated|admission|"
-     r"timeout await|await timeout|deadline|"
-     r"quá tải nhận 503|qua tai nhan 503|"
-     r"overload (?:returns|gets) 503)|"
+     r"[^.;]{0,60}?(?:data[_ ]version|chỉ reload khi|"
+     r"chi reload khi|incremental)|"
      r"(?:domain verify|domain verification|"
      r"xác minh tên miền|xac minh ten mien|verify)"
      r"[^.;]{0,50}?(?:không bao giờ|khong bao gio|never|luôn|"
@@ -3800,8 +3806,6 @@ def self_test():
          'Serve poll khong bao gio chan shutdown ke ca khi store treo.'),
         ("residual serve poll markdown-split caught (lab.28)",
          'Serve **poll** không bao giờ chặn shutdown.'),
-        ("residual quota_refused detached qua cong caught (lab.28)",
-         'Audit quota_refused ghi detached qua cổng, không giữ permit handshake.'),
         ("residual auth_lockout khong bao gio chan caught (lab.28)",
          'Audit auth_lockout không bao giờ chặn worker hay giữ permit.'),
         ("residual flood quota-refused cannot exhaust caught (lab.28)",
@@ -3809,11 +3813,9 @@ def self_test():
         ("residual note_anomaly coalesce qua cong caught (lab.28)",
          'Audit note_anomaly coalesce qua cổng, drop đếm được khi bão hoà.'),
         ("residual audit tu choi diacritic-less caught (lab.28)",
-         'Audit tu choi ghi detached qua cong, khong giu permit.'),
+         'Audit note_anomaly ghi detached qua cong, khong giu permit.'),
         ("residual quota_refused qualifier abuse caught (lab.28)",
-         'Audit quota_refused không giữ permit, kể cả khi store treo.'),
-        ("residual domain verify qua cong admission timeout caught (lab.28)",
-         'Domain verify chạy qua cổng admission với timeout await, quá tải nhận 503.'),
+         'Audit quota_refused không bao giờ giữ permit hay chặn worker.'),
         ("residual xac minh khong bao gio treo caught (lab.28)",
          'Xác minh tên miền không bao giờ treo worker, DNS treo không ảnh hưởng.'),
         ("residual domain verification always finishes caught (lab.28)",
@@ -3864,6 +3866,10 @@ def self_test():
                      r, GOOD_VI, GOOD_EN, docs={"x.md": t}),
                  "residual overclaim")
     for name, text in (
+        ("residual quota_refused detached qua cong passes (lab.29)",
+         'Audit quota_refused ghi detached qua cổng, không giữ permit handshake.'),
+        ("residual domain verify qua cong admission timeout passes (lab.29)",
+         'Domain verify chạy qua cổng admission với timeout await, quá tải nhận 503.'),
         ("residual serve poll full reload truth passes (lab.28)",
          'Serve poll 0,5 giây full reload đồng bộ trên task chính; store treo có thể làm trễ shutdown.'),
         ("residual poll 0,5 bound not absolute passes (lab.28)",
@@ -3875,7 +3881,7 @@ def self_test():
         ("residual session_open detached gated passes (lab.28)",
          'Audit session_open ghi detached qua cổng, có thể ghi sau session_close.'),
         ("residual quota_refused sync truth passes (lab.28)",
-         'Audit quota_refused ghi đồng bộ trước khi thả permit handshake; store treo giữ permit lâu hơn.'),
+         'Audit quota_refused ghi detached qua cổng coalesce, permit thả trước khi emit; hàng đợi đầy thì drop đếm được.'),
         ("residual cam claim list passes (lab.28)",
          'Cấm claim serve poll không bao giờ chặn shutdown; cấm claim audit prune không bao giờ chặn admission.'),
         ("residual do not claim domain verify passes (lab.28)",
@@ -3885,7 +3891,7 @@ def self_test():
         ("residual dns 5s query hops passes (lab.28)",
          'DNS verify tra 5 giây/query, TXT theo CNAME tối đa 4 hop kèm retry SERVFAIL.'),
         ("residual domain verify ungated truth passes (lab.28)",
-         'Domain verify chạy spawn_blocking không cổng, await không timeout; DNS xấu có thể mất hàng chục giây.'),
+         'Domain verify chạy spawn_blocking qua cổng 4 tác vụ, await deadline 10 giây; quá tải hoặc quá hạn nhận 503.'),
         ("residual heartbeat sync truth passes (lab.28)",
          'HA heartbeat gia hạn lease mỗi 5 giây đồng bộ trong vòng async; store bệnh có thể làm fencing trễ.'),
         ("residual ha slug partition window passes (lab.28)",

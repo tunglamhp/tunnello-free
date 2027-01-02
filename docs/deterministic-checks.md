@@ -30,7 +30,13 @@ spawn_blocking/single-flight và prune batch/LIMIT/nhả
 mutex/spawn_blocking/single-flight khi lane A/B landing cơ
 chế, giữ cấm tuyệt đối và cấm tính năng chưa có (data_version,
 heartbeat gated/async, prune gated, audit từ chối detached,
-domain verify gated timeout), self-test 448/448. Mục đích:
+domain verify gated timeout), self-test 448/448; integrator
+lab.29 thu hẹp tiếp pattern tồn tại domain verify
+gated/deadline/503 và audit từ chối detached/coalesce cho
+quota_refused/auth_lockout khi lane D/F landing cơ chế, giữ
+cấm tuyệt đối và note_anomaly detached/coalesce, self-test
+448/448 (33 dạng trồng bị bắt + 27 trung thực qua ở khối
+residual lab.28/29). Mục đích:
 lỗi báo cáo lặp lại phải bị máy chặn, không phụ thuộc trí
 nhớ người viết. Mỗi check sinh từ một lỗi thật đã xảy
 ra, ghi rõ nguồn gốc để sau này không ai gỡ check vì "thừa".
@@ -108,7 +114,7 @@ Validator chính thức, ghim phiên bản trong `scripts/validate-sbom.sh`:
 
 ```sh
 python3 scripts/check-deterministic.py --self-test
-python3 scripts/generate-sbom.py --version 0.1.0-lab.28 --out-dir dist/sbom
+python3 scripts/generate-sbom.py --version 0.1.0-lab.29 --out-dir dist/sbom
 python3 scripts/check-deterministic.py --sbom-dir dist/sbom
 scripts/validate-sbom.sh dist/sbom
 # quét advisory toàn bộ package registry (cần mạng tới api.osv.dev);

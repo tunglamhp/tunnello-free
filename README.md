@@ -18,16 +18,29 @@ cổng 443; dịch vụ local có hostname ổn định `<slug>.<tên-miền>`
 (HTTPS khi chứng chỉ đã cấu hình xong). Không mở cổng inbound trên
 router, không cần IP tĩnh phía client.
 
-> **Trạng thái: lab/preview `v0.1.0-lab.28`, chưa phát hành chính
-> thức; đã merge PR #41 vào main `b60c1cd`, CI 4/4 gồm
-> ARM64 qemu, prerelease unsigned `v0.1.0-lab.28` 7 asset.**
+> **Trạng thái: lab/preview `v0.1.0-lab.29`, chưa phát hành chính
+> thức; branch `lab29` chưa merge/chưa có prerelease (lab.28 đã
+> merge PR #41 vào main `b60c1cd`, CI 4/4 gồm ARM64 qemu,
+> prerelease unsigned `v0.1.0-lab.28` 7 asset).**
 > Kiểm chứng nội bộ:
-> 655 test workspace (máy thật lamqt-ev vòng lab.28, TMPDIR trên
-> VeraCrypt: 654/655 — fail duy nhất là test quota đồng thời
+> 664 test workspace (máy thật lamqt-ev vòng lab.29, TMPDIR trên
+> VeraCrypt: 663/664 — fail duy nhất là test quota đồng thời
 > `concurrent_usage_writes_from_two_stores_lose_nothing` lỗi
 > SQLite busy dưới fsync VeraCrypt; chạy riêng test đó với
 > TMPDIR tmpfs: 1/1 và lặp 5/5 xanh, ghi thẳng không sửa test;
-> lab.27 là 649 test), từ lab.28 serve poll nạp lại token/domain
+> lab.28 là 655 test), từ lab.29 domain verify/ACME-complete
+> qua cổng 4 tác vụ đồng thời + deadline await 10 giây (vượt
+> cổng/quá hạn nhận 503 phân biệt guard 20/giờ/khách 429),
+> guard map portal/dashboard trần cứng 10.000 mục không evict
+> mục đang khoá/đang từ chối, mail outbox mock trần 100 file +
+> 16 MiB evict cũ nhất + cổng ghi 4, spawn ghi lỗi HTTP công
+> khai trần 256 (đầy thì đóng kết nối + đếm), shutdown drain
+> có deadline (listener 2 giây, conn/relay grace 3 giây rồi
+> cắt có đếm, relay task được track), audit từ chối
+> quota_refused/auth_lockout ghi detached qua cổng coalesce
+> trần 1.024 khoá (phát = ghi + coalesce + drop đếm được,
+> permit thả trước emit; note_anomaly vẫn đồng bộ), từ
+> lab.28 serve poll nạp lại token/domain
 > mỗi 500 ms chạy trên blocking thread dưới cổng single-flight +
 > deadline 10 giây (quá hạn/panic giữ tập cũ, nhịp sau bỏ qua
 > không xếp hàng reload thứ hai cho tới khi việc nền thật sự
@@ -35,9 +48,7 @@ router, không cần IP tĩnh phía client.
 > cũng trên blocking thread (prune xoá theo batch 1.000 hàng,
 > nhả mutex kết nối giữa các batch), và cleanup phiên chờ tín
 > hiệu hoàn thành của audit `session_open` trước khi xếp hàng
-> cổng store để `session_close` không ghi trước lượt audit mở
-> (audit từ chối quota/auth vẫn ghi đồng bộ giữ permit, domain
-> verify vẫn chưa có cổng/timeout — residual giữ nguyên),
+> cổng store để `session_close` không ghi trước lượt audit mở,
 > pool handshake WebSocket
 > `serve --ws-max-handshakes` 1..=4.096 (mặc định 256, 0
 > không bao giờ là không giới hạn; vượt pool nhận 503 ngay
@@ -59,7 +70,7 @@ router, không cần IP tĩnh phía client.
 > được: một 401 hoặc quota stale đếm được + làm mới nền như
 > lab.25 — SQLite BUSY/in-memory/không mở được reader); metric pool + cổng store
 > capacity/in_use/rejected/admission-timeouts/deferred/
-> stale/store-task-failures (trần series 379) + doctor
+> stale/store-task-failures (trần series 385) + doctor
 > `handshake_pool` Fail khi bão hoà, Warn khi ≥80% hoặc đã
 > có rejection/timeout/deferred/stale, quota stale nêu tên),
 > sửa flake reload chứng chỉ
@@ -246,7 +257,7 @@ router, không cần IP tĩnh phía client.
   bắt buộc + chân hậu lượng tử SLH-DSA `.minisig2` tuỳ chọn khi
   phát hành, fail-closed khi tiêu thụ (hạ cấp/hoán đổi chân bị từ
   chối); lab.9 đã verify chân Ed25519 của gói ký đôi bằng minisign
-  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.28 vẫn chưa ký
+  cũ 0.11 (≤0.12) gồm ca tamper bị từ chối; gói lab.29 vẫn chưa ký
   (`signed=0 signed2=0`, chưa khoá thật) —
   [docs/install.md](docs/install.md).
 - Cài một lệnh, checksum SHA-256 bắt buộc trước giải nén, doctor,
@@ -267,11 +278,11 @@ hàng (WAL, synchronous=FULL): `secure_delete` ON trung vị 20,6 ms
 so OFF 20,0 ms (1,03×) — chi phí ghi đè trang xoá nhỏ ở quy mô này,
 mặc định ON giữ nguyên. Số cũ Wave 6 (load1 ~2,9–4,7): p95 thêm
 0,143 ms; 3.024,7 / 4.091,2 Mbit/s; reconnect 0,58s. Binary
-stripped lab.28 (đóng gói bằng `scripts/package.sh` trên
-lamqt-ev vòng lab.28, checker `--bin-dir` khớp từng byte với
-số này): broker 5.601.360 B (trần 6 MiB; lab.27 lamqt-ev
-5.569.616 B), client 2.281.512 B (trần 3 MiB; bằng lab.27
-lamqt-ev), acme 2.857.736 B (bằng lab.27 lamqt-ev). Build cần
+stripped lab.29 (đóng gói bằng `scripts/package.sh` trên
+lamqt-ev vòng lab.29, checker `--bin-dir` khớp từng byte với
+số này): broker 5.678.032 B (trần 6 MiB; lab.28 lamqt-ev
+5.601.360 B), client 2.281.512 B (trần 3 MiB; bằng lab.28
+lamqt-ev), acme 2.857.736 B (bằng lab.28 lamqt-ev). Build cần
 Rust ≥ 1.89.
 Lab.3 (staging loopback, dashboard+TLS): broker rỗi 7.804 KiB RSS,
 50 phiên 17.380 KiB; cold start broker tới `/readyz` HTTPS
