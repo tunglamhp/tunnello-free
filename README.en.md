@@ -18,12 +18,12 @@ machine dials out over WSS on port 443; your local service gets a
 stable hostname, `<slug>.<your-domain>` (HTTPS once a certificate
 is configured). No inbound router ports, no static IP client-side.
 
-> **Status: lab/preview `v0.1.0-lab.36`, not an official
-> release; lane F `56ccfb1` + lane D `4930ec4` + lane C
-> `781eddc` merged onto main `9ef2c4a`, CI 4/4 incl. ARM64
-> qemu, unsigned prerelease `v0.1.0-lab.36` with 7 assets.**
-> Internal verification: 691 workspace tests (688 in lab.35
-> + 3 lane F/D residual tests; lab.36 round on a real host), since lab.31 the
+> **Status: lab/preview `v0.1.0-lab.37`, not an official
+> release; lane F `12dcb29` + lane D `21740d2` merged onto
+> main `defe013`, CI 4/4 incl. ARM64
+> qemu, unsigned prerelease `v0.1.0-lab.37` with 7 assets.**
+> Internal verification: 696 workspace tests (691 in lab.36
+> + 5 lane F/D residual tests; lab.37 round on a real host), since lab.31 the
 > production 10-second domain-task deadline is measured over
 > real HTTP (503 + Retry-After 5, `/healthz` 200 while the
 > resolver hangs, timeout counter increments by 1, recovery
@@ -55,7 +55,13 @@ is configured). No inbound router ports, no static IP client-side.
 > state of another token's row leaked, proven by two
 > deterministic dynamic tests whose mutations removing that
 > branch's failed check and removing the token scope both go
-> red), a
+> red; since lab.37 other tokens facing another token's
+> issued/expired/NULL/failed row on the same branch also
+> have their own deterministic dynamic test per state, still
+> the branch's generic error with no state of another
+> token's row leaked, proven by a mutation removing the
+> token scope going red 0/5, no production code change in
+> lane D), a
 > refusal-audit entry mid-write at shutdown is accounted
 > exactly at quiescence and since lab.32 also exactly at
 > shutdown return (the pending row counts as provisional
@@ -92,8 +98,19 @@ is configured). No inbound router ports, no static IP client-side.
 > return and quiescence and
 > 0/[session_open, session_close]/0 after the fix, with a
 > mutation skipping unsettled cleanups going red again at
-> the baseline numbers; a cleanup that never started, a
-> rescue past 500 ms while the store still hangs, or
+> the baseline numbers; since lab.37 a cleanup that never
+> started (session still in the map at the sweep) is also
+> claimed exactly once by the sweep and registered for the
+> rescue landing the lease release, quota flush and
+> `session_close` exactly once inside the same 500 ms
+> deadline, measured red on the baseline with
+> leases=1/events=[session_open]/quota_active=1 at shutdown
+> return and quiescence and
+> 0/[session_open, session_close]/0 after the fix, with a
+> mutation removing the sweep registration going red again
+> at the baseline numbers; a cleanup already claimed but
+> preempted in the sync segment before rescue registration,
+> a rescue past 500 ms while the store still hangs, or
 > immediate process exit can still lose it), the checker
 > existence
 > claim must cite the true self-test denominator 539/539
@@ -385,7 +402,7 @@ is configured). No inbound router ports, no static IP client-side.
   `.minisig2` leg at publish time, fail-closed at install time
   (downgrade/leg-swap refused); lab.9 verified the Ed25519 leg of a
   dual-signed package with old minisign 0.11 (≤0.12), tamper
-  rejected; the lab.36 package itself is still unsigned
+  rejected; the lab.37 package itself is still unsigned
   (`signed=0 signed2=0`, no real key yet) —
   [docs/install.md](docs/install.md) (Vietnamese).
 - One-command install, mandatory SHA-256 verification before
@@ -408,11 +425,11 @@ of 25,000/50,000 rows (WAL, synchronous=FULL): `secure_delete` ON
 20.6 ms median vs OFF 20.0 ms (1.03x) -- zeroing deleted pages costs
 little at this scale, default ON stays. Historical Wave 6 numbers
 (load1 ~2.9-4.7): added p95 0.143 ms; 3,024.7 / 4,091.2 Mbit/s;
-reconnect 0.58 s. Stripped lab.36 binaries (packaged with
-`scripts/package.sh` on a real host in the lab.36 round,
+reconnect 0.58 s. Stripped lab.37 binaries (packaged with
+`scripts/package.sh` on a real host in the lab.37 round,
 checker `--bin-dir` matches these numbers byte for byte):
-broker 5,729,360 B (6 MiB budget; lab.35 on a real host
-5,720,656 B), client 2,281,512 B (3 MiB budget), acme
+broker 5,729,744 B (6 MiB budget; lab.36 on a real host
+5,729,360 B), client 2,281,512 B (3 MiB budget), acme
 2,857,736 B. Building needs Rust ≥ 1.89. Lab.3 (staging loopback, dashboard+TLS): broker idle
 7,804 KiB RSS, 50 sessions 17,380 KiB; broker cold
 start to HTTPS `/readyz` 8.71 ms median. Lab.4: an Argon2 gate
