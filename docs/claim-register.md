@@ -497,6 +497,40 @@ số ca thật, self-test 493/493 (491 + 2 ca biên). Residual:
 checker vẫn danh sách đóng cú pháp, synonym ngoài danh sách vẫn
 có thể lọt; BLOCK ký/nhãn hiệu/hosted sale/ACME thật/CMS giữ
 nguyên.
+Cập nhật lab.32 (2027-01-02, branch `lab32` hợp nhất lane D
+`2f97222` + lane F `48eed87` + lane C `04a1283` lên main
+`f2230cd`; gói vẫn chưa ký `signed=0 signed2=0`): row hỏng
+`cert_not_after = NULL` của issued_mock retry nhận lỗi nêu
+tên thiếu validity phải begin lại (đo đỏ baseline lỗi chung
+0/1, fail-closed sẵn; không re-issue lặng, audit không tăng,
+token khác không thấy trạng thái validity, begin mới
+re-issue đúng một lần rồi idempotent); audit từ chối đang
+ghi lúc shutdown kế toán đúng cả tại shutdown return (đo đỏ
+baseline tại return phát 40 đối chiếu 39 thiếu đúng 1 hàng
+pending, sau vá rows 0 + coalesce 0 + dropped 40 = 40 tại
+return và 1 hàng DB + coalesce 0 + dropped 39 = 40 ở
+quiescence; landing muộn chuyển dropped sang written 1 +
+coalesce extras đúng một lần, fail muộn ở lại dropped không
+đếm hai lần, dropped metric có thể giảm đúng số event của
+hàng pending khi landing sau return — HELP metric đã ghi
+rõ); checker synonym tồn tại chống trượt 503/503 (8 dạng đo
+đỏ lọt ở lab.31 nay bị chặn khi citing mẫu số giả, bounded
+nêu đúng 503/503 vẫn qua). 683 test workspace (682 lab.31 +
+1 lane D), broker stripped 5.707.856 B, client 2.281.512 B,
+acme 2.857.736 B. Residual: hàng audit pending vẫn có thể
+landing sau shutdown return hoặc mất khi thoát ngay (nay nằm
+trong kế toán đúng tại return, không bảo đảm landing),
+quota usage flush/session_close audit/lease release của
+cleanup bị cắt vẫn có thể mất hoặc landing muộn (lease bound
+heartbeat stale/TTL 30 giây), admission đã claim trước sweep
+nhưng lease landing sau sweep còn bound bởi rollback chưa đo
+động riêng, nhánh completion đồng thời thắng rồi row thành
+NULL dùng cùng helper chưa test động riêng cho đường đua,
+Pebble/ACME thật vẫn BLOCK, checker vẫn danh sách đóng cú
+pháp synonym ngoài danh sách vẫn có thể lọt, QC độc lập
+trồng lại synonym/BLOCK-1 trên cây hợp nhất là cổng của
+vòng này; BLOCK ký/nhãn hiệu/hosted sale/ACME thật/CMS giữ
+nguyên — dòng lab.32 ở cuối bảng.
 Cập nhật lab.32 lane C (2027-01-02, branch `lab32-c` từ main
 `f2230cd`, chưa hợp nhất/phát hành): siết synonym tồn tại
 checker chống trượt đo đỏ 8/8 lọt ở lab.31 (bộ kiểm tra/công
@@ -671,3 +705,4 @@ miền riêng chưa có kênh cảnh báo); domain trong drill là pending (chư
 qualifier residual-còn-mở, bản đầu 471) | Residual: D3 lượt 21/D4 Pebble-idempotent/D5 healthz khi cổng treo chưa đo riêng; evict mục chưa-khoá reset đếm mục đó; đo đỏ động store-treo baseline F + restart x20 chưa chạy lại; shutdown cắt task có thể mất persist cleanup cuối; domain task hoàn thành sau deadline vẫn có thể áp kết quả; checker vẫn danh sách đóng cú pháp; chưa đo Internet/VPS/ARM64 thật/thiết bị thật; BLOCK ký số thật/nhãn hiệu/hosted sale NO-GO/ACME thật/CMS giữ nguyên |
 | Lab.30 — residual D/F + checker mẫu số thật (branch `lab30` hợp nhất lane D `3dd5120` + lane F `2d3f402` từ baseline `9ea367e` lên main `d5991dc`, integrator vá checker; gói vẫn chưa ký `signed=0 signed2=0`): D4 complete_acme_mock idempotent khi đã issued_mock chưa hết hạn (retry + double-complete đồng thời cùng Ok, không re-issue/audit lần hai), D3/D5/D6 đo HTTP thật (429+Retry-After 3600 lượt 21/22, cổng đầy 503+Retry-After 5, healthz 200 khi resolver treo, counter rejected/timeout đúng và không reset); F sweep slug task bị cắt vào freeze trước final persist, persist lock tách store merge, final persist deadline 500 ms spawn_blocking, audit coalescer gate chặn ghi muộn sau drop cho entry chưa bắt đầu; checker qualifier tồn tại đòi đúng SELF_TEST_CASES=491, self-test tự đối chiếu số ca thật | Lane D targeted 9/9 (đo đỏ D4 0/1 baseline), lane F targeted 3/3 + unit refusal_audit 5/5 + hồi quy slug_freeze 5/5 + store_hang 1/1 (đo đỏ store treo toàn drain 10,01 giây baseline → 3,52 giây sau vá, F-R8 0,66 giây, restart x20 xanh); integrator full workspace máy thật TMPDIR VeraCrypt 675/676, fail duy nhất flake quota SQLite busy VeraCrypt, tmpfs 1/1 (676 = 670+2+4), clippy/fmt sạch, checker self-test 491/491 gồm ca trồng mẫu số giả 1/1 + 999/999 bị chặn; broker stripped 5.705.552 B, client 2.281.512 B, acme 2.857.736 B | Residual: D deadline 10 giây HTTP chưa đo, retry issued_mock hết hạn chưa test riêng, ACME/Pebble thật BLOCK; F 1 entry audit mid-write có thể landing sau đếm drop, quota flush/session_close/lease của cleanup bị cắt có thể mất, owner reclaim sau drain-treo + admission sau sweep chưa đo, đo đỏ tiền-F chưa chạy lại; checker danh sách đóng cú pháp; chưa đo Internet/VPS/ARM64 thật/thiết bị thật; BLOCK ký số thật/nhãn hiệu/hosted sale NO-GO/ACME thật/CMS giữ nguyên |
 | Lab.31 — residual D/F + checker biên số (branch `lab31` hợp nhất lane D `4f0c608` + lane F `e20ba60` + lane C `292aacd` lên main `1dac8dc`; gói vẫn chưa ký `signed=0 signed2=0`): deadline sản xuất 10 giây domain task đo HTTP thật (503 + Retry-After 5, healthz 200, timeout counter +1, hồi phục), issued_mock hết hạn lỗi nêu tên phải begin lại (NULL vẫn lỗi chung), audit đang ghi lúc close kế toán sai lệch 1 thành 0 ở quiescence (1 hàng pending tại return còn có thể landing sau), slug claims đóng tại sweep (lease muộn sau sweep 1 thành 0), checker 493/493 dạng biên 493/4930 + 4930/493 trồng bị chặn, QC trồng lại còn mở | 682 test workspace (681/682 VeraCrypt, flake quota SQLite busy, tmpfs lặp xanh), clippy/fmt sạch, broker 5.708.624 B client 2.281.512 B acme 2.857.736 B | Residual: 1 hàng audit pending sau return, quota flush/session_close/lease cleanup bị cắt, cert_not_after NULL chưa test riêng, checker synonym ngoài danh sách, BLOCK ký/nhãn hiệu/hosted/ACME/CMS giữ nguyên |
+| Lab.32 — residual D/F + checker synonym (branch `lab32` hợp nhất lane D `2f97222` + lane F `48eed87` + lane C `04a1283` lên main `f2230cd`; gói vẫn chưa ký `signed=0 signed2=0`): cert_not_after NULL lỗi nêu tên thiếu validity phải begin lại (fail-closed, token khác không lộ), audit pending tại shutdown return đếm dropped provisional kế toán đúng tại return + quiescence (landing muộn chuyển đúng một lần, fail muộn không đếm hai lần), checker 503/503 synonym tồn tại chống trượt citing mẫu số giả bị chặn bounded đúng mẫu số qua | 683 test workspace, broker 5.707.856 B client 2.281.512 B acme 2.857.736 B | Residual: hàng audit pending landing sau return/mất khi thoát ngay (đã vào kế toán), quota flush/session_close/lease cleanup bị cắt, checker synonym ngoài danh sách, BLOCK ký/nhãn hiệu/hosted/ACME/CMS giữ nguyên |
