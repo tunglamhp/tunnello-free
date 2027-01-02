@@ -3664,18 +3664,29 @@ impl BrokerHandle {
             };
             for session in &remaining {
                 session.request_close();
-                if session.claim_cleanup() {
+                // Atomic claim + register, same invariant as
+                // `cleanup_session` (lab.38 lane F): claimed
+                // implies registered, so the rescue take below
+                // can never pass a claimed cleanup by. A claim
+                // lost here means the conn task's cleanup
+                // claimed first — and registered atomically
+                // with that claim, so rescue still sees it.
+                let claimed = {
+                    let mut pending = self.state.pending_cleanups.lock().unwrap();
+                    if session.claim_cleanup() {
+                        let release_quota = session.release_quota_once();
+                        pending.push((session.clone(), release_quota));
+                        Some(release_quota)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(release_quota) = claimed {
                     session.signal_shutdown();
                     session.close_all_streams();
-                    let release_quota = session.release_quota_once();
                     if release_quota {
                         self.state.metrics.session_closed();
                     }
-                    self.state
-                        .pending_cleanups
-                        .lock()
-                        .unwrap()
-                        .push((session.clone(), release_quota));
                 }
             }
             let swept = self.state.registry.lock().unwrap().release_all_to_freeze();
@@ -5687,8 +5698,30 @@ fn rollback_late_admission(
 /// SEC-10 guarantee (freeze persisted before shutdown returns).
 /// Exactly once via the session claim flag.
 async fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>) {
-    if !session.claim_cleanup() {
-        return;
+    // Register atomically with the claim (lab.38 lane F):
+    // claim, quota-slot claim and the pending registration
+    // happen under the pending lock, so a cleanup preempted
+    // anywhere in the sync fast part below is already
+    // visible to shutdown rescue — claimed implies
+    // registered, and the rescue take (same lock) can never
+    // pass a claimed cleanup by. Registration used to come
+    // after unmap/signal/stream-close (lab.35), so a
+    // preemption in that segment left the sweep (claim lost,
+    // session already unmapped) and rescue (nothing
+    // registered yet) both skipping it, and the late
+    // registration was orphaned when the abort cut cleanup
+    // at its next await — lease/quota/`session_close` lost.
+    let release_quota = {
+        let mut pending = state.pending_cleanups.lock().unwrap();
+        if !session.claim_cleanup() {
+            return;
+        }
+        let release_quota = session.release_quota_once();
+        pending.push((session.clone(), release_quota));
+        release_quota
+    };
+    if release_quota {
+        state.metrics.session_closed();
     }
     {
         let mut sessions = state.sessions.lock().unwrap();
@@ -5702,19 +5735,6 @@ async fn cleanup_session(state: &Arc<BrokerState>, session: &Arc<SessionHandle>)
     }
     session.signal_shutdown();
     session.close_all_streams();
-    let release_quota = session.release_quota_once();
-    if release_quota {
-        state.metrics.session_closed();
-    }
-    // Register before any await that shutdown can cut
-    // (lab.35 lane F): if this future is aborted while queued
-    // behind the gate, shutdown rescues the blocking half
-    // from this list instead of losing it forever.
-    state
-        .pending_cleanups
-        .lock()
-        .unwrap()
-        .push((session.clone(), release_quota));
     // Audit order (lab.28): if the ack path spawned the gated
     // `session_open` audit, wait for the attempt to complete
     // before queueing for the gate, so the `session_close` row
@@ -7432,5 +7452,230 @@ mod refusal_audit_shutdown_tests {
         assert!(c.is_closed(), "worker must skip remaining taken entries");
         assert_eq!(c.dropped.load(Ordering::SeqCst), 3);
         assert_eq!(c.written.load(Ordering::SeqCst), 0);
+    }
+}
+
+// Lab.38 lane F residual, dynamic (unit fixture, real broker
+// + real store, no mocks): a cleanup that already won
+// `claim_cleanup` but is preempted in the sync segment before
+// registering in `pending_cleanups`. The streams-lock barrier
+// widens that segment deterministically: cleanup claims,
+// unmaps itself, then blocks inside `close_all_streams`
+// before the pending registration (baseline ordering), while
+// shutdown's sweep (session no longer mapped; claim already
+// lost) and rescue take (nothing registered yet) both pass
+// it by. When cleanup resumes it registers, then is cut at
+// the saturated admission gate — the entry is orphaned and
+// lease release / quota flush / `session_close` never land.
+// The fix registers atomically with the claim, so rescue
+// lands the blocking half exactly once (force = detached,
+// lands while the process stays alive; open < close).
+// Baseline: leases=1, events=[session_open], quota_active=1
+// at shutdown return and at quiescence.
+#[cfg(test)]
+mod cleanup_claimed_before_register_tests {
+    use super::*;
+
+    fn lease_count(db: &Path, slug: &str) -> i64 {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM ha_slug_leases WHERE slug = ?1",
+            [slug],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn audit_session_events(db: &Path) -> Vec<String> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT event FROM audit_log \
+                 WHERE event IN ('session_open','session_close') ORDER BY id",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cleanup_claimed_before_register_lands_exactly_once_via_rescue() {
+        let dir = std::env::temp_dir().join(format!(
+            "tunnello-lab38f-{}-{}",
+            std::process::id(),
+            generate_slug()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("tokens.db");
+        let store = TokenStore::open(&db).unwrap();
+        let (record, _token) = store
+            .create_token(NewToken {
+                slug: Some("lab38-cleanup".to_string()),
+                scopes: vec![TunnelKind::Http],
+                max_sessions: Some(1),
+                ..NewToken::default()
+            })
+            .unwrap();
+        let tokens = store.list_tokens(false).unwrap();
+        let broker = start_broker(BrokerConfig {
+            tokens,
+            store: Some(store),
+            slug_freeze_file: Some(slug_freeze_path_for_store(&db)),
+            base_domain: "localhost".to_string(),
+            max_concurrent_admissions: 1,
+            ..BrokerConfig::default()
+        })
+        .await
+        .expect("broker starts");
+        let state = broker.state.clone();
+
+        // Admit + register a live session exactly as the
+        // connection handler does after admission, with the
+        // lease row and `session_open` audit landed.
+        let owner = state.next_owner.fetch_add(1, Ordering::SeqCst);
+        let (slug, quota_runtime) = match admit_session(&state, &record, Limits::default(), owner) {
+            AdmissionOutcome::Admitted {
+                slug,
+                quota_runtime,
+            } => (slug, quota_runtime),
+            _ => panic!("admission must succeed"),
+        };
+        assert_eq!(slug, "lab38-cleanup");
+        let (outbound_tx, _outbound_rx) = mpsc::channel(16);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (force_close_tx, _force_close_rx) = watch::channel(false);
+        let session = Arc::new(SessionHandle::new(
+            slug.clone(),
+            format!("sess-{}", generate_slug()),
+            owner,
+            record.id.clone(),
+            record.token_hash.clone(),
+            vec![TunnelKind::Http],
+            Limits::default(),
+            record.expires_at,
+            quota_runtime,
+            state.udp_bind_ip,
+            state.udp_idle_timeout,
+            state.udp_limits,
+            outbound_tx,
+            shutdown_tx,
+            force_close_tx,
+            state.stats.clone(),
+        ));
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(slug.clone(), session.clone());
+        state.metrics.session_opened();
+        assert!(state.audit("session_open", Some(&record.id), ""));
+        assert_eq!(lease_count(&db, "lab38-cleanup"), 1, "lease landed");
+        assert_eq!(audit_session_events(&db), vec!["session_open".to_string()]);
+        assert_eq!(broker.session_count(), 1);
+        assert_eq!(
+            broker.quota_snapshot(&record.id).unwrap().active_sessions,
+            1,
+            "quota slot active"
+        );
+
+        // Saturate the single admission-gate permit so a
+        // resumed cleanup is cut queueing for the gate, and
+        // hold the streams lock so cleanup blocks in the sync
+        // segment after claiming + unmapping, before the
+        // pending registration (baseline ordering).
+        let _gate_permit = state
+            .admission_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let streams_guard = session.streams_guard_for_test();
+        let cleanup_state = state.clone();
+        let cleanup_session_handle = session.clone();
+        let cleanup_task = tokio::spawn(async move {
+            cleanup_session(&cleanup_state, &cleanup_session_handle).await;
+        });
+        state.conn_tasks.lock().unwrap().push(cleanup_task);
+        // Claimed + unmapped is observable: session_count 0
+        // while cleanup has not finished (blocked on the
+        // streams barrier). Registration state at this point
+        // is exactly the residual window.
+        let mut unmapped = false;
+        for _ in 0..500 {
+            if broker.session_count() == 0 {
+                unmapped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(unmapped, "cleanup claimed and unmapped the session");
+        eprintln!(
+            "barrier state: pending_cleanups={}",
+            state.pending_cleanups.lock().unwrap().len()
+        );
+
+        // Force shutdown: sweep sees no mapped session, rescue
+        // takes whatever is registered by now.
+        broker.force_shutdown();
+        timeout(Duration::from_secs(10), broker.shutdown())
+            .await
+            .expect("shutdown resolves");
+        assert!(
+            broker.metrics_snapshot().shutdown_drain_cut_total >= 1,
+            "cleanup task must be cut, not drained"
+        );
+        // Let cleanup resume: baseline registers late, then
+        // the abort cuts it at the saturated gate and the
+        // entry is orphaned; fixed code already registered
+        // at claim time and rescue lands it detached.
+        drop(streams_guard);
+        let leases = lease_count(&db, "lab38-cleanup");
+        let events = audit_session_events(&db);
+        let active = broker
+            .quota_snapshot(&record.id)
+            .map(|q| q.active_sessions)
+            .unwrap_or(0);
+        eprintln!("at shutdown return: leases={leases} events={events:?} quota_active={active}");
+        let mut landed = false;
+        for _ in 0..300 {
+            if lease_count(&db, "lab38-cleanup") == 0
+                && audit_session_events(&db)
+                    == vec!["session_open".to_string(), "session_close".to_string()]
+                && broker
+                    .quota_snapshot(&record.id)
+                    .map(|q| q.active_sessions)
+                    .unwrap_or(0)
+                    == 0
+            {
+                landed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            landed,
+            "claimed-but-unregistered cleanup must land exactly once via rescue \
+             (leases={} events={:?} quota_active={})",
+            lease_count(&db, "lab38-cleanup"),
+            audit_session_events(&db),
+            broker
+                .quota_snapshot(&record.id)
+                .map(|q| q.active_sessions)
+                .unwrap_or(0)
+        );
+        let frozen = load_slug_freeze_file(&slug_freeze_path_for_store(&db)).unwrap();
+        assert!(
+            frozen.iter().any(|f| f.slug == "lab38-cleanup"),
+            "slug stays frozen: {frozen:?}"
+        );
+        // Exactly once at quiescence: no duplicate close.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            audit_session_events(&db),
+            vec!["session_open".to_string(), "session_close".to_string()],
+            "no duplicate session_close at quiescence"
+        );
+        assert_eq!(lease_count(&db, "lab38-cleanup"), 0, "no lease residue");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
